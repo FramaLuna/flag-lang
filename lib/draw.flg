@@ -128,7 +128,7 @@ priv type State:
     target_height: i32
     drawing: bool
     passing: bool
-    clearing: bool # the pass that opens next clears to clear_color
+    clearing: bool # the pass on the screen that opens next clears to clear_color
     clear_color: Color
     clips: &list[Clip] = heap([])
     camera: Camera?
@@ -280,6 +280,10 @@ priv func finish(st: *State):
     if st.passing:
         gpu_end_pass(ptr(st.gpu))
         st.passing = false
+    if st.clearing: # nothing was drawn on the screen
+        gpu_pass(ptr(st.gpu), -1, true, st.clear_color)
+        gpu_end_pass(ptr(st.gpu))
+        st.clearing = false
     gpu_present(ptr(st.gpu))
     st.drawing = false
     for slot in st.freeing:
@@ -345,9 +349,10 @@ priv func batch(st: *State, texture: i32) -> bool:
         flush(st)
         st.texture = texture
     if not st.passing:
-        gpu_pass(ptr(st.gpu), st.target, st.clearing, st.clear_color)
+        gpu_pass(ptr(st.gpu), st.target, st.clearing and st.target < 0, st.clear_color)
         st.passing = true
-        st.clearing = false
+        if st.target < 0:
+            st.clearing = false
     return true
 
 priv func flush(st: *State):
@@ -395,7 +400,7 @@ priv func shape(st: *State, x: f64, y: f64, half_width: f64, half_height: f64, a
 
 func clear(s: Screen, color: Color):
     st := s.state
-    if st.drawing and not st.passing:
+    if st.drawing and not st.passing and st.target < 0:
         st.clearing = true
         st.clear_color = color
         return
