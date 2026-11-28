@@ -329,7 +329,22 @@ func declare(n: i64, sym: Sym) -> Fail?:
         return fail(sym.name + " is built into the language and cannot be redeclared", at)
     if sym.name == "hash" and kind == Func and comp.tokens[comp.nodes[n].tok - 1].text != "operator":
         return fail("cannot declare 'func hash'; hash(x) calls 'operator hash', so declare 'operator hash' instead", at)
-    s := first_sym(sym.name)
+    made := sym
+    made.node = n
+    made.next = first_sym(sym.name)
+    taken := 0
+    new_where := 0
+    new_end := 0
+    from_c := false
+    if kind == Func:
+        taken = kid(n, params(n))
+        new_where = where_start(n)
+        new_end = body(n)
+        from_c = new_end == 0
+        if from_c:
+            new_end = node_end(n)
+        made.shape = shape(n + 1, taken, shape(new_where, new_end, 0))
+    s := made.next
     while s != 0:
         old := comp.syms[s]
         other := comp.nodes[old.node].kind
@@ -338,19 +353,16 @@ func declare(n: i64, sym: Sym) -> Fail?:
         elif old.module == sym.module and old.library == sym.library:
             problem: &strview
             if kind == Func and other == Func:
-                new_end := body(n)
-                old_end := body(old.node)
-                if new_end == 0:
-                    new_end = node_end(n)
-                if old_end == 0:
-                    old_end = node_end(old.node)
-                taken := kid(n, params(n))
-                new_where := where_start(n)
-                old_where := where_start(old.node)
-                twin := taken - n == kid(old.node, params(old.node)) - old.node and same_nodes(n + 1, old.node + 1, taken - n - 1) and new_end - new_where == old_end - old_where and same_nodes(new_where, old_where, new_end - new_where)
+                twin := old.shape == made.shape # many functions can have one name, and few of them one shape
+                if twin:
+                    old_end := body(old.node)
+                    if old_end == 0:
+                        old_end = node_end(old.node)
+                    old_where := where_start(old.node)
+                    twin = taken - n == kid(old.node, params(old.node)) - old.node and same_nodes(n + 1, old.node + 1, taken - n - 1) and new_end - new_where == old_end - old_where and same_nodes(new_where, old_where, new_end - new_where)
                 if twin:
                     problem = " is already declared with the same parameter types"
-                elif body(n) == 0 and body(old.node) == 0 and linked(n) == linked(old.node):
+                elif from_c and body(old.node) == 0 and linked(n) == linked(old.node):
                     problem = " is declared more than once, but C function " + linked(n) + " can only have one signature; rename one declaration and link it with = \"" + linked(n) + "\""
             elif kind == Func or other == Func:
                 if kind == Constant or other == Constant:
@@ -366,12 +378,17 @@ func declare(n: i64, sym: Sym) -> Fail?:
                 note("previous declaration of " + sym.name + " is here", comp.tokens[comp.nodes[old.node].tok].at)
                 return failed
         s = old.next
-    made := sym
-    made.node = n
-    made.next = first_sym(sym.name)
     append(comp.syms, made)
     put(comp.names, sym.name, comp.syms.len - 1)
     return null
+
+# a hash that nodes same_nodes takes for the same share
+func shape(from: i64, to: i64, start: u64) -> u64:
+    h := start
+    for i in from..to:
+        if comp.nodes[i].kind != Var:
+            h = h * 31 + hash(text(i))
+    return h
 
 func same_nodes(a: i64, b: i64, count: i64) -> bool:
     for i in 0..count:
