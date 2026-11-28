@@ -1,5 +1,6 @@
 use gpudraw
 use png
+use window
 
 func at(image: Image, x: i32, y: i32) -> Color:
     k := (i64(y) * i64(image.width) + i64(x)) * 4
@@ -14,8 +15,19 @@ func main() where @riscv64(): # the cross compiler that builds the tests for ris
     pass
 
 func main() where not @riscv64():
-    s := open_screen("draw test", 160, 120)
-    if s is DrawError: # no display or no GPU on this machine
+    w := open("draw test", 160, 120)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    before := open_screen(w)
+    if before is DrawError: # no GPU on this machine
+        return
+    if frame(before):
+        clear(before, RED)
+    close_screen(before)
+    s := open_screen(w)
+    if s is DrawError:
+        print("the window takes no second screen: ", s.reason)
         return
     shapes := new_target(s, 64, 64)
     words := new_target(s, 128, 48)
