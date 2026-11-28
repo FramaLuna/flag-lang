@@ -1629,7 +1629,7 @@ Additional modules are imported with `use` (no extra files needed). Using a name
 | `ttf` | Reading TrueType fonts and rendering antialiased glyphs |
 | `bits` | Fixed-size bitsets |
 | `ring` | Double-ended growable queue |
-| `draw` | 2D drawing on the GPU for games and app interfaces |
+| `gpudraw` | 2D drawing on the GPU for games and app interfaces |
 | `window` | Window creation and events on Linux, Windows, and macOS |
 | `vulkan`, `d3d11`, `metal` | Full bindings for the GPU APIs |
 | `objc`, `x11`, `win32`, `cocoa` | Objective-C runtime and window-system bindings for Linux, Windows, and macOS |

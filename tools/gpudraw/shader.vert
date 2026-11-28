@@ -1,5 +1,5 @@
 #version 450
-// The vertex of draw: positions in pixels, from the top left of the target.
+// The vertex of gpudraw: positions in pixels, from the top left of the target.
 layout(push_constant) uniform Target { vec2 size; } target;
 layout(location = 0) in vec2 position;
 layout(location = 1) in vec2 uv;

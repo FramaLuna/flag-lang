@@ -16,7 +16,7 @@ Every function of the standard library, module by module.
 - [ttf](#ttf): TrueType fonts and glyph bitmaps
 - [bits](#bits): fixed-size bit sets
 - [ring](#ring): double-ended queue
-- [draw](#draw): 2D drawing on the GPU for games and app interfaces
+- [gpudraw](#gpudraw): 2D drawing on the GPU for games and app interfaces
 - [window](#window): windows and events on Linux, Windows, and macOS
 - [System and GPU bindings](#system-and-gpu-bindings): `vulkan`, `d3d11`, `metal`, `objc`, `x11`, `win32`, and `cocoa`
 
@@ -1055,12 +1055,12 @@ func main():
 
 ---
 
-## draw
+## gpudraw
 
 Immediate-mode 2D drawing on the GPU for games and app interfaces, using Vulkan on Linux, Direct3D 11 on Windows, and Metal on macOS. It opens its window with [window](#window), and the program draws each frame from scratch.
 
 ```flag
-use draw
+use gpudraw
 use window
 
 func main():
@@ -1079,7 +1079,7 @@ func main():
         draw_text(s, font, "the right arrow moves the ball", 10.0, 10.0, GRAY)
 ```
 
-Positions and sizes are `f64` pixels from the top-left corner. On Linux, `draw` requires Vulkan 1.3 and loads it when the screen opens; without it, the program still starts and `open_screen` returns `DrawError`.
+Positions and sizes are `f64` pixels from the top-left corner. On Linux, `gpudraw` requires Vulkan 1.3 and loads it when the screen opens; without it, the program still starts and `open_screen` returns `DrawError`.
 
 #### The screen
 
@@ -1166,7 +1166,7 @@ type Rect:
 
 #### Text
 
-- `default_font(s: Screen, size: f64) -> Font`: returns the bundled DejaVu Sans font (`draw` includes it). `size` is in pixels, from the top of the tallest letter to the bottom of the lowest.
+- `default_font(s: Screen, size: f64) -> Font`: returns the bundled DejaVu Sans font (`gpudraw` includes it). `size` is in pixels, from the top of the tallest letter to the bottom of the lowest.
 - `load_font(s: Screen, path: &strview, size: f64) -> Font|DrawError` and `font_from_bytes(s: Screen, data: &strview, size: f64) -> Font|DrawError`: loads a TrueType font (see [ttf](#ttf)).
 - `draw_text(s, font, text, x, y, color)`: draws text with the top-left corner of the first line at `x`, `y`; newlines start new lines.
 - `measure_text(s: Screen, font: Font, text: &strview) -> (f64, f64)`: returns the width of the widest line and the total height of all lines.
