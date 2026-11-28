@@ -1057,14 +1057,19 @@ func main():
 
 ## gpudraw
 
-Immediate-mode 2D drawing on the GPU for games and app interfaces, using Vulkan on Linux, Direct3D 11 on Windows, and Metal on macOS. It opens its window with [window](#window), and the program draws each frame from scratch.
+Immediate-mode 2D drawing on the GPU for games and app interfaces, using Vulkan on Linux, Direct3D 11 on Windows, and Metal on macOS. It draws on a window opened with [window](#window), and the program draws each frame from scratch.
 
 ```flag
 use gpudraw
 use window
 
 func main():
-    s := open_screen("Flag", 800, 450)
+    w := open("Flag", 800, 450)
+    if w is WindowError:
+        eprint(w)
+        return
+    defer close(w)
+    s := open_screen(w)
     if s is DrawError:
         eprint(s)
         return
@@ -1083,12 +1088,11 @@ Positions and sizes are `f64` pixels from the top-left corner. On Linux, `gpudra
 
 #### The screen
 
-- `open_screen(title: &strview, width: i32, height: i32) -> Screen|DrawError`: opens a window and sets up the GPU for drawing in it.
-- `close_screen(s: Screen)`: closes the screen and frees its resources.
-- `frame(s: Screen, wait: bool = false) -> bool`: presents the frame drawn since the last call, reads pending events, and starts the next frame; returns `false` once the user closes the window. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting.
+- `open_screen(w: Window) -> Screen|DrawError`: sets up the GPU for drawing on a window opened with `window.open`. Opening the window first shows its color at once while `open_screen` connects to the GPU, which can take a few hundred milliseconds.
+- `close_screen(s: Screen)`: frees what the screen created and leaves the window open. Close the screen before closing the window; a window may take another screen after one closes.
+- `frame(s: Screen, wait: bool = false) -> bool`: presents the frame drawn since the last call, reads the window's pending events, and starts the next frame; returns `false` once the user closes the window. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting. While a screen is open, read events through `events(s)` and the input functions instead of `poll` or `wait`.
 - `frame_time(s: Screen) -> f64`: seconds elapsed since the previous frame.
 - `size(s: Screen) -> (i32, i32)` and `scale(s: Screen) -> f64`: window drawing area and display scale (see [window](#window)).
-- `window_of(s: Screen) -> Window`: returns the window for `set_title`, `set_cursor`, the clipboard, and the rest of [window](#window).
 - `events(s: Screen) -> &listview[Event]`: returns every event received since the previous frame in order (a **view**, valid until the next `frame` or `close_screen`).
 
 Each frame starts cleared to black. Calling `clear(s: Screen, color: Color)` before drawing sets the starting color; calling it later paints the color over the whole target, blended like any shape and inside the current clip.
@@ -1111,6 +1115,8 @@ Keyboard and mouse state in the current frame, updated from [window](#window) ev
 - `typed(s: Screen) -> u32?`: returns the next character typed in this frame, or `null`.
 
 #### Colors
+
+`Color` is defined in [window](#window):
 
 ```flag
 type Color:
@@ -1220,20 +1226,30 @@ All sizes and positions are in pixels on every system. `scale` returns the numbe
 
 #### Opening and closing
 
-- `open(title: &strview, width: i32, height: i32) -> Window|WindowError`: opens a window with a `width` by `height` pixel drawing area. Fails when no display is available (for example, when no X server is available at `DISPLAY`).
+- `open(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}) -> Window|WindowError`: opens a window with a `width` by `height` pixel drawing area. `bar = false` opens it without the system title bar and borders, so the drawing area takes the whole window and the program draws its own bar. `color` fills the window from the moment it appears until the program draws on it (its alpha is ignored). Fails when no display is available (for example, when no X server is available at `DISPLAY`).
 - `close(w: Window)`: closes the window and frees its resources.
 
 ```flag
+type Color:
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
 type error WindowError:
     reason: &strview
 ```
+
+A window opened with `bar = false` still resizes from its edges. On Linux and Windows, the outer 6 pixels times `scale` of the drawing area belong to the resize borders, where a press does not arrive as `MouseDown` (on Linux, the left button only; on Windows, no mouse events arrive there), except while the window is maximized or fullscreen. On Windows it keeps its shadow and snapping by dragging to the screen edges, and maximizes to the area without the taskbar; Windows 11 does not show its snap layout menu over the program's own maximize button. On macOS it has square corners and no traffic-light buttons, and macOS itself resizes it.
 
 #### Events
 
 - `poll(w: Window) -> Event?`: returns the next pending event without blocking, or `null` when none is waiting. Call it in a loop each frame until it returns `null`.
 - `wait(w: Window) -> Event`: blocks until the next event arrives and returns it. Use this in programs that redraw only when something happens.
+- `wait_for(w: Window, seconds: f64) -> Event?`: like `wait`, but returns `null` when no event arrives in that time.
+- `wake(w: Window)`: may be called from any thread to wake a thread waiting in `wait` or `wait_for` with a `Woken` event. The window must stay open while other threads may call `wake`.
 
-`Event` is `Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|MouseUp|Scrolled`:
+`Event` is `Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|MouseUp|Scrolled|Woken`:
 
 | Event | Fields | When |
 |---|---|---|
@@ -1246,6 +1262,7 @@ type error WindowError:
 | `MouseMoved` | `x: f64`, `y: f64` | The pointer moved, in pixels from the top-left corner of the drawing area. |
 | `MouseDown`, `MouseUp` | `button: Button`, `x: f64`, `y: f64`, `mods: Mods` | A mouse button was pressed or released. |
 | `Scrolled` | `x: f64`, `y: f64` | The mouse wheel or trackpad scrolled. One wheel notch is `1.0`; positive `y` scrolls up and positive `x` scrolls left. |
+| `Woken` | | Sent by `wake`. |
 
 `Mods` reports which modifier keys were held: `shift`, `control`, `alt`, and `super` (Windows or Command), all `bool`.
 
@@ -1257,10 +1274,30 @@ type error WindowError:
 
 - `size(w: Window) -> (i32, i32)`: width and height of the drawing area, in pixels.
 - `scale(w: Window) -> f64`: pixels per system point.
+- `position(w: Window) -> (i32, i32)` and `set_position(w: Window, x: i32, y: i32)`: top-left corner of the drawing area, in pixels from the top-left corner of the first screen. On Linux some window managers place a window that has a bar off by the size of that bar.
 - `set_title(w: Window, title: &strview)`: sets the window title.
 - `set_size(w: Window, width: i32, height: i32)`: resizes the drawing area, in pixels.
+- `minimize(w: Window)`, `maximize(w: Window)`, `restore(w: Window)`, and `maximized(w: Window) -> bool`: minimizes, maximizes, restores (undoing minimize or maximize), or reports whether the window is maximized. On Linux these are requests to the window manager and take effect later, when its events are read by `poll` or `wait`; `Resized` arrives when the drawing area changes.
+- `drag(w: Window)`: call on a `MouseDown` of the left button (for example over the program's own bar) to move the window with the pointer until the button is released. The system takes the release, so `drag` itself delivers a `MouseUp` event. On Windows it returns only when the button is released.
 - `set_fullscreen(w: Window, on: bool)`: enters or exits fullscreen mode.
 - `set_cursor(w: Window, shape: CursorShape)`: sets the pointer cursor over the window. `CursorShape` is `CursorArrow|CursorText|CursorHand|CursorCrosshair|CursorResizeH|CursorResizeV|CursorResizeAll|CursorNotAllowed|CursorHidden`.
+
+```flag
+use window
+
+func main():
+    w := open("Custom Bar", 640, 480, bar = false, color = Color{30, 30, 36, 255})
+    if w is WindowError:
+        eprint(w)
+        return
+    defer close(w)
+    while true:
+        e := wait(w)
+        if e is Closed or e is KeyDown and e.key == KeyEscape:
+            return
+        if e is MouseDown and e.button == MouseLeft and e.y < 32.0:
+            drag(w)
+```
 
 #### Clipboard
 
@@ -1283,7 +1320,7 @@ given := VkXlibSurfaceCreateInfoKHR{sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREAT
 _ = vkCreateXlibSurfaceKHR(instance, given, 0 as *VkAllocationCallbacks, ptr(surface))
 ```
 
-Links `libX11.so.6` on Linux, `user32` and `kernel32` on Windows, and `libobjc` plus the `AppKit` and `Foundation` frameworks on macOS.
+Links `libX11.so.6` on Linux, `user32`, `kernel32`, `gdi32`, and `dwmapi` on Windows, and `libobjc` plus the `AppKit` and `Foundation` frameworks on macOS.
 
 ---
 
