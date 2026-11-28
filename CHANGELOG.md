@@ -6,13 +6,14 @@
 
 - **`gpudraw`:** 2D drawing on the GPU for games and app interfaces on a window the program opens with `window`, using Vulkan on Linux, Direct3D 11 on Windows, and Metal on macOS. Supports rectangles, rounded rectangles, borders, shadows, circles, lines, triangles, polygons, gradients, arcs, textures, TrueType text (with DejaVu Sans bundled), render targets, clips, a 2D camera, and keyboard and mouse state. `frame(s, wait = true)` sleeps until an event arrives for programs that redraw only on input. See [gpudraw](docs/Library.md#gpudraw).
 - **`png` and `ttf`:** `png` reads every PNG the specification allows and writes RGBA images; `ttf` reads TrueType fonts and renders antialiased glyphs. See [png](docs/Library.md#png) and [ttf](docs/Library.md#ttf).
-- **`window`:** Cross-platform window and event API for Linux (X11), Windows, and macOS, supporting physical key positions, input-method text input, mouse, scrolling, resizing, focus, cursor shapes, clipboard, fullscreen, display scale, windows with no title bar and of any color, dragging, minimize, maximize, restore, position, waiting with a time limit, and waking from another thread. `native(w)` returns the platform handles needed to create a GPU surface. See [window](docs/Library.md#window).
+- **`window`:** Cross-platform window and event API for Linux (X11), Windows, and macOS, supporting physical key positions, input-method text input, mouse, scrolling, resizing, focus, cursor shapes, clipboard, fullscreen, display scale, windows with no title bar and of any color, dragging, minimize, maximize, restore, position, waiting with a time limit, and waking from another thread. `native(w)` returns the platform handles needed to create a GPU surface. On Linux it loads `libX11.so.6` when a window opens, so programs need no `libX11` to start or cross-compile. See [window](docs/Library.md#window).
 - **System and GPU bindings:** Added `vulkan`, `d3d11` (with DXGI), `metal`, `objc`, `x11`, `win32`, and `cocoa`, declaring everything their headers offer under C names for direct GPU and window-system calls. Generated from official headers by `tools/bindings`, with tests checking that every struct of `x11`, `vulkan`, `win32`, and `d3d11` matches its C size. See [System and GPU bindings](docs/Library.md#system-and-gpu-bindings).
 
 ### Changed
 
 - **`raylib` is gone:** Replaced by `gpudraw` on every platform, with no prebuilt library to bundle or install. `gpudraw` has its own API rather than raylib's; migrate programs to opening a window with `window.open`, calling `open_screen` on it, and using `frame` and the drawing functions in `gpudraw`.
 - **Libraries link when used:** An `extern` block now links its library only when the program uses one of its functions or variables. Empty blocks still always link. See [extern](docs/Reference.md#extern).
+- **Faster overload declarations:** Compiling a program that uses libraries with many functions of the same name is faster, because each declaration compares a hash of its parameter types and `where` condition before comparing syntax trees.
 
 ## 0.7.0
 

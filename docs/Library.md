@@ -1130,7 +1130,7 @@ Constants: `BLACK`, `WHITE`, `GRAY`, `RED`, `GREEN`, `BLUE`, `YELLOW`, `ORANGE`,
 
 #### Shapes
 
-Rectangles, circles, and lines have smooth edges at any size; rounded corners, borders, and shadows cost the same as a plain rectangle. Triangles, polygons, gradients, and arcs have hard edges.
+Every shape has smooth edges at any size, including through a rotated or zoomed camera; rounded corners, borders, and shadows cost the same as a plain rectangle. Only the edges of a texture drawn rotated stay hard. Two shapes that share a slanted edge show a faint line along it because each fades over a pixel, so draw a mesh of triangles as one polygon where possible.
 
 - `fill_rect(s, x, y, width, height, color)` and `stroke_rect(s, x, y, width, height, thickness, color)`: filled or outlined rectangle; a stroke is drawn inside the rectangle with that thickness.
 - `fill_round_rect(s, x, y, width, height, radius, color)` and `stroke_round_rect(s, x, y, width, height, radius, thickness, color)`: filled or outlined rounded rectangle.
@@ -1165,7 +1165,7 @@ type Rect:
 
 - `load_texture(s: Screen, path: &strview, smooth: bool = true) -> Texture|DrawError`: loads a PNG file as a texture (see [png](#png)). `smooth` blends pixels when scaled; `false` keeps them sharp for pixel art.
 - `texture_from_image(s: Screen, image: Image, smooth: bool = true) -> Texture` and `texture_from_pixels(s: Screen, width: i32, height: i32, pixels: &listview[u8], smooth: bool = true) -> Texture`: creates a texture from 8-bit RGBA pixels, rows top to bottom.
-- `update_texture(s: Screen, texture: Texture, pixels: &listview[u8])`: replaces all pixels of the texture.
+- `update_texture(s: Screen, texture: Texture, pixels: &listview[u8])`: replaces all pixels of the texture. What the frame drew with it before the call keeps the old pixels; what it draws after uses the new ones. Use it only on textures created with `load_texture`, `texture_from_image`, or `texture_from_pixels`, not on a target's `texture`.
 - `free_texture(s: Screen, texture: Texture)`: frees the texture.
 - `draw_texture(s, texture, x, y, tint)`: draws the whole texture at its size, multiplied by `tint` (`WHITE` leaves it unchanged).
 - `draw_texture_part(s, texture, source: Rect, dest: Rect, rotation, tint)`: draws the `source` pixels of the texture stretched into `dest`, rotated by `rotation` degrees around its center.
@@ -1226,7 +1226,7 @@ All sizes and positions are in pixels on every system. `scale` returns the numbe
 
 #### Opening and closing
 
-- `open(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}) -> Window|WindowError`: opens a window with a `width` by `height` pixel drawing area. `bar = false` opens it without the system title bar and borders, so the drawing area takes the whole window and the program draws its own bar. `color` fills the window from the moment it appears until the program draws on it (its alpha is ignored). Fails when no display is available (for example, when no X server is available at `DISPLAY`).
+- `open(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}) -> Window|WindowError`: opens a window with a `width` by `height` pixel drawing area. `bar = false` opens it without the system title bar and borders, so the drawing area takes the whole window and the program draws its own bar. `color` fills the window from the moment it appears until the program draws on it (its alpha is ignored). Fails when no display is available (for example, when X11 is not installed or no X server is available at `DISPLAY`).
 - `close(w: Window)`: closes the window and frees its resources.
 
 ```flag
@@ -1310,9 +1310,11 @@ func main():
 
 | System | Fields |
 |---|---|
-| Linux | `display: *x11.Display`, `window: x11.Window` |
+| Linux | `display: *x11.Display`, `window: x11.Window`, `xlib: *Xlib` |
 | Windows | `hwnd: HWND`, `instance: HINSTANCE` |
 | macOS | `window: *NSWindow`, `view: *NSView` |
+
+On Linux, `xlib` points to a struct whose `extern func` fields hold the Xlib functions that `window` loaded under their C names (for example, `n.xlib.XFlush(n.display)`). It includes only the functions `window` uses and stays valid until the window closes.
 
 ```flag
 n := native(w) # on Linux, a Vulkan surface for the window
@@ -1320,7 +1322,7 @@ given := VkXlibSurfaceCreateInfoKHR{sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREAT
 _ = vkCreateXlibSurfaceKHR(instance, given, 0 as *VkAllocationCallbacks, ptr(surface))
 ```
 
-Links `libX11.so.6` on Linux, `user32`, `kernel32`, `gdi32`, and `dwmapi` on Windows, and `libobjc` plus the `AppKit` and `Foundation` frameworks on macOS.
+On Linux, `window` loads `libX11.so.6` when a window opens rather than linking it: a program starts without X11 (with `open` returning `WindowError`), and a program using `window` or `gpudraw` can be cross-compiled for Linux from a system with no `libX11`. Links `user32`, `kernel32`, `gdi32`, and `dwmapi` on Windows, and `libobjc` plus the `AppKit` and `Foundation` frameworks on macOS.
 
 ---
 
