@@ -157,7 +157,68 @@ priv func border(s: *State, x: i32, y: i32) -> i64:
     return row * 3 + column
 
 where @linux():
+    # the functions of Xlib, loaded when a window opens, so a program without X11 still starts; in the order of XLIB
+    type Xlib:
+        XAllocColor: extern func(*Display, Colormap, *XColor) -> i32
+        XChangeProperty: extern func(*Display, x11.Window, Atom, Atom, i32, i32, *u8, i32) -> i32
+        XCheckTypedWindowEvent: extern func(*Display, x11.Window, i32, *XEvent) -> i32
+        XCloseDisplay: extern func(*Display) -> i32
+        XCloseIM: extern func(XIM) -> i32
+        XConvertSelection: extern func(*Display, Atom, Atom, Atom, x11.Window, Time) -> i32
+        XCreateBitmapFromData: extern func(*Display, Drawable, cstr, u32, u32) -> Pixmap
+        XCreateFontCursor: extern func(*Display, u32) -> x11.Cursor
+        XCreateIC: extern func(XIM, cstr, i64, cstr, x11.Window, cstr, x11.Window, cstr) -> XIC
+        XCreatePixmapCursor: extern func(*Display, Pixmap, Pixmap, *XColor, *XColor, u32, u32) -> x11.Cursor
+        XCreateWindow: extern func(*Display, x11.Window, i32, i32, u32, u32, u32, i32, u32, *Visual, u64, *XSetWindowAttributes) -> x11.Window
+        XDefaultColormap: extern func(*Display, i32) -> Colormap
+        XDefaultRootWindow: extern func(*Display) -> x11.Window
+        XDefaultScreen: extern func(*Display) -> i32
+        XDefineCursor: extern func(*Display, x11.Window, x11.Cursor) -> i32
+        XDestroyIC: extern func(XIC)
+        XDestroyWindow: extern func(*Display, x11.Window) -> i32
+        XFilterEvent: extern func(*XEvent, x11.Window) -> i32
+        XFlush: extern func(*Display) -> i32
+        XFree: extern func(*bytes) -> i32
+        XFreeCursor: extern func(*Display, x11.Cursor) -> i32
+        XFreePixmap: extern func(*Display, Pixmap) -> i32
+        XGetSelectionOwner: extern func(*Display, Atom) -> x11.Window
+        XGetWindowProperty: extern func(*Display, x11.Window, Atom, i64, i64, i32, Atom, *Atom, *i32, *u64, *u64, **u8) -> i32
+        XIconifyWindow: extern func(*Display, x11.Window, i32) -> i32
+        XInitThreads: extern func() -> i32
+        XInternAtom: extern func(*Display, cstr, i32) -> Atom
+        XMapWindow: extern func(*Display, x11.Window) -> i32
+        XMaxRequestSize: extern func(*Display) -> i64
+        XMoveWindow: extern func(*Display, x11.Window, i32, i32) -> i32
+        XNextEvent: extern func(*Display, *XEvent) -> i32
+        XOpenDisplay: extern func(cstr) -> *Display
+        XOpenIM: extern func(*Display, *_XrmHashBucketRec, cstr, cstr) -> XIM
+        XPending: extern func(*Display) -> i32
+        XQueryPointer: extern func(*Display, x11.Window, *x11.Window, *x11.Window, *i32, *i32, *i32, *i32, *u32) -> i32
+        XResizeWindow: extern func(*Display, x11.Window, u32, u32) -> i32
+        XResourceManagerString: extern func(*Display) -> cstr
+        XRootWindow: extern func(*Display, i32) -> x11.Window
+        XSelectInput: extern func(*Display, x11.Window, i64) -> i32
+        XSendEvent: extern func(*Display, x11.Window, i32, i64, *XEvent) -> i32
+        XSetICFocus: extern func(XIC)
+        XSetLocaleModifiers: extern func(cstr) -> cstr
+        XSetSelectionOwner: extern func(*Display, Atom, x11.Window, Time) -> i32
+        XSetWMNormalHints: extern func(*Display, x11.Window, *XSizeHints)
+        XSetWMProtocols: extern func(*Display, x11.Window, *Atom, i32) -> i32
+        XStoreName: extern func(*Display, x11.Window, cstr) -> i32
+        XTranslateCoordinates: extern func(*Display, x11.Window, x11.Window, i32, i32, *i32, *i32, *x11.Window) -> i32
+        XUngrabPointer: extern func(*Display, Time) -> i32
+        XUnsetICFocus: extern func(XIC)
+        XkbSetDetectableAutoRepeat: extern func(*Display, i32, *i32) -> i32
+        XrmDestroyDatabase: extern func(XrmDatabase)
+        XrmGetResource: extern func(XrmDatabase, cstr, cstr, *cstr, *XrmValue) -> i32
+        XrmGetStringDatabase: extern func(cstr) -> XrmDatabase
+        XrmInitialize: extern func()
+        Xutf8LookupString: extern func(XIC, *XKeyPressedEvent, cstr, i32, *KeySym, *i32) -> i32
+
+    XLIB: array[&strview, 55] = ["XAllocColor", "XChangeProperty", "XCheckTypedWindowEvent", "XCloseDisplay", "XCloseIM", "XConvertSelection", "XCreateBitmapFromData", "XCreateFontCursor", "XCreateIC", "XCreatePixmapCursor", "XCreateWindow", "XDefaultColormap", "XDefaultRootWindow", "XDefaultScreen", "XDefineCursor", "XDestroyIC", "XDestroyWindow", "XFilterEvent", "XFlush", "XFree", "XFreeCursor", "XFreePixmap", "XGetSelectionOwner", "XGetWindowProperty", "XIconifyWindow", "XInitThreads", "XInternAtom", "XMapWindow", "XMaxRequestSize", "XMoveWindow", "XNextEvent", "XOpenDisplay", "XOpenIM", "XPending", "XQueryPointer", "XResizeWindow", "XResourceManagerString", "XRootWindow", "XSelectInput", "XSendEvent", "XSetICFocus", "XSetLocaleModifiers", "XSetSelectionOwner", "XSetWMNormalHints", "XSetWMProtocols", "XStoreName", "XTranslateCoordinates", "XUngrabPointer", "XUnsetICFocus", "XkbSetDetectableAutoRepeat", "XrmDestroyDatabase", "XrmGetResource", "XrmGetStringDatabase", "XrmInitialize", "Xutf8LookupString"]
+
     type State:
+        xlib: *Xlib
         display: *Display
         handle: x11.Window
         im: XIM
@@ -188,6 +249,7 @@ where @linux():
     type Native:
         display: *Display
         window: x11.Window
+        xlib: *Xlib
 
     # a window that takes owned in pieces, each one after it deletes the last
     priv type Transfer:
@@ -203,65 +265,77 @@ where @linux():
     EDGE_CURSORS: array[u32, 9] = [XC_top_left_corner, XC_top_side, XC_top_right_corner, XC_left_side, XC_left_ptr, XC_right_side, XC_bottom_left_corner, XC_bottom_side, XC_bottom_right_corner]
 
     func open(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}) -> Window|WindowError:
-        _ = XInitThreads() # a program of Flag may call Xlib from many threads
+        loader := load_library("libX11.so.6")
+        if loader is LoadError:
+            return WindowError{"cannot open window; X11 is not installed (no libX11.so.6)"}
+        xlib := heap(Xlib{})
+        for k, name in XLIB:
+            found := symbol(loader, name)
+            if found == null:
+                free(xlib)
+                return WindowError{"cannot open window; libX11.so.6 has no " + name}
+            ((xlib as *bytes + k * 8) as **bytes).* = found
+        _ = xlib.XInitThreads() # a program of Flag may call Xlib from many threads
         _ = setlocale(0, "") # LC_CTYPE, so the input method gives text in UTF-8
-        _ = XSetLocaleModifiers("")
-        display := XOpenDisplay(0 as cstr)
+        _ = xlib.XSetLocaleModifiers("")
+        display := xlib.XOpenDisplay(0 as cstr)
         if display as u64 == 0:
+            free(xlib)
             return WindowError{"cannot open window; no X server at DISPLAY"}
-        screen := XDefaultScreen(display)
+        screen := xlib.XDefaultScreen(display)
         given: XSetWindowAttributes
         given.event_mask = KeyPressMask or KeyReleaseMask or ButtonPressMask or ButtonReleaseMask or PointerMotionMask or StructureNotifyMask or FocusChangeMask or PropertyChangeMask
         shade := XColor{red = u16(color.r) * 257, green = u16(color.g) * 257, blue = u16(color.b) * 257}
-        _ = XAllocColor(display, XDefaultColormap(display, screen), ptr(shade))
+        _ = xlib.XAllocColor(display, xlib.XDefaultColormap(display, screen), ptr(shade))
         given.background_pixel = shade.pixel
-        handle := XCreateWindow(display, XRootWindow(display, screen), 0, 0, u32(width), u32(height), 0, CopyFromParent, InputOutput, 0 as *Visual, CWEventMask or CWBackPixel, ptr(given))
-        s := heap(State{display = display, handle = handle, width = width, height = height, bar = bar})
-        s.closing = XInternAtom(display, "WM_DELETE_WINDOW", False)
-        _ = XSetWMProtocols(display, handle, ptr(s.closing), 1)
-        s.waking = XInternAtom(display, "FLAG_WAKE", False)
-        s.arranged = XInternAtom(display, "_NET_WM_STATE", False)
+        handle := xlib.XCreateWindow(display, xlib.XRootWindow(display, screen), 0, 0, u32(width), u32(height), 0, CopyFromParent, InputOutput, 0 as *Visual, CWEventMask or CWBackPixel, ptr(given))
+        s := heap(State{xlib = xlib, display = display, handle = handle, width = width, height = height, bar = bar})
+        s.closing = xlib.XInternAtom(display, "WM_DELETE_WINDOW", False)
+        _ = xlib.XSetWMProtocols(display, handle, ptr(s.closing), 1)
+        s.waking = xlib.XInternAtom(display, "FLAG_WAKE", False)
+        s.arranged = xlib.XInternAtom(display, "_NET_WM_STATE", False)
         hints := XSizeHints{flags = PWinGravity, win_gravity = StaticGravity} # a position is that of the drawing area
-        XSetWMNormalHints(display, handle, ptr(hints))
+        xlib.XSetWMNormalHints(display, handle, ptr(hints))
         if not bar:
-            motif := XInternAtom(display, "_MOTIF_WM_HINTS", False)
+            motif := xlib.XInternAtom(display, "_MOTIF_WM_HINTS", False)
             plain: array[i64, 5] = [2, 0, 0, 0, 0] # the flag for decorations, and none of them
-            _ = XChangeProperty(display, handle, motif, motif, 32, PropModeReplace, ptr(plain[0]) as *u8, 5)
-        s.clipboard = XInternAtom(display, "CLIPBOARD", False)
-        s.utf8 = XInternAtom(display, "UTF8_STRING", False)
-        s.targets = XInternAtom(display, "TARGETS", False)
-        s.incoming = XInternAtom(display, "FLAG_CLIPBOARD", False)
-        s.incr = XInternAtom(display, "INCR", False)
-        s.piece = XMaxRequestSize(display) * 4 - 1024
-        _ = XkbSetDetectableAutoRepeat(display, True, 0 as *i32) # a held key sends presses only, not a release before each
-        s.im = XOpenIM(display, 0 as XrmDatabase, 0 as cstr, 0 as cstr)
+            _ = xlib.XChangeProperty(display, handle, motif, motif, 32, PropModeReplace, ptr(plain[0]) as *u8, 5)
+        s.clipboard = xlib.XInternAtom(display, "CLIPBOARD", False)
+        s.utf8 = xlib.XInternAtom(display, "UTF8_STRING", False)
+        s.targets = xlib.XInternAtom(display, "TARGETS", False)
+        s.incoming = xlib.XInternAtom(display, "FLAG_CLIPBOARD", False)
+        s.incr = xlib.XInternAtom(display, "INCR", False)
+        s.piece = xlib.XMaxRequestSize(display) * 4 - 1024
+        _ = xlib.XkbSetDetectableAutoRepeat(display, True, 0 as *i32) # a held key sends presses only, not a release before each
+        s.im = xlib.XOpenIM(display, 0 as XrmDatabase, 0 as cstr, 0 as cstr)
         if s.im as u64 != 0:
-            s.ic = XCreateIC(s.im, XNInputStyle, i64(XIMPreeditNothing or XIMStatusNothing), XNClientWindow, handle, XNFocusWindow, handle, 0 as cstr)
-        resources := XResourceManagerString(display)
+            s.ic = xlib.XCreateIC(s.im, XNInputStyle, i64(XIMPreeditNothing or XIMStatusNothing), XNClientWindow, handle, XNFocusWindow, handle, 0 as cstr)
+        resources := xlib.XResourceManagerString(display)
         if resources as u64 != 0:
-            XrmInitialize()
-            database := XrmGetStringDatabase(resources)
+            xlib.XrmInitialize()
+            database := xlib.XrmGetStringDatabase(resources)
             kind := 0 as cstr
             found: XrmValue
-            if XrmGetResource(database, "Xft.dpi", "Xft.Dpi", ptr(kind), ptr(found)) != 0 and found.addr as u64 != 0:
+            if xlib.XrmGetResource(database, "Xft.dpi", "Xft.Dpi", ptr(kind), ptr(found)) != 0 and found.addr as u64 != 0:
                 s.scale = strtod(found.addr, 0 as *bytes) / 96.0
-            XrmDestroyDatabase(database)
-        w := Window{s, Native{display, handle}}
+            xlib.XrmDestroyDatabase(database)
+        w := Window{s, Native{display, handle, xlib}}
         set_title(w, title)
-        _ = XMapWindow(display, handle)
-        _ = XFlush(display)
+        _ = xlib.XMapWindow(display, handle)
+        _ = xlib.XFlush(display)
         return w
 
     func close(w: Window):
         s := w.state
         if s.ic as u64 != 0:
-            XDestroyIC(s.ic)
+            s.xlib.XDestroyIC(s.ic)
         if s.im as u64 != 0:
-            _ = XCloseIM(s.im)
+            _ = s.xlib.XCloseIM(s.im)
         if s.cursor != 0:
-            _ = XFreeCursor(s.display, s.cursor)
-        _ = XDestroyWindow(s.display, s.handle)
-        _ = XCloseDisplay(s.display)
+            _ = s.xlib.XFreeCursor(s.display, s.cursor)
+        _ = s.xlib.XDestroyWindow(s.display, s.handle)
+        _ = s.xlib.XCloseDisplay(s.display)
+        free(s.xlib)
         free(s.owned)
         free(s.sending)
         free(s.events)
@@ -270,13 +344,13 @@ where @linux():
     priv func pump(s: *State, limit: f64):
         waiting := limit > FOREVER / 2.0
         end := clock() + limit
-        while not waiting and XPending(s.display) == 0 and clock() < end:
+        while not waiting and s.xlib.XPending(s.display) == 0 and clock() < end:
             sleep(min(0.005, max(end - clock(), 0.0))) # another thread, as one of Vulkan, may be the one that reads the connection
-        while waiting or XPending(s.display) > 0:
+        while waiting or s.xlib.XPending(s.display) > 0:
             waiting = false
             e: XEvent
-            _ = XNextEvent(s.display, ptr(e))
-            if XFilterEvent(ptr(e), 0) != 0: # the input method took it
+            _ = s.xlib.XNextEvent(s.display, ptr(e))
+            if s.xlib.XFilterEvent(ptr(e), 0) != 0: # the input method took it
                 continue
             switch i32(e):
             case KeyPress:
@@ -287,7 +361,7 @@ where @linux():
                 if s.ic as u64 != 0:
                     text: array[u8, 64]
                     status: i32
-                    n := Xutf8LookupString(s.ic, ptr(k), ptr(text[0]) as cstr, 63, 0 as *KeySym, ptr(status))
+                    n := s.xlib.Xutf8LookupString(s.ic, ptr(k), ptr(text[0]) as cstr, 63, 0 as *KeySym, ptr(status))
                     if status == XLookupChars or status == XLookupBoth:
                         text[n] = 0
                         typed(s, view(ptr(text[0]) as cstr))
@@ -329,9 +403,9 @@ where @linux():
             case FocusIn, FocusOut:
                 on := i32(e) == FocusIn
                 if s.ic as u64 != 0 and on:
-                    XSetICFocus(s.ic)
+                    s.xlib.XSetICFocus(s.ic)
                 elif s.ic as u64 != 0:
-                    XUnsetICFocus(s.ic)
+                    s.xlib.XUnsetICFocus(s.ic)
                 append(s.events, Focus{on})
             case ClientMessage:
                 c := XClientMessageEvent(e)
@@ -344,18 +418,18 @@ where @linux():
                 reply := XSelectionEvent{type = SelectionNotify, display = s.display, requestor = r.requestor, selection = r.selection, target = r.target, property = r.property, time = r.time}
                 if r.target == s.targets:
                     offered: array[Atom, 2] = [s.targets, s.utf8]
-                    _ = XChangeProperty(s.display, r.requestor, r.property, XA_ATOM, 32, PropModeReplace, ptr(offered[0]) as *u8, 2)
+                    _ = s.xlib.XChangeProperty(s.display, r.requestor, r.property, XA_ATOM, 32, PropModeReplace, ptr(offered[0]) as *u8, 2)
                 elif r.target == s.utf8 and s.owned.len > s.piece: # in pieces, each one after the requestor deletes the last
                     total := s.owned.len
-                    _ = XSelectInput(s.display, r.requestor, PropertyChangeMask)
-                    _ = XChangeProperty(s.display, r.requestor, r.property, s.incr, 32, PropModeReplace, ptr(total) as *u8, 1)
+                    _ = s.xlib.XSelectInput(s.display, r.requestor, PropertyChangeMask)
+                    _ = s.xlib.XChangeProperty(s.display, r.requestor, r.property, s.incr, 32, PropModeReplace, ptr(total) as *u8, 1)
                     append(s.sending, Transfer{r.requestor, r.property, 0})
                 elif r.target == s.utf8 and s.owned.len > 0:
-                    _ = XChangeProperty(s.display, r.requestor, r.property, s.utf8, 8, PropModeReplace, ptr(s.owned.*) as *u8, i32(s.owned.len))
+                    _ = s.xlib.XChangeProperty(s.display, r.requestor, r.property, s.utf8, 8, PropModeReplace, ptr(s.owned.*) as *u8, i32(s.owned.len))
                 else:
                     reply.property = None
                 sent: XEvent = reply
-                _ = XSendEvent(s.display, r.requestor, False, 0, ptr(sent))
+                _ = s.xlib.XSendEvent(s.display, r.requestor, False, 0, ptr(sent))
             case SelectionClear:
                 s.owned.len = 0
                 s.sending.len = 0
@@ -364,27 +438,27 @@ where @linux():
                 if p.window == s.handle and p.atom == s.arranged:
                     s.maximized = false
                     s.fullscreen = false
-                    tall := XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False)
-                    full := XInternAtom(s.display, "_NET_WM_STATE_FULLSCREEN", False)
+                    tall := s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False)
+                    full := s.xlib.XInternAtom(s.display, "_NET_WM_STATE_FULLSCREEN", False)
                     kind: Atom
                     format: i32
                     count: u64
                     after: u64
                     data := 0 as *u8
-                    _ = XGetWindowProperty(s.display, s.handle, s.arranged, 0, 64, False, XA_ATOM, ptr(kind), ptr(format), ptr(count), ptr(after), ptr(data))
+                    _ = s.xlib.XGetWindowProperty(s.display, s.handle, s.arranged, 0, 64, False, XA_ATOM, ptr(kind), ptr(format), ptr(count), ptr(after), ptr(data))
                     for k in 0..i64(count):
                         found := ((data as *bytes + k * 8) as *Atom).*
                         s.maximized = s.maximized or found == tall
                         s.fullscreen = s.fullscreen or found == full
                     if data as u64 != 0:
-                        _ = XFree(data as *bytes)
+                        _ = s.xlib.XFree(data as *bytes)
                 for k, sent in s.sending:
                     if p.window == sent.requestor and p.atom == sent.property and p.state == PropertyDelete:
                         part := min(s.piece, s.owned.len - sent.given)
-                        _ = XChangeProperty(s.display, sent.requestor, sent.property, s.utf8, 8, PropModeReplace, (ptr(s.owned.*) as *bytes + sent.given) as *u8, i32(part))
+                        _ = s.xlib.XChangeProperty(s.display, sent.requestor, sent.property, s.utf8, 8, PropModeReplace, (ptr(s.owned.*) as *bytes + sent.given) as *u8, i32(part))
                         sent.given += part
                         if part == 0: # the empty piece says it is all there
-                            _ = XSelectInput(s.display, sent.requestor, NoEventMask)
+                            _ = s.xlib.XSelectInput(s.display, sent.requestor, NoEventMask)
                             s.sending[k] = s.sending[-1]
                             s.sending.len -= 1
                         break
@@ -440,31 +514,34 @@ where @linux():
 
     func set_title(w: Window, title: &strview):
         s := w.state
-        _ = XStoreName(s.display, s.handle, cstr(title))
-        _ = XChangeProperty(s.display, s.handle, XInternAtom(s.display, "_NET_WM_NAME", False), s.utf8, 8, PropModeReplace, cstr(title) as *u8, i32(title.len))
-        _ = XFlush(s.display)
+        _ = s.xlib.XStoreName(s.display, s.handle, cstr(title))
+        _ = s.xlib.XChangeProperty(s.display, s.handle, s.xlib.XInternAtom(s.display, "_NET_WM_NAME", False), s.utf8, 8, PropModeReplace, cstr(title) as *u8, i32(title.len))
+        _ = s.xlib.XFlush(s.display)
 
     func set_size(w: Window, width: i32, height: i32):
-        _ = XResizeWindow(w.state.display, w.state.handle, u32(width), u32(height))
-        _ = XFlush(w.state.display)
+        s := w.state
+        _ = s.xlib.XResizeWindow(s.display, s.handle, u32(width), u32(height))
+        _ = s.xlib.XFlush(s.display)
 
     func set_fullscreen(w: Window, on: bool):
         s := w.state
-        ask(s, s.arranged, [1 if on else 0, i64(XInternAtom(s.display, "_NET_WM_STATE_FULLSCREEN", False)), 0, 1, 0])
+        ask(s, s.arranged, [1 if on else 0, i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_FULLSCREEN", False)), 0, 1, 0])
 
     func minimize(w: Window):
-        _ = XIconifyWindow(w.state.display, w.state.handle, XDefaultScreen(w.state.display))
-        _ = XFlush(w.state.display)
+        s := w.state
+        _ = s.xlib.XIconifyWindow(s.display, s.handle, s.xlib.XDefaultScreen(s.display))
+        _ = s.xlib.XFlush(s.display)
 
     func maximize(w: Window):
         fill(w.state, 1)
 
     func restore(w: Window):
-        _ = XMapWindow(w.state.display, w.state.handle)
-        fill(w.state, 0)
+        s := w.state
+        _ = s.xlib.XMapWindow(s.display, s.handle)
+        fill(s, 0)
 
     priv func fill(s: *State, on: i64):
-        ask(s, s.arranged, [on, i64(XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False)), i64(XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_HORZ", False)), 1, 0])
+        ask(s, s.arranged, [on, i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False)), i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_HORZ", False)), 1, 0])
 
     func maximized(w: Window) -> bool:
         return w.state.maximized
@@ -474,13 +551,13 @@ where @linux():
         message := XClientMessageEvent{type = ClientMessage, window = s.handle, message_type = what, format = 32}
         message.data = data
         sent: XEvent = message
-        _ = XSendEvent(s.display, XDefaultRootWindow(s.display), False, SubstructureRedirectMask or SubstructureNotifyMask, ptr(sent))
-        _ = XFlush(s.display)
+        _ = s.xlib.XSendEvent(s.display, s.xlib.XDefaultRootWindow(s.display), False, SubstructureRedirectMask or SubstructureNotifyMask, ptr(sent))
+        _ = s.xlib.XFlush(s.display)
 
     # moves or resizes the window with the pointer, until its button is released
     priv func move(s: *State, x: i32, y: i32, direction: i64):
-        _ = XUngrabPointer(s.display, CurrentTime)
-        ask(s, XInternAtom(s.display, "_NET_WM_MOVERESIZE", False), [x, y, direction, 1, 1])
+        _ = s.xlib.XUngrabPointer(s.display, CurrentTime)
+        ask(s, s.xlib.XInternAtom(s.display, "_NET_WM_MOVERESIZE", False), [x, y, direction, 1, 1])
 
     func drag(w: Window):
         s := w.state
@@ -491,37 +568,39 @@ where @linux():
         x: i32
         y: i32
         state: u32
-        _ = XQueryPointer(s.display, s.handle, ptr(root), ptr(child), ptr(root_x), ptr(root_y), ptr(x), ptr(y), ptr(state))
+        _ = s.xlib.XQueryPointer(s.display, s.handle, ptr(root), ptr(child), ptr(root_x), ptr(root_y), ptr(x), ptr(y), ptr(state))
         move(s, root_x, root_y, DIRECTIONS[INSIDE])
         append(s.events, MouseUp{MouseLeft, f64(x), f64(y), mods_of(state)}) # the window manager takes the real one
 
     func position(w: Window) -> (i32, i32):
+        s := w.state
         x: i32
         y: i32
         child: x11.Window
-        _ = XTranslateCoordinates(w.state.display, w.state.handle, XDefaultRootWindow(w.state.display), 0, 0, ptr(x), ptr(y), ptr(child))
+        _ = s.xlib.XTranslateCoordinates(s.display, s.handle, s.xlib.XDefaultRootWindow(s.display), 0, 0, ptr(x), ptr(y), ptr(child))
         return x, y
 
     func set_position(w: Window, x: i32, y: i32):
-        _ = XMoveWindow(w.state.display, w.state.handle, x, y)
-        _ = XFlush(w.state.display)
+        s := w.state
+        _ = s.xlib.XMoveWindow(s.display, s.handle, x, y)
+        _ = s.xlib.XFlush(s.display)
 
     func wake(w: Window):
         n := w.native
-        sent: XEvent = XClientMessageEvent{type = ClientMessage, window = n.window, message_type = XInternAtom(n.display, "FLAG_WAKE", False), format = 32}
-        _ = XSendEvent(n.display, n.window, False, 0, ptr(sent))
-        _ = XFlush(n.display)
+        sent: XEvent = XClientMessageEvent{type = ClientMessage, window = n.window, message_type = n.xlib.XInternAtom(n.display, "FLAG_WAKE", False), format = 32}
+        _ = n.xlib.XSendEvent(n.display, n.window, False, 0, ptr(sent))
+        _ = n.xlib.XFlush(n.display)
 
     func set_cursor(w: Window, shape: CursorShape):
         s := w.state
         if s.cursor != 0:
-            _ = XFreeCursor(s.display, s.cursor)
+            _ = s.xlib.XFreeCursor(s.display, s.cursor)
         if shape == CursorHidden:
             blank: array[u8, 1] = [0]
-            pixmap := XCreateBitmapFromData(s.display, s.handle, ptr(blank[0]) as cstr, 1, 1)
+            pixmap := s.xlib.XCreateBitmapFromData(s.display, s.handle, ptr(blank[0]) as cstr, 1, 1)
             color: XColor
-            s.cursor = XCreatePixmapCursor(s.display, pixmap, pixmap, ptr(color), ptr(color), 0, 0)
-            _ = XFreePixmap(s.display, pixmap)
+            s.cursor = s.xlib.XCreatePixmapCursor(s.display, pixmap, pixmap, ptr(color), ptr(color), 0, 0)
+            _ = s.xlib.XFreePixmap(s.display, pixmap)
         else:
             glyph: u32 = XC_left_ptr
             switch shape:
@@ -541,26 +620,26 @@ where @linux():
                 glyph = XC_X_cursor
             case:
                 pass
-            s.cursor = XCreateFontCursor(s.display, glyph)
+            s.cursor = s.xlib.XCreateFontCursor(s.display, glyph)
         show_cursor(s)
 
     # that of the border under the pointer, or the one of the program
     priv func show_cursor(s: *State):
         if s.edge != INSIDE:
-            sides := XCreateFontCursor(s.display, EDGE_CURSORS[s.edge])
-            _ = XDefineCursor(s.display, s.handle, sides)
-            _ = XFreeCursor(s.display, sides) # the window keeps it
+            sides := s.xlib.XCreateFontCursor(s.display, EDGE_CURSORS[s.edge])
+            _ = s.xlib.XDefineCursor(s.display, s.handle, sides)
+            _ = s.xlib.XFreeCursor(s.display, sides) # the window keeps it
         else:
-            _ = XDefineCursor(s.display, s.handle, s.cursor)
-        _ = XFlush(s.display)
+            _ = s.xlib.XDefineCursor(s.display, s.handle, s.cursor)
+        _ = s.xlib.XFlush(s.display)
 
     func clipboard(w: Window) -> &str:
         s := w.state
         text: &str = heap("")
-        if XGetSelectionOwner(s.display, s.clipboard) == s.handle:
+        if s.xlib.XGetSelectionOwner(s.display, s.clipboard) == s.handle:
             text += s.owned
             return text
-        _ = XConvertSelection(s.display, s.clipboard, s.utf8, s.incoming, s.handle, CurrentTime)
+        _ = s.xlib.XConvertSelection(s.display, s.clipboard, s.utf8, s.incoming, s.handle, CurrentTime)
         e: XEvent
         if not arrived(s, SelectionNotify, ptr(e)) or XSelectionEvent(e).property == None:
             return text
@@ -576,7 +655,7 @@ where @linux():
     # waits a second at most for an event of this kind on the window
     priv func arrived(s: *State, kind: i32, e: *XEvent) -> bool:
         for tries in 0..200:
-            if XCheckTypedWindowEvent(s.display, s.handle, kind, e) != 0:
+            if s.xlib.XCheckTypedWindowEvent(s.display, s.handle, kind, e) != 0:
                 return true
             sleep(0.005)
         return false
@@ -588,19 +667,19 @@ where @linux():
         count: u64
         after: u64
         data := 0 as *u8
-        if XGetWindowProperty(s.display, s.handle, s.incoming, 0, 0x7fff_ffff, True, AnyPropertyType, ptr(kind), ptr(format), ptr(count), ptr(after), ptr(data)) != Success or data as u64 == 0:
+        if s.xlib.XGetWindowProperty(s.display, s.handle, s.incoming, 0, 0x7fff_ffff, True, AnyPropertyType, ptr(kind), ptr(format), ptr(count), ptr(after), ptr(data)) != Success or data as u64 == 0:
             return 0, 0
         if kind != s.incr:
             text.* += view(data as cstr) # Xlib ends the bytes with a 0
-        _ = XFree(data as *bytes)
+        _ = s.xlib.XFree(data as *bytes)
         return kind, count
 
     func set_clipboard(w: Window, text: &strview):
         s := w.state
         s.owned = text
         s.sending.len = 0 # pieces of the text before are no use
-        _ = XSetSelectionOwner(s.display, s.clipboard, s.handle, CurrentTime)
-        _ = XFlush(s.display)
+        _ = s.xlib.XSetSelectionOwner(s.display, s.clipboard, s.handle, CurrentTime)
+        _ = s.xlib.XFlush(s.display)
 
 where @windows():
     type State:
