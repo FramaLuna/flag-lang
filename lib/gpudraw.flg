@@ -142,6 +142,7 @@ priv type State:
     read: i64 # of text
     events: &list[Event] = heap([])
     freeing: &list[i32] = heap([]) # textures freed while the frame was drawn
+    used: &list[i32] = heap([]) # textures this frame has drawn
     last: f64
     delta: f64
     closed: bool
@@ -184,6 +185,7 @@ func close_screen(s: Screen):
     free(st.text)
     free(st.events)
     free(st.freeing)
+    free(st.used)
     free(st)
 
 # shows the frame drawn, reads what happened, and starts the next one; false once the window is closed
@@ -279,6 +281,7 @@ priv func finish(st: *State):
     for slot in st.freeing:
         gpu_free(ptr(st.gpu), slot)
     st.freeing.len = 0
+    st.used.len = 0
 
 # seconds since the frame before
 func frame_time(s: Screen) -> f64:
@@ -350,6 +353,7 @@ priv func flush(st: *State):
         clip = st.clips[-1]
     gpu_draw(ptr(st.gpu), ptr(st.vertices[0]), st.vertices.len, st.texture, clip, st.target_width, st.target_height)
     st.vertices.len = 0
+    append(st.used, st.texture)
 
 priv func packed(c: Color) -> u32:
     return u32(c.r) or (u32(c.g) << 8) or (u32(c.b) << 16) or (u32(c.a) << 24)
@@ -427,45 +431,120 @@ func line(s: Screen, x1: f64, y1: f64, x2: f64, y2: f64, thickness: f64, color: 
     shape(s.state, (x1 + x2) / 2.0, (y1 + y2) / 2.0, sqrt(dx * dx + dy * dy) / 2.0 + half, half, atan2(dy, dx), half, 0.0, 0.0, color)
 
 func fill_triangle(s: Screen, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, color: Color):
-    st := s.state
-    if batch(st, st.white):
-        c := packed(color)
-        corner(st, x1, y1, 0.0, 0.0, c)
-        corner(st, x2, y2, 0.0, 0.0, c)
-        corner(st, x3, y3, 0.0, 0.0, c)
+    polygon(s.state, ptr([Point{x1, y1}, Point{x2, y2}, Point{x3, y3}]), ptr([color]))
 
-# a convex polygon, from its first point to each pair after it
+# a convex polygon
 func fill_polygon(s: Screen, points: &listview[Point], color: Color):
-    for k in 2..points.len:
-        fill_triangle(s, points[0].x, points[0].y, points[k - 1].x, points[k - 1].y, points[k].x, points[k].y, color)
+    polygon(s.state, points, ptr([color]))
 
 # a rectangle whose color goes from each corner to the others
 func gradient_rect(s: Screen, x: f64, y: f64, width: f64, height: f64, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color):
-    st := s.state
-    if batch(st, st.white):
-        corner(st, x, y, 0.0, 0.0, packed(top_left))
-        corner(st, x + width, y, 0.0, 0.0, packed(top_right))
-        corner(st, x + width, y + height, 0.0, 0.0, packed(bottom_right))
-        corner(st, x, y, 0.0, 0.0, packed(top_left))
-        corner(st, x + width, y + height, 0.0, 0.0, packed(bottom_right))
-        corner(st, x, y + height, 0.0, 0.0, packed(bottom_left))
+    polygon(s.state, ptr([Point{x, y}, Point{x + width, y}, Point{x + width, y + height}, Point{x, y + height}]), ptr([top_left, top_right, bottom_right, bottom_left]))
+
+# half a pixel of the target, seen through the camera
+priv func half_pixel(st: *State) -> f64:
+    c := st.camera
+    if c is Camera and c.zoom != 0.0:
+        return 0.5 / abs(c.zoom)
+    return 0.5
+
+# a convex polygon whose edge fades over a pixel; the points after the last color share it
+priv func polygon(st: *State, points: &listview[Point], colors: &listview[Color]):
+    if points.len < 3 or not batch(st, st.white):
+        return
+    area := 0.0
+    for k, p in points:
+        next := points[(k + 1) % points.len]
+        area += p.x * next.y - next.x * p.y
+    reach := half_pixel(st)
+    if area < 0.0: # counterclockwise, so what is outside is on the other side
+        reach = -reach
+    first := Point{0.0, 0.0} # of the part inside that has all its color
+    inside := Point{0.0, 0.0}
+    outside := Point{0.0, 0.0}
+    for k in 0..points.len + 1:
+        p := points[k % points.len]
+        before := outward(points[(k + points.len - 1) % points.len], p)
+        after := outward(p, points[(k + 1) % points.len])
+        middle := Point{(before.x + after.x) / 2.0, (before.y + after.y) / 2.0}
+        length := middle.x * middle.x + middle.y * middle.y
+        far := reach * min(1.0 / max(length, 0.000001), 16.0) # a sharp corner goes farther than the edges, but not without end
+        full := colors[min(k % points.len, colors.len - 1)]
+        faded := Color{full.r, full.g, full.b, 0}
+        near := Point{p.x - middle.x * far, p.y - middle.y * far}
+        out := Point{p.x + middle.x * far, p.y + middle.y * far}
+        if k == 0:
+            first = near
+        else:
+            last := colors[min(k - 1, colors.len - 1)]
+            gone := Color{last.r, last.g, last.b, 0}
+            if k > 1 and k < points.len:
+                corner(st, first.x, first.y, 0.0, 0.0, packed(colors[0]))
+                corner(st, inside.x, inside.y, 0.0, 0.0, packed(last))
+                corner(st, near.x, near.y, 0.0, 0.0, packed(full))
+            corner(st, inside.x, inside.y, 0.0, 0.0, packed(last))
+            corner(st, outside.x, outside.y, 0.0, 0.0, packed(gone))
+            corner(st, out.x, out.y, 0.0, 0.0, packed(faded))
+            corner(st, inside.x, inside.y, 0.0, 0.0, packed(last))
+            corner(st, out.x, out.y, 0.0, 0.0, packed(faded))
+            corner(st, near.x, near.y, 0.0, 0.0, packed(full))
+        inside = near
+        outside = out
+
+# away from a clockwise polygon, across its edge from a to b, 1 long
+priv func outward(a: Point, b: Point) -> Point:
+    x := b.x - a.x
+    y := b.y - a.y
+    length := sqrt(x * x + y * y)
+    if length == 0.0:
+        return Point{0.0, 0.0}
+    return Point{y / length, -x / length}
 
 # a piece of a ring, from start to end in degrees clockwise from the right; inner 0 gives a pie slice
 func fill_arc(s: Screen, x: f64, y: f64, inner: f64, outer: f64, start: f64, end: f64, color: Color):
     st := s.state
     if not batch(st, st.white):
         return
-    c := packed(color)
-    steps := max(i64(abs(end - start) / 360.0 * outer), 4) # a segment for each pixel of the edge, about
-    for k in 0..steps:
-        a := (start + (end - start) * f64(k) / f64(steps)) * PI / 180.0
-        b := (start + (end - start) * f64(k + 1) / f64(steps)) * PI / 180.0
-        corner(st, x + cos(a) * inner, y + sin(a) * inner, 0.0, 0.0, c)
-        corner(st, x + cos(a) * outer, y + sin(a) * outer, 0.0, 0.0, c)
-        corner(st, x + cos(b) * outer, y + sin(b) * outer, 0.0, 0.0, c)
-        corner(st, x + cos(a) * inner, y + sin(a) * inner, 0.0, 0.0, c)
-        corner(st, x + cos(b) * outer, y + sin(b) * outer, 0.0, 0.0, c)
-        corner(st, x + cos(b) * inner, y + sin(b) * inner, 0.0, 0.0, c)
+    half := half_pixel(st)
+    middle := (inner + outer) / 2.0
+    radii: array[f64, 4] = [max(inner - half, 0.0), min(inner + half, middle), max(outer - half, middle), outer + half]
+    shown: array[bool, 4] = [inner <= 0.0, true, true, false] # the edges fade over a pixel
+    way := 1.0 if end >= start else -1.0
+    steps := max(i64(abs(end - start) / 360.0 * outer * 0.5 / half), 4) # a segment for each pixel of the edge, about
+    cut := abs(end - start) < 360.0 # its ends fade too, half a pixel to each side
+    before: array[Point, 4]
+    seen := false
+    for k in 0..steps + (3 if cut else 1):
+        turn := k
+        shift := 0.0
+        here := true
+        if cut:
+            turn = min(max(k - 1, 0), steps)
+            here = k != 0 and k != steps + 2
+            if k < 2:
+                shift = half if here else -half
+            elif k > steps:
+                shift = -half if here else half
+        angle := (start + (end - start) * f64(turn) / f64(steps)) * PI / 180.0
+        now: array[Point, 4]
+        for r in 0..4:
+            now[r] = Point{x + cos(angle) * radii[r] - sin(angle) * shift * way, y + sin(angle) * radii[r] + cos(angle) * shift * way}
+        if k > 0:
+            for r in 0..3:
+                solid := packed(color)
+                faded := packed(Color{color.r, color.g, color.b, 0})
+                a := solid if seen and shown[r] else faded
+                b := solid if seen and shown[r + 1] else faded
+                c := solid if here and shown[r + 1] else faded
+                d := solid if here and shown[r] else faded
+                corner(st, before[r].x, before[r].y, 0.0, 0.0, a)
+                corner(st, before[r + 1].x, before[r + 1].y, 0.0, 0.0, b)
+                corner(st, now[r + 1].x, now[r + 1].y, 0.0, 0.0, c)
+                corner(st, before[r].x, before[r].y, 0.0, 0.0, a)
+                corner(st, now[r + 1].x, now[r + 1].y, 0.0, 0.0, c)
+                corner(st, now[r].x, now[r].y, 0.0, 0.0, d)
+        before = now
+        seen = here
 
 # ---------- textures ----------
 
@@ -493,7 +572,15 @@ func update_texture(s: Screen, texture: Texture, pixels: &listview[u8]):
     st := s.state
     if st.texture == texture.slot:
         flush(st)
-    gpu_update(ptr(st.gpu), texture.slot, 0, 0, texture.width, texture.height, ptr(pixels[0]))
+    g := ptr(st.gpu)
+    if not contains(st.used, texture.slot):
+        gpu_update(g, texture.slot, 0, 0, texture.width, texture.height, ptr(pixels[0]))
+        return
+    old := g.textures[texture.slot] # the GPU still has to draw it in this frame
+    fresh := gpu_texture(g, texture.width, texture.height, ptr(pixels[0]), false, old.smooth)
+    g.textures[texture.slot] = g.textures[fresh]
+    g.textures[fresh] = old
+    append(st.freeing, fresh)
 
 func free_texture(s: Screen, texture: Texture):
     st := s.state
@@ -861,6 +948,7 @@ where @linux():
         set: VkDescriptorSet
         width: i32
         height: i32
+        smooth: bool
         target: bool
         live: bool
 
@@ -1181,7 +1269,7 @@ where @linux():
             usage = usage or VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT
             format = g.format
         given := VkImageCreateInfo{sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, imageType = VK_IMAGE_TYPE_2D, format = format, extent = VkExtent3D{u32(width), u32(height), 1}, mipLevels = 1, arrayLayers = 1, samples = VK_SAMPLE_COUNT_1_BIT, tiling = VK_IMAGE_TILING_OPTIMAL, usage = usage, sharingMode = VK_SHARING_MODE_EXCLUSIVE, initialLayout = VK_IMAGE_LAYOUT_UNDEFINED}
-        t := GpuTexture{width = width, height = height, target = target, live = true}
+        t := GpuTexture{width = width, height = height, smooth = smooth, target = target, live = true}
         _ = g.vk.vkCreateImage(g.device, given, NO_ALLOCATOR, ptr(t.image))
         needs: VkMemoryRequirements
         g.vk.vkGetImageMemoryRequirements(g.device, t.image, ptr(needs))
