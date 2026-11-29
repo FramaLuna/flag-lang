@@ -1,6 +1,6 @@
 # Flag
 
-Flag is a compiled programming language, a personal mix of ideas from many languages. This repository holds `flagc`, its compiler.
+This is the compiler for the Flag programming language, my own language, a mix of ideas from lots of programming languages.
 
 ## Quick example
 
@@ -43,8 +43,7 @@ there is no ada
 - Built for Data-Oriented Design (lots of features for data structure definitions)
 - Manual memory management with `defer`, no garbage collector, and arenas that release everything at once, with the same lists, text and maps
 - Optional memory safety at comptime with the `-memory` flag (makes compiling slower)
-- Runtime errors and crashes print the chain of calls of your code, and `-debug` builds for gdb and lldb
-- `flagc test` runs every `func test_name()` in a process of its own, in parallel and with a timeout
+- Built-in testing with `flagc test`
 - Errors as values that can carry data, handled with `is`, `try`, `trust`, `iferror` or a `switch`, and a dropped error doesn't compile
 - Tagged unions, narrowed by `is` and by the cases of a `switch`, and fat pointers built into the syntax
 - Structs compare and hash themselves, so they work as map keys
@@ -52,13 +51,11 @@ there is no ada
 - Threads with `parallel f(x)` and `wait(t)`, a `Lock[T]` that wraps what it guards and works at zero, and bounded `Channel`s
 - Generics support
 - Function and operator overloading, with `where` to choose an overload at compile time
-- Function values, without closures
-- Small functions are inlined and small structs live in registers, `inline func` inlines at every direct call
-- `simd[T, n]`, lanes of numbers in one or two registers with operators that work on all of them, on SSE, NEON and WebAssembly SIMD128
+- SIMD support
 - C ABI FFI to interop with other languages (both ways), with typed C function values, and shared libraries that a program loads and reloads while it runs
-- A small standard library: text, lists, maps, buffered files, folders, other programs, JSON, TCP, UDP and raylib
-- Its own backend, which started as a port of QBE to Flag, for really fast compilation; for example, the compiler builds itself in under three seconds
-- Support for Linux, macOS and Windows, and WebAssembly modules (`-target wasm-wasm32` or `wasm-wasm64`) that `flagc` writes without a C compiler, optimized by the same backend, which run on a WASI host such as wasmtime or Node
+- A standard library: text, lists, maps, files, folders, other programs, JSON, TCP, UDP, PNG images, fonts and GPU drawing
+- Support for Linux, macOS, Windows and Wasm
+- And more
 
 ## Documentation
 
@@ -129,7 +126,7 @@ On Windows, run it from the MSYS2 UCRT64 shell with `CC=gcc`. `build.sh` uses `c
 
 ## Status
 
-Flag is **not** a production-ready programming language.
+Flag is **not** a production-ready programming language, so it can have big breaking changes.
 
 Except for the lexer (`src/lex.flg`), which is the base of the code style, all of the code in the compiler was rewritten by AI.
 
