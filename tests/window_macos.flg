@@ -1,0 +1,83 @@
+use cocoa
+use objc
+use os
+use window
+
+func main() where not @macos():
+    pass
+
+# a click that only this program gets, in points from the top left of the drawing area
+func click(w: Window, x: f64, y: f64) where @macos():
+    pool := init(alloc(NSAutoreleasePool))
+    shown := native(w).window
+    at := CGPoint{x, frame(native(w).view).size.height - y}
+    for kind in [NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp]:
+        e := mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(NSEvent, NSEventType(kind), at, 0, 0.0, windowNumber(shown), 0 as *NSGraphicsContext, 0, 1, 1.0)
+        postEvent_atStart(sharedApplication(NSApplication), e, false)
+    drain(pool)
+
+# what came of the left button to this window
+func presses(w: Window, moving: bool = false) -> (i32, i32) where @macos():
+    downs: i32 = 0
+    ups: i32 = 0
+    end := clock() + 0.5
+    while clock() < end:
+        e := wait_for(w, 0.05)
+        if e is MouseDown:
+            downs += 1
+            if moving:
+                drag(w)
+        elif e is MouseUp:
+            ups += 1
+    return downs, ups
+
+func expect(got: (i32, i32), downs: i32, ups: i32, what: &strview) where @macos():
+    if got != {downs, ups}:
+        print(what, ": ", got.0, " presses and ", got.1, " releases")
+
+func main() where @macos():
+    w := open("Flag test", 320, 240)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    plain := open("Flag test", 320, 240, bar = false)
+    if plain is WindowError:
+        return
+    defer close(plain)
+    _ = presses(w) # what opening them brings
+    _ = presses(plain)
+    click(w, 100.0, 100.0)
+    expect(presses(w), 1, 1, "a click on the drawing area")
+    click(w, 200.0, -10.0)
+    expect(presses(w), 0, 0, "a click on the bar of the system")
+    click(plain, 100.0, 10.0)
+    expect(presses(plain, moving = true), 1, 1, "a click that drags the window")
+    click(plain, 100.0, 100.0)
+    expect(presses(w), 0, 0, "a click on the other window")
+    expect(presses(plain), 1, 1, "a click on the window without a bar")
+    wake(plain)
+    for turn in 0..10:
+        if wait_for(w, 0.05) is Woken:
+            print("waking a window woke the other")
+    if not (wait_for(plain, 1.0) is Woken):
+        print("waking a window did not wake it")
+    set_fullscreen(plain, true)
+    width: i32 = 0
+    for turn in 0..60:
+        _ = wait_for(plain, 0.05)
+        width, _ = size(plain)
+        if width > 320:
+            break
+    if width <= 320:
+        print("a window without a bar does not cover the screen")
+    end := clock() + 1.5 # the end of the change
+    while clock() < end:
+        _ = wait_for(plain, 0.05)
+    set_fullscreen(plain, false)
+    for turn in 0..60:
+        _ = wait_for(plain, 0.05)
+        width, _ = size(plain)
+        if width == 320:
+            break
+    if width != 320:
+        print("a window without a bar does not come back from fullscreen")

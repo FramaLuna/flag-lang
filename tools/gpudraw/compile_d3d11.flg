@@ -1,0 +1,26 @@
+# Compiles shader.hlsl into the bytecode that lib/gpudraw.flg embeds for Direct3D 11. It runs on Windows, in the folder that
+# gets the two files:
+#   flagc -target windows-x86_64 tools/gpudraw/compile_d3d11.flg -o compile_d3d11.exe
+use d3d11
+use fs
+use win32
+
+SHADER = @embed("shader.hlsl")
+
+func compile(entry: cstr, model: cstr, path: &strview):
+    code := 0 as *ID3DBlob
+    errors := 0 as *ID3DBlob
+    if D3DCompile(ptr(SHADER.*) as *bytes, SHADER.len, "shader.hlsl", 0 as *D3D_SHADER_MACRO, 0 as *ID3DInclude, entry, model, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, ptr(code), ptr(errors)) != S_OK:
+        eprint(view(GetBufferPointer(errors) as cstr))
+        exit(1)
+    bytes: &list[u8] = heap([])
+    for k in 0..i64(GetBufferSize(code)):
+        append(bytes, ((GetBufferPointer(code) + k) as *u8).*)
+    failed := write_file(path, view(bytes))
+    if failed is FsError:
+        eprint(failed)
+        exit(1)
+
+func main():
+    compile("vertex_main", "vs_5_0", "gpudraw_vertex.cso")
+    compile("pixel_main", "ps_5_0", "gpudraw_pixel.cso")

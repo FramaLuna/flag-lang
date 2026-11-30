@@ -1,0 +1,33 @@
+use gpudraw
+use window
+use x11
+
+func main() where not @linux() or @riscv64(): # only X11 reads a window back here, and the cross compiler for riscv64 has no libX11
+    pass
+
+func main() where @linux() and not @riscv64():
+    w := open("clear test", 160, 120, color = Color{200, 40, 40, 255})
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    s := open_screen(w)
+    if s is DrawError: # no GPU on this machine
+        return
+    defer close_screen(s)
+    n := native(w)
+    shown := false
+    for turn in 0..200: # the server shows a frame some time after it is sent
+        if not frame(s):
+            return
+        clear(s, Color{30, 200, 90, 255})
+        image := XGetImage(n.display, n.window, 80, 60, 1, 1, AllPlanes, ZPixmap)
+        if image as u64 == 0:
+            continue
+        pixel := (image.data as *u32).* and 0xffffff
+        _ = XFree(image.data as *bytes)
+        _ = XFree(image as *bytes)
+        if pixel == 0x1ec85a:
+            shown = true
+            break
+    if not shown:
+        print("a frame with only a clear does not show its color")

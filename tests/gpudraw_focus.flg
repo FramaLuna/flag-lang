@@ -1,0 +1,54 @@
+use gpudraw
+use os
+use window
+use x11
+
+func main() where not @linux(): # only X11 takes events made by the program
+    pass
+
+func send(w: window.Window, e: XEvent) where @linux():
+    n := native(w)
+    _ = n.xlib.XSendEvent(n.display, n.window, False, 0, ptr(e))
+    _ = n.xlib.XFlush(n.display)
+
+func main() where @linux():
+    w := open("focus test", 160, 120)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    s := open_screen(w)
+    if s is DrawError: # no GPU on this machine
+        return
+    defer close_screen(s)
+    n := native(w)
+    key := XKeyEvent{type = KeyPress, display = n.display, window = n.window, keycode = 38}
+    button := XButtonEvent{type = ButtonPress, display = n.display, window = n.window, button = 1}
+    button.x = 80
+    button.y = 60
+    away := XFocusChangeEvent{type = FocusOut, display = n.display, window = n.window}
+    for turn in 0..2: # the second press is no repeat of the first
+        send(w, key)
+        send(w, button)
+        pressed := false
+        clicked := false
+        for wait in 0..20:
+            _ = frame(s)
+            sleep(0.01)
+            pressed = pressed or key_pressed(s, KeyA)
+            clicked = clicked or mouse_pressed(s, MouseLeft)
+            if pressed and clicked:
+                break
+        if not pressed or not clicked or not key_down(s, KeyA) or not mouse_down(s, MouseLeft):
+            print("turn ", turn, ": the presses did not arrive")
+        send(w, away)
+        released := false
+        unclicked := false
+        for wait in 0..20:
+            _ = frame(s)
+            sleep(0.01)
+            released = released or key_released(s, KeyA)
+            unclicked = unclicked or mouse_released(s, MouseLeft)
+            if released and unclicked:
+                break
+        if not released or not unclicked or key_down(s, KeyA) or mouse_down(s, MouseLeft):
+            print("turn ", turn, ": what was held when the window lost the focus is still held")

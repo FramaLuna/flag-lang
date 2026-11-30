@@ -1,0 +1,142 @@
+use gpudraw
+use png
+use window
+
+func at(image: Image, x: i32, y: i32) -> Color:
+    k := (i64(y) * i64(image.width) + i64(x)) * 4
+    return Color{image.pixels[k], image.pixels[k + 1], image.pixels[k + 2], image.pixels[k + 3]}
+
+func expect(image: Image, x: i32, y: i32, wanted: Color, what: &strview):
+    got := at(image, x, y)
+    if got != wanted:
+        print(what, ": ", got, " instead of ", wanted)
+
+func main():
+    w := open("draw test", 160, 120)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    before := open_screen(w)
+    if before is DrawError: # no GPU on this machine
+        return
+    if frame(before):
+        clear(before, RED)
+    close_screen(before)
+    s := open_screen(w)
+    if s is DrawError:
+        print("the window takes no second screen: ", s.reason)
+        return
+    shapes := new_target(s, 64, 64)
+    words := new_target(s, 128, 48)
+    font := default_font(s, 32.0)
+    if frame(s):
+        begin_target(s, shapes)
+        fill_rect(s, 0.0, 0.0, 64.0, 32.0, RED)
+        fill_circle(s, 32.0, 48.0, 10.0, BLUE)
+        stroke_rect(s, 0.0, 0.0, 64.0, 64.0, 2.0, WHITE)
+        end_target(s)
+        begin_target(s, words)
+        draw_text(s, font, "Flag", 4.0, 4.0, WHITE)
+        end_target(s)
+        clear(s, GRAY)
+        draw_texture(s, shapes.texture, 10.0, 10.0, WHITE)
+    image := read_target(s, shapes)
+    expect(image, 32, 10, RED, "the rectangle")
+    expect(image, 32, 48, BLUE, "the middle of the circle")
+    expect(image, 0, 40, WHITE, "the border")
+    expect(image, 10, 60, TRANSPARENT, "outside the shapes")
+    copy := decode_png(encode_png(image))
+    if copy is PngError:
+        print("the png of the target does not read back: ", copy.reason)
+    elif copy.pixels != image.pixels:
+        print("the png of the target reads back other pixels")
+    else:
+        png.free(copy)
+    png.free(image)
+    text := read_target(s, words)
+    inked := 0
+    for k in 0..i64(text.width) * i64(text.height):
+        if text.pixels[k * 4 + 3] > 128:
+            inked += 1
+    if inked < 100:
+        print("the text left ", inked, " pixels")
+    if frame(s): # a target read halfway keeps what it has
+        begin_target(s, shapes)
+        fill_rect(s, 0.0, 0.0, 64.0, 64.0, RED)
+        png.free(read_target(s, shapes))
+        fill_rect(s, 32.0, 0.0, 32.0, 64.0, BLUE)
+        end_target(s)
+    halves := read_target(s, shapes)
+    expect(halves, 10, 10, RED, "what was drawn before the target was read")
+    expect(halves, 50, 10, BLUE, "what was drawn after the target was read")
+    png.free(halves)
+    if frame(s): # what drew a texture before its update keeps the pixels it had
+        texture := texture_from_pixels(s, 1, 1, ptr([RED.r, RED.g, RED.b, RED.a]), false)
+        begin_target(s, shapes)
+        draw_texture_part(s, texture, Rect{0.0, 0.0, 1.0, 1.0}, Rect{0.0, 0.0, 32.0, 64.0}, 0.0, WHITE)
+        update_texture(s, texture, ptr([BLUE.r, BLUE.g, BLUE.b, BLUE.a]))
+        draw_texture_part(s, texture, Rect{0.0, 0.0, 1.0, 1.0}, Rect{32.0, 0.0, 32.0, 64.0}, 0.0, WHITE)
+        update_texture(s, texture, ptr([GREEN.r, GREEN.g, GREEN.b, GREEN.a]))
+        end_target(s)
+        free_texture(s, texture)
+    updated := read_target(s, shapes)
+    expect(updated, 10, 10, RED, "the texture before its update")
+    expect(updated, 50, 10, BLUE, "the texture after its update")
+    png.free(updated)
+    if frame(s): # edges that fade, and one layer of color inside
+        begin_target(s, shapes)
+        fill_polygon(s, ptr([Point{4.0, 4.0}, Point{20.0, 4.0}, Point{20.0, 20.0}, Point{4.0, 20.0}]), RED)
+        fill_triangle(s, 24.0, 4.0, 62.0, 10.0, 30.0, 28.0, Color{0, 121, 241, 128})
+        fill_arc(s, 16.0, 46.0, 6.0, 14.0, 30.0, 330.0, WHITE)
+        fill_arc(s, 48.0, 46.0, 0.0, 12.0, 0.0, -360.0, Color{0, 200, 80, 128})
+        end_target(s)
+    soft := read_target(s, shapes)
+    expect(soft, 4, 4, RED, "the corner of the square")
+    expect(soft, 3, 10, TRANSPARENT, "beside the square")
+    expect(soft, 19, 19, RED, "the other corner of the square")
+    expect(soft, 20, 10, TRANSPARENT, "beside the square, at its right")
+    expect(soft, 16, 46, TRANSPARENT, "the hole of the arc")
+    expect(soft, 6, 46, WHITE, "the ring of the arc")
+    expect(soft, 26, 46, TRANSPARENT, "the open side of the arc")
+    for part in [{25, 5, 37, 22, 121}, {37, 35, 22, 22, 200}]: # its left and top, its size, and its green
+        faded := 0
+        solid := 0
+        for k in 0..part.2 * part.3:
+            c := at(soft, i32(part.0 + k % part.2), i32(part.1 + k / part.2))
+            if i64(c.a) > 130:
+                print("color ", c, " was drawn twice")
+            elif i64(c.a) > 126:
+                solid += 1
+            elif c.a > 4:
+                faded += 1
+        if solid < 150 or faded < 20:
+            print("the shape of green ", part.4, " has ", solid, " solid and ", faded, " faded pixels")
+    png.free(soft)
+    if frame(s): # through a camera an edge still fades over a pixel of the target
+        begin_target(s, shapes)
+        set_camera(s, Camera{x = 0.0, y = 0.0, zoom = 8.0})
+        fill_rect(s, 1.0, 1.0, 2.0, 2.0, RED)
+        stroke_rect(s, 4.0, 1.0, 3.0, 2.0, 0.5, BLUE)
+        set_camera(s, Camera{x = 0.0, y = 0.0, zoom = 0.125})
+        fill_circle(s, 256.0, 384.0, 96.0, WHITE)
+        reset_camera(s)
+        end_target(s)
+    seen := read_target(s, shapes)
+    expect(seen, 8, 16, RED, "the edge of a rectangle that the camera makes bigger")
+    expect(seen, 7, 16, TRANSPARENT, "beside a rectangle that the camera makes bigger")
+    expect(seen, 35, 16, BLUE, "the border of a rectangle that the camera makes bigger")
+    expect(seen, 36, 16, TRANSPARENT, "inside the border of a rectangle that the camera makes bigger")
+    expect(seen, 32, 48, WHITE, "the middle of a circle that the camera makes smaller")
+    edge := 0
+    for k in 0..64 * 24:
+        a := at(seen, i32(k % 64), i32(36 + k / 64)).a
+        if a > 4 and a < 250:
+            edge += 1
+    if edge < 40:
+        print("the edge of a circle that the camera makes smaller has ", edge, " faded pixels")
+    png.free(seen)
+    width, height := measure_text(s, font, "Flag")
+    if width < 50.0 or width > 90.0 or height < 30.0 or height > 45.0:
+        print("Flag at 32 pixels measures ", width, " by ", height)
+    png.free(text)
+    close_screen(s)

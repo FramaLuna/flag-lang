@@ -1,0 +1,39 @@
+use win32
+use window
+
+func main() where not @windows():
+    pass
+
+# what Windows takes a point of the drawing area for
+func under(w: Window, x: i32, y: i32) -> i64 where @windows():
+    at := POINT{x, y}
+    _ = ClientToScreen(native(w).hwnd, ptr(at))
+    return SendMessageW(native(w).hwnd, WM_NCHITTEST, 0, (i64(at.y) << 16) or (i64(at.x) and 0xffff))
+
+func main() where @windows():
+    w := open("Flag test", 320, 240, bar = false)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    set_position(w, 300, 300)
+    wanted: array[i64, 9] = [HTTOPLEFT, HTTOP, HTTOPRIGHT, HTLEFT, HTCLIENT, HTRIGHT, HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT]
+    xs: array[i32, 3] = [1, 160, 318]
+    ys: array[i32, 3] = [1, 120, 238]
+    for k, want in wanted:
+        got := under(w, xs[k % 3], ys[k / 3])
+        if got != want:
+            print("the point ", xs[k % 3], ", ", ys[k / 3], " is ", got, " instead of ", want)
+    maximize(w)
+    monitor := MONITORINFO{cbSize = @sizeof(MONITORINFO)}
+    _ = GetMonitorInfoW(MonitorFromWindow(native(w).hwnd, MONITOR_DEFAULTTONEAREST), ptr(monitor))
+    x, y := position(w)
+    width, height := size(w)
+    work := monitor.rcWork
+    if not maximized(w) or x != work.left or y != work.top or width != work.right - work.left or height != work.bottom - work.top:
+        print("the maximized drawing area is ", width, " by ", height, " at ", x, ", ", y, " and the screen offers ", work)
+    if under(w, 1, 1) != HTCLIENT:
+        print("a maximized window still has borders")
+    restore(w)
+    width, height = size(w)
+    if maximized(w) or width != 320 or height != 240:
+        print("the restored drawing area is ", width, " by ", height)
