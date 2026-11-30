@@ -1240,7 +1240,7 @@ type error WindowError:
     reason: &strview
 ```
 
-A window opened with `bar = false` still resizes from its edges. On Linux and Windows, the outer 6 pixels times `scale` of the drawing area belong to the resize borders, where a press does not arrive as `MouseDown` (on Linux, the left button only; on Windows, no mouse events arrive there), except while the window is maximized or fullscreen. On Windows it keeps its shadow and snapping by dragging to the screen edges, and maximizes to the area without the taskbar; Windows 11 does not show its snap layout menu over the program's own maximize button. On macOS it has square corners and no traffic-light buttons, and macOS itself resizes it.
+A window opened with `bar = false` still resizes from its edges. On Linux and Windows, the outer 6 pixels times `scale` of the drawing area belong to the resize borders, where a press does not arrive as `MouseDown` (on Linux, the left button only; on Windows, no mouse events arrive there), except while the window is maximized or fullscreen. On Windows it keeps its shadow and snapping by dragging to the screen edges, and maximizes to the area without the taskbar; Windows 11 does not show its snap layout menu over the program's own maximize button. On macOS it has square corners and no traffic-light buttons, and macOS itself resizes it, so a press that resizes does not arrive as `MouseDown` either.
 
 #### Events
 

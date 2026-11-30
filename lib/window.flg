@@ -998,7 +998,7 @@ where @macos():
         hidden: bool
         marked: bool # the input method is composing a character
         delegate: id
-        press: *NSEvent # the last press of the left button, which starts a drag
+        press: *NSEvent # the left button while it is held, which starts a drag
         events: &list[Event] = heap([])
         first: i64
 
@@ -1033,6 +1033,7 @@ where @macos():
             return WindowError{"cannot open window; AppKit returned no window"}
         setReleasedWhenClosed(made, false) # close() releases it
         setAcceptsMouseMovedEvents(made, true)
+        setCollectionBehavior(made, NSWindowCollectionBehaviorFullScreenPrimary) # without a bar it has no other way to fullscreen
         setBackgroundColor(made, colorWithSRGBRed_green_blue_alpha(NSColor, f64(color.r) / 255.0, f64(color.g) / 255.0, f64(color.b) / 255.0, 1.0))
         center(made)
         s := heap(State{app = app, window = made, width = width, height = height})
@@ -1045,6 +1046,11 @@ where @macos():
             _ = class_addIvar(views, "flag_state", 8, 3, "^v")
             _ = class_addProtocol(views, objc_getProtocol("NSTextInputClient"))
             method(views, "acceptsFirstResponder", ptr(flag_yes), "c@:")
+            method(views, "acceptsFirstMouse:", ptr(flag_yes), "c@:@")
+            for name in ["mouseDown:", "rightMouseDown:", "otherMouseDown:"]: # macOS keeps the presses that resize the window
+                method(views, cstr(name), ptr(flag_mouse_down), "v@:@")
+            for name in ["mouseUp:", "rightMouseUp:", "otherMouseUp:"]:
+                method(views, cstr(name), ptr(flag_mouse_up), "v@:@")
             method(views, "keyDown:", ptr(flag_key_down), "v@:@")
             method(views, "insertText:replacementRange:", ptr(flag_insert_text), "v@:@{_NSRange=QQ}")
             method(views, "setMarkedText:selectedRange:replacementRange:", ptr(flag_set_marked_text), "v@:@{_NSRange=QQ}{_NSRange=QQ}")
@@ -1111,6 +1117,18 @@ where @macos():
     export func flag_yes(self: id, command: SEL) -> bool:
         return true
 
+    export func flag_mouse_down(self: id, command: SEL, event: *NSEvent):
+        s := state_slot(self).*
+        x, y := point(s, event)
+        append(s.events, MouseDown{button_of(event), x, y, mods_of(modifierFlags(event))})
+        if button_of(event) == MouseLeft:
+            if s.press as u64 != 0:
+                release(s.press as *NSObject)
+            s.press = retain(event as *NSObject) as *NSEvent
+
+    export func flag_mouse_up(self: id, command: SEL, event: *NSEvent):
+        lift(state_slot(self).*, event)
+
     export func flag_key_down(self: id, command: SEL, event: *NSEvent):
         interpretKeyEvents(self as *NSView, arrayWithObject(NSArray, event as *NSObject)) # the input method answers with the calls below
 
@@ -1154,12 +1172,20 @@ where @macos():
             if event as u64 == 0:
                 break
             until = dateWithTimeIntervalSinceNow(NSDate, 0.0) # after the first, only what is waiting
+            to := s
+            shown := window(event)
+            if shown as u64 != 0:
+                view := contentView(shown)
+                if not isKindOfClass(view as *NSObject, objc_lookUpClass("FlagView")): # a window of the system, as a file panel
+                    sendEvent(s.app, event)
+                    continue
+                to = state_slot(view as id).*
             flags := modifierFlags(event)
             switch type(event):
             case NSEventTypeKeyDown:
-                append(s.events, KeyDown{key_of(keyCode(event)), isARepeat(event), mods_of(flags)})
+                append(to.events, KeyDown{key_of(keyCode(event)), isARepeat(event), mods_of(flags)})
             case NSEventTypeKeyUp:
-                append(s.events, KeyUp{key_of(keyCode(event)), mods_of(flags)})
+                append(to.events, KeyUp{key_of(keyCode(event)), mods_of(flags)})
             case NSEventTypeFlagsChanged:
                 key := key_of(keyCode(event))
                 mask: u64 = NSEventModifierFlagCapsLock
@@ -1172,27 +1198,17 @@ where @macos():
                 elif key == KeyLeftSuper or key == KeyRightSuper:
                     mask = NSEventModifierFlagCommand
                 if (flags and mask) != 0:
-                    append(s.events, KeyDown{key, false, mods_of(flags)})
+                    append(to.events, KeyDown{key, false, mods_of(flags)})
                 else:
-                    append(s.events, KeyUp{key, mods_of(flags)})
+                    append(to.events, KeyUp{key, mods_of(flags)})
             case NSEventTypeMouseMoved, NSEventTypeLeftMouseDragged, NSEventTypeRightMouseDragged, NSEventTypeOtherMouseDragged:
-                x, y := point(s, event)
-                append(s.events, MouseMoved{x, y})
-            case NSEventTypeLeftMouseDown, NSEventTypeRightMouseDown, NSEventTypeOtherMouseDown:
-                x, y := point(s, event)
-                append(s.events, MouseDown{button_of(event), x, y, mods_of(flags)})
-                if type(event) == NSEventTypeLeftMouseDown:
-                    if s.press as u64 != 0:
-                        release(s.press as *NSObject)
-                    s.press = retain(event as *NSObject) as *NSEvent
-            case NSEventTypeLeftMouseUp, NSEventTypeRightMouseUp, NSEventTypeOtherMouseUp:
-                x, y := point(s, event)
-                append(s.events, MouseUp{button_of(event), x, y, mods_of(flags)})
+                x, y := point(to, event)
+                append(to.events, MouseMoved{x, y})
             case NSEventTypeScrollWheel:
                 step := 0.1 if hasPreciseScrollingDeltas(event) else 1.0 # a trackpad gives pixels, a wheel gives lines
-                append(s.events, Scrolled{scrollingDeltaX(event) * step, scrollingDeltaY(event) * step})
+                append(to.events, Scrolled{scrollingDeltaX(event) * step, scrollingDeltaY(event) * step})
             case NSEventTypeApplicationDefined:
-                append(s.events, Woken)
+                append(to.events, Woken)
             sendEvent(s.app, event)
         updateWindows(s.app)
         s.scale = backingScaleFactor(s.window)
@@ -1208,6 +1224,17 @@ where @macos():
             s.focused = focused
             append(s.events, Focus{focused})
         drain(pool)
+
+    # drag ends the press too, and macOS may send the real release after it
+    priv func lift(s: *State, event: *NSEvent):
+        left := button_of(event) == MouseLeft
+        if left and s.press as u64 == 0:
+            return
+        x, y := point(s, event)
+        append(s.events, MouseUp{button_of(event), x, y, mods_of(modifierFlags(event))})
+        if left:
+            release(s.press as *NSObject)
+            s.press = 0 as *NSEvent
 
     priv func point(s: *State, event: *NSEvent) -> (f64, f64):
         at := locationInWindow(event)
@@ -1262,8 +1289,7 @@ where @macos():
         if s.press as u64 == 0:
             return
         performWindowDragWithEvent(s.window, s.press)
-        x, y := point(s, s.press)
-        append(s.events, MouseUp{MouseLeft, x, y, mods_of(modifierFlags(s.press))}) # macOS may keep the real one
+        lift(s, s.press)
 
     # the drawing area in points from the bottom left of the first screen, and the height of that screen
     priv func placed(s: *State) -> (NSRect, f64):
@@ -1285,7 +1311,7 @@ where @macos():
 
     func wake(w: Window):
         pool := init(alloc(NSAutoreleasePool))
-        event := otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(NSEvent, NSEventTypeApplicationDefined, CGPoint{0.0, 0.0}, 0, 0.0, 0, 0 as *NSGraphicsContext, 0, 0, 0)
+        event := otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(NSEvent, NSEventTypeApplicationDefined, CGPoint{0.0, 0.0}, 0, 0.0, windowNumber(w.native.window), 0 as *NSGraphicsContext, 0, 0, 0)
         postEvent_atStart(sharedApplication(NSApplication), event, false)
         drain(pool)
 
