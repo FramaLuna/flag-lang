@@ -1108,7 +1108,7 @@ Printing a `DrawError` shows its reason. A reason that names a file or an error 
 
 Keyboard and mouse state in the current frame, updated from [window](#window) events:
 
-- `key_down(s: Screen, key: Key) -> bool`: returns `true` while the key is held; `key_pressed` and `key_released` report whether it went down or up since the previous frame. The repeats of a held key do not count as presses.
+- `key_down(s: Screen, key: Key) -> bool`: returns `true` while the key is held; `key_pressed` and `key_released` report whether it went down or up since the previous frame. The repeats of a held key do not count as presses. When the window loses the focus, `gpudraw` releases every key and mouse button held, because their releases go to another window.
 - `mouse(s: Screen) -> (f64, f64)`: returns the pointer position.
 - `mouse_down(s: Screen, button: Button) -> bool`: returns `true` while the button is held, with `mouse_pressed` and `mouse_released` for changes since the previous frame.
 - `wheel(s: Screen) -> (f64, f64)`: returns how far the wheel scrolled since the previous frame.
