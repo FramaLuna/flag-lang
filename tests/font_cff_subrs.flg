@@ -1,0 +1,51 @@
+use "font_cff.files/otf"
+use font
+
+func show(title: &strview, data: &bytesview):
+    f := decode_font(data)
+    if f is FontError:
+        print(title, ": ", f)
+        return
+    defer free(f)
+    for glyph in 1..f.glyphs:
+        bitmap: &list[u8] = heap([])
+        defer free(bitmap)
+        g := render_glyph(f, i32(glyph), 0.01, bitmap)
+        print(title, " ", glyph, ": ", g.width, "x", g.height, " at ", g.left, ",", g.top, ", ", bitmap.len)
+
+func main():
+    # a local subroutine, a global one, one that calls both, one that ends the glyph, and one between a width and its stems
+    glyphs: &strview = "endchar\n-107 callsubr endchar\n-107 callgsubr endchar\n-106 callsubr endchar\n-105 callsubr\n-33 -104 callsubr 100 hmoveto 400 300 -400 hlineto endchar"
+    locals: &strview = "100 hmoveto 300 200 -300 hlineto return\n-107 callsubr -107 callgsubr return\n100 hmoveto 200 100 -200 hlineto endchar\n0 20 hstem return"
+    globals: &strview = "500 hmoveto 600 700 -600 hlineto return"
+    few := otf(glyphs, globals, "", locals)
+    defer free(few)
+    show("few", few)
+    many: &str = heap("")
+    defer free(many)
+    for k in 0..1240:
+        many += "return\n"
+    many += "100 hmoveto 200 700 -200 hlineto return"
+    medium := otf("endchar\n109 callsubr endchar\n108 callsubr 109 callgsubr endchar", many, "", many[:])
+    defer free(medium)
+    show("1241", medium)
+    for k in 0..32660:
+        many += "\nreturn"
+    many += "\n100 hmoveto 300 700 -300 hlineto return"
+    large := otf("endchar\n-31528 callsubr endchar\n1133 callsubr endchar", "", "", many[:])
+    defer free(large)
+    show("33902", large)
+    deep: &str = heap("") # sixteen deep is the limit, so one more call ends the glyph
+    defer free(deep)
+    for k in 0..16:
+        deep += "" + (k + 1 - 107) + " callsubr return\n"
+    deep += "100 hmoveto 300 200 -300 hlineto return"
+    nested := otf("endchar\n-106 callsubr endchar\n-107 callsubr endchar\n100 hmoveto 200 100 -200 hlineto -107 callsubr", "", "", deep[:])
+    defer free(nested)
+    show("nested", nested)
+    endless := otf("endchar\n100 hmoveto 200 100 -200 hlineto -107 callsubr\n-107 callgsubr", "100 hmoveto 200 100 -200 hlineto -107 callgsubr", "", "-107 callsubr")
+    defer free(endless)
+    show("endless", endless)
+    none := otf("endchar\n100 hmoveto 200 100 -200 hlineto 5 callsubr -300 callgsubr 100 hmoveto 400 600 -400 hlineto endchar\n100 hmoveto 200 100 -200 hlineto callsubr", "", "", "")
+    defer free(none)
+    show("none", none)

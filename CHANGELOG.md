@@ -1,19 +1,102 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
+
+A major release with broad improvements to the language and its library: types that say who can change a list, a type for bytes, indexing and `for` that any type can define at full speed, and libraries for graphics, sound, images, fonts, and game controllers.
+
+> **Migrating from 0.7:** Most programs need a few renames. The compiler names the new function when you use an old one (`'exists' has been renamed to 'path_exists' in module fs`). Read [Renames and moves](#renames-and-moves) and [Silent breaking changes](#silent-breaking-changes) below.
 
 ### New Features
 
-- **`gpudraw`:** 2D drawing on the GPU for games and app interfaces on a window the program opens with `window`, using Vulkan on Linux, Direct3D 11 on Windows, and Metal on macOS. Supports rectangles, rounded rectangles, borders, shadows, circles, lines, triangles, polygons, gradients, arcs, textures, TrueType text (with DejaVu Sans bundled), render targets, clips, a 2D camera, and keyboard and mouse state. `frame(s, wait = true)` sleeps until an event arrives for programs that redraw only on input. See [gpudraw](docs/Library.md#gpudraw).
-- **`png` and `ttf`:** `png` reads every PNG the specification allows and writes RGBA images; `ttf` reads TrueType fonts and renders antialiased glyphs. See [png](docs/Library.md#png) and [ttf](docs/Library.md#ttf).
-- **`window`:** Cross-platform window and event API for Linux (X11), Windows, and macOS, supporting physical key positions, input-method text input, mouse, scrolling, resizing, focus, cursor shapes, clipboard, fullscreen, display scale, windows with no title bar and of any color, dragging, minimize, maximize, restore, position, waiting with a time limit, and waking from another thread. `native(w)` returns the platform handles needed to create a GPU surface. On Linux it loads `libX11.so.6` when a window opens, so programs need no `libX11` to start or cross-compile. See [window](docs/Library.md#window).
+#### Language
+
+- **`&listslice[T]`:** Elements of a list or array that a function can change but not grow, between the owner `&list[T]` and the read-only `&listview[T]`. An owner converts to a slice or a view, and a slice to a view, never the other way. `sort`, `flip`, and `swap` take a slice. See [Fat pointers](docs/Reference.md#fat-pointers).
+- **`byte`:** A byte of a file, a socket, or a text, distinct from the number `u8`. `*byte` is a raw address. `core` names `&bytes`, `&bytesslice`, and `&bytesview`, and text converts to a `&bytesview` by itself. See [byte and u8](docs/Reference.md#byte-and-u8).
+- **In-place `for`, `reverse` indexes, and `core` operators:** An `operator next` that declares a pointer result (`-> *T|IterationEnd`) yields the element in place, so assigning to the loop variable changes it. An `operator []` gives an assignable element only when it declares a pointer result (`-> *T`), and an `operator reverse` whose state has an `index: i64` field supports `for i, x in reverse x`. The `[]` and `for` of lists, slices, views, and text are now operators of `core` written the same way, and cost the same. See [Protocol operators](docs/Reference.md#protocol-operators).
+- **Conversions that can fail:** An `operator =` can return a value or an error (or `null`), and `try`, `trust`, `iferror`, and `ifnull` convert and handle it at once: `try price: f64 = d["price"]`, `port: i64 = d["port"] iferror 8080`, `name: &strview = d["name"] ifnull "anonymous"`. `try x = v` works on existing variables too. See [Errors](docs/Reference.md#try-trust-iferror-and-ifnull).
+- **Arithmetic in types:** The count of a type can be any integer expression that the compiler knows, such as `words: array[u64, ($$size + 63) / 64]`.
+- **Names for fat pointers:** `type fatptr bytes = &list[byte]` is used as `&bytes`.
+
+#### Library
+
+- **`gpudraw`:** 2D drawing on the GPU for games and app interfaces on a window opened with `window`, using Vulkan on Linux, Direct3D 11 on Windows, and Metal on macOS. Draws rectangles, rounded rectangles, borders, shadows, circles, lines, triangles, polygons, gradients, arcs, textures (with mipmaps on smooth textures so they do not shimmer when drawn smaller), and TrueType and OpenType text (with DejaVu Sans bundled), and rotates rectangles and textures around any point. Includes render targets, screen capture (`read_screen`), clips, a 2D camera, geometry helpers (`overlap`, `contains`, `distance`), color helpers (`color_from_hsv`, `fade`), and keyboard and mouse state (including `mouse_delta`). `frame(s, wait = true)` sleeps until an event arrives for programs that redraw only on input, and `limit` caps frames per second. See [gpudraw](docs/Library.md#gpudraw).
+- **`image`:** Decodes PNG, JPG, BMP, GIF, and QOI images into 8-bit RGBA, and encodes RGBA PNG files. See [image](docs/Library.md#image).
+- **`font`:** Reads TrueType and OpenType (CFF outlines) fonts and renders antialiased glyph bitmaps. See [font](docs/Library.md#font).
+- **`sound`:** Decodes WAV, Ogg Vorbis, and MP3 audio, whole or piece by piece, and encodes WAV. Has no OS dependencies and also builds for WebAssembly. See [sound](docs/Library.md#sound).
+- **`audio`:** Plays sounds, music, and program-generated samples on the default output device or one of `audio_devices()`, on Linux (PulseAudio, PipeWire, or ALSA), Windows (WASAPI), and macOS (AudioQueue). See [audio](docs/Library.md#audio).
+- **`window`:** Cross-platform window and event API for Linux (X11), Windows, and macOS. Supports physical key positions, input-method text input, mouse, scrolling, resizing, fixed-size windows, minimum size (`set_min_size`), focus, `hovered`, cursor shapes, clipboard, fullscreen, display scale, windows with no title bar and of any color, dragging, minimize, maximize, restore, `minimized`, position, waiting with a time limit, and waking from another thread. `native(w)` returns the platform handles needed to create a GPU surface. On Linux it loads `libX11.so.6` when a window opens, so programs need no `libX11` to start or cross-compile. See [window](docs/Library.md#window).
+- **`gamepad`:** Reads game controllers (buttons, sticks, and triggers) and controls rumble on Linux (evdev), Windows (XInput), and macOS (GameController), without requiring a window. See [gamepad](docs/Library.md#gamepad).
 - **System and GPU bindings:** Added `vulkan`, `d3d11` (with DXGI), `metal`, `objc`, `x11`, `win32`, and `cocoa`, declaring everything their headers offer under C names for direct GPU and window-system calls. Generated from official headers by `tools/bindings`, with tests checking that every struct of `x11`, `vulkan`, `win32`, and `d3d11` matches its C size. See [System and GPU bindings](docs/Library.md#system-and-gpu-bindings).
 
 ### Changed
 
-- **`raylib` is gone:** Replaced by `gpudraw` on every platform, with no prebuilt library to bundle or install. `gpudraw` has its own API rather than raylib's; migrate programs to opening a window with `window.open`, calling `open_screen` on it, and using `frame` and the drawing functions in `gpudraw`.
+- **`&listview[T]` only reads:** Changing an element, taking its address, or assigning to the variable of a `for` over a view is an error. Take a `&listslice[T]` to change elements. Slicing a list or an array gives a slice, and `split`, `words`, and `tmp(items)` now return a `&listslice`.
+- **`*bytes` is `*byte`, and text bytes are `byte`:** `bytes` is now the list of bytes `&bytes`. Indexing text (`s[i]`) and dereferencing `cstr` (`c.*`) now give `byte` instead of `u8`. `byte` does not implicitly convert to integers or index a list or array (convert with `u8(...)` or `i64(...)`). `add_byte`, `view(data)`, `snprintf`, and `*array[byte, N]` to `&strview` now use `byte` instead of `u8`.
+- **`fs`, `os`, and `net` work with bytes:** `read_file` returns `&bytes`, `read_bytes` returns a temporary `&bytesview`, `os.random_bytes` takes a `&bytesslice` (instead of `&listview[u8]`), and `write_file`, `append_to_file`, and `send` take a `&bytesview` (text works as it is). `view(data)` shows bytes as text. `@embed` now gives a `&bytesview` instead of `&strview`, so it no longer converts implicitly to `&strview` or `cstr` (use `view(DATA)` for text, or `ptr(DATA.*) as cstr`).
+- **`net` types and unbuffered TCP/UDP:** Renamed `Server`, `Socket`, and `Udp` to `TcpServer`, `TcpConn`, and `UdpSocket`. A `TcpConn` moves bytes directly with unbuffered `send` and `receive` instead of `File`-style `read`, `write`, `read_line`, and `flush`. `open_tcp_server(host, port)` requires `host` first, `poll_conn` accepts without waiting, and `receive` on a `UdpSocket` returns `(Address, &bytesview)|NetError`. See [net](docs/Library.md#net).
+- **`json` reads like a map:** `d["user"]["name"]`, `v[0]`, `for item in v`, and `entries(v)` replace `get`, `item`, and `children`, and assigning a value to a type converts it. See [json](docs/Library.md#json).
+- **`bitset` counts in bits:** `BitSet[100]` holds 100 bits, where `Bits[2]` held two words.
+- **`run_with_output` returns the output** with the exit code instead of filling a `&str`.
+- **Functions named like a built-in type** are an error: `i32 is a built-in type and cannot be redeclared`.
+- **`inline` with `-debug` and `-memory`:** Functions marked `inline` are inlined with `-debug` too, and before `-memory` checks the program.
+- **`raylib` is gone:** Replaced by `gpudraw` for 2D drawing and `audio` for audio on every platform, with no prebuilt library to bundle or install. `gpudraw` has its own API rather than raylib's; migrate programs to opening a window with `open_window`, calling `open_gpu_screen` on it, and using `frame` and the drawing functions in `gpudraw`. 3D drawing, models, and custom shaders have no replacement yet. Programs that need to keep raylib can copy `raylib.flg` from Flag 0.7.0 into a `raylib` folder next to the program, replace `*bytes` with `*byte` in it, write `use "raylib"`, and link a `libraylib.a` with `-cc -L.` (checked on Linux).
+- **Clearer messages:** Many errors of `json`, `net`, `os`, channels, `flagc test`, and `-memory` have new texts, such as `invalid JSON at line 3, column 14: expected ':' after the key`.
 - **Libraries link when used:** An `extern` block now links its library only when the program uses one of its functions or variables. Empty blocks still always link. See [extern](docs/Reference.md#extern).
+
+### Renames and moves
+
+| 0.7 | 0.8 | Notes |
+|---|---|---|
+| `*bytes` | `*byte` | |
+| `flush()`, `flush(f)` | `flush_all_files()`, `flush_file(f)` | |
+| `read(f, into, size)` | `read_bytes(f, size)` | Returns a temporary `&bytesview`, or `null` at the end |
+| `items(text)` | `data: &bytesview = text` | |
+| `fs.exists` | `path_exists` | |
+| `fs.append_file` | `append_to_file` | |
+| `fs.base_name`, `fs.dir_of`, `fs.extension` | `file_name`, `file_dir`, `path_extension` | Now ignore a trailing `/` |
+| `fs.modified_time` | `last_modification_time` | |
+| `os.executable` | `program_path` | |
+| `os.output(command, out)` | `run_with_output(command)` | Returns `(i32, &str)\|FsError` |
+| `os.start` | `spawn` | |
+| `os.symbol`, `os.close(library)` | `find_symbol`, `unload_library` | |
+| `net.listen(port, host)` | `open_tcp_server(host, port)` | The host goes first and is required |
+| `net.accept` | `wait_conn` | |
+| `net.connect`, `net.udp`, `net.address` | `connect_tcp`, `open_udp`, `find_address` | |
+| `net.port`, `net.timeout` | `local_port`, `set_timeout` | |
+| `net.Socket`, `net.Server`, `net.Udp` | `TcpConn`, `TcpServer`, `UdpSocket` | |
+| `read`, `write`, `read_line`, `flush` on `Socket` | `receive`, `send` | Unbuffered; `flush` is removed |
+| `receive(u, into)` on `Udp` | `receive(u)` | Returns `(Address, &bytesview)\|NetError` |
+| `json.Document`, `json.Node` | `Json`, `JNode` | `JNode.text` replaces `from`/`to`; `Document.text` is removed |
+| `get(d, at, "a.b")`, `item(d, at, i)`, `kind(d, at)` | `d["a"]["b"]`, `v[i]`, `kind(v)` | |
+| `number(d, at)`, `integer`, `boolean`, `text` | `x: f64 = v iferror 0.0` | Also `f64\|NotFloat`, `i64\|NotInt`, `bool\|NotBool`, `&strview\|null` |
+| `children(d, at)`, `key`, `count`, `raw` | `for item in v`, `entries(v)`, `len(v)`, `print(v)` | |
+| `use bits`, `Bits[words]` | `use bitset`, `BitSet[bits]` | |
+
+### Silent breaking changes
+
+These still compile, and do something else:
+
+- **Printing or writing bytes shows numbers:** `print(read_file(path))`, `write(f, data)`, and `"text" + data` show `[104, 105]`. Write `view(data)`.
+- **The order of a `&map` with text keys** is different, because its hash is.
+
+### Performance
+
+- **Sorting:** `sort` without a custom comparator compares with `<` in place instead of calling a function; sorting numbers takes about 40% less time.
+- **Loops:** The test of a loop runs once per turn at its end, two counters that go together are one, and a branch whose answer is known is gone. Walking a list takes 5 instructions per element where it took 7. On x86-64, loops start at a multiple of 32 bytes, so the speed of a short one no longer depends on where it lands.
+- **Conditions:** Each side of an `and` or an `or` in a condition jumps straight to where it leads, instead of making a `bool` that is tested again.
+- **Structs:** Code that reads a copy reads the original when nothing changes it in between, and structs of up to 512 bytes stay in registers when the code uses few of their fields.
+- **Maps with long text keys:** Hashing reads 8 bytes at a time.
+- **`json`:** Looking up keys and walking a document are faster.
 - **Faster overload declarations:** Compiling a program that uses libraries with many functions of the same name is faster, because each declaration compares a hash of its parameter types and `where` condition before comparing syntax trees.
+
+### Bug Fixes
+
+- **Conversions with an error or `null` in their result:** With an `operator =` that gives `i64|Late` (or `&strview|null`), writing `n: i64 = clock` compiled and stored garbage. It is now an error that says how to handle the `Late` or `null`.
+- **`inline` in a mutual recursion:** A function marked `inline` that calls one that is not, which calls it back, is no longer rejected.
+- **`-memory` and lists of owners that may be an error:** When a function returns `&list[Frame]|Bad` and each `Frame` holds a list, the path where it is `Bad` no longer warns of a memory leak.
+- **`-memory` and wide elements:** Growing a list inside an element of 4 KB or more no longer overflows the stack of the checker.
+- **`-memory` and returns inside a loop:** Returning a pointer to an element of the list that a `for` walks no longer warns `use after free:`.
+- **`-memory` and copying a field beside an `Arena`, `Lock`, or `Channel`:** Passing or copying a struct's first field when a later field holds an `Arena`, `Lock`, or `Channel` no longer warns about copying that `Arena`, `Lock`, or `Channel`.
 
 ## 0.7.0
 

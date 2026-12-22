@@ -1,0 +1,829 @@
+module audio
+use fs
+use math
+use os
+use sound
+
+type AudioDevice:
+    id: &strview
+    name: &strview
+
+type AudioOutput:
+    id: i64
+
+type Voice:
+    id: i64
+
+type AudioStream:
+    id: i64
+
+type error AudioError:
+    reason: &strview
+
+operator +=(s: *&str, e: AudioError):
+    s.* += e.reason
+
+priv RATE = 48000 # frames per second of the mix, which is stereo
+priv BLOCK = 480 # frames that the thread mixes at a time
+priv SAMPLES = 2 * BLOCK
+priv LATENCY = 4 # blocks that the system keeps ahead
+priv VOICES = 128 # at once, in an output
+priv PLACES = 1 << 24 # for the voices of all outputs, each id says its own
+priv MOST_CHANNELS = 255
+priv LOUDEST = 4.0
+priv FASTEST = 8.0 # frames of a sound for each one of the mix
+priv FADE = 240 # frames from full volume to silence
+priv WINDOW = 1024 # frames that a voice has decoded
+priv PAST = 128 # of them, those that were heard
+priv FRAME = 1 << 32 # of a place
+priv PHASES = 128 # places in a frame that a filter has weights for
+priv REACH = 16 # frames that a filter takes on each side, of a sound that is not faster than the mix
+priv LAYOUTS: array[&strview, 9] = ["", "M", "LR", "LRC", "LRlr", "LRClr", "LRC-lr", "LRC-blr", "LRC-lrlr"] # of the channels of a wav: mono, left, right, center, behind, or not heard
+
+priv type State:
+    id: i64 # of its voice or stream, or 0 when nothing plays
+    out: i64
+    source: SoundDecoder
+    data: &bytes # that the source reads
+    queue: &list[f32] # that the program pushed
+    window: &list[f32] # of the left and then of the right
+    room: i64 # samples that the queue of a stream can have
+    volume: f32
+    pan: f32
+    speed: f64
+    loop: bool
+    paused: bool
+    stopped: bool
+    starved: bool # its queue ended
+    ended: bool # its source ended
+    end: i64 # of the source, in frames of the window
+    filled: i64 = PAST # frames of the window
+    place: i64 = PAST * FRAME # in the window, of what is heard next
+    gains: simd[f32, 4] # of left and right, that follow the volume and the pan
+
+priv type enum Stage:
+    Starting, Playing, Stopping, Failed
+
+priv type Output:
+    id: i64
+    device: &str
+    stage: Stage
+    failure: &str = heap("") # why it found no device
+    volume: f32 = 1.0
+    gain: f32 # that follows the volume
+
+priv type Mixer:
+    outputs: &list[Output] = heap([])
+    states: &list[State] = heap([])
+    begun: i64 # outputs, voices and streams
+    filters: &list[f32] = heap([]) # one after the other
+    filter_ends: array[i64, 65] # by half their reach, 0 until they are made
+    decoded: &list[f32] = heap([])
+
+priv shared context sounding:
+    mixer: Lock[Mixer]
+    run: func(i64) # what the threads run, so a program that starts no output has no code of it
+
+priv extern "c" where not @windows():
+    func pthread_create(thread: *u64, attributes: *byte, run: extern func(*byte) -> *byte, out: *byte) -> i32
+    func pthread_detach(thread: u64) -> i32
+
+func start_audio_output(device: &strview = "") -> AudioOutput|AudioError:
+    m := ptr(sounding.mixer.value)
+    out := 0
+    with lock(sounding.mixer):
+        m.begun += 1
+        out = m.begun
+        append(m.outputs, Output{id = out, device = heap(device)})
+        sounding.run = run
+    where @windows():
+        _ = CloseHandle(CreateThread(0 as *byte, 0, flag_audio_thread, out as *byte, 0, 0 as *u32))
+    where not @windows():
+        thread: u64
+        if pthread_create(ptr(thread), 0 as *byte, flag_audio_thread, out as *byte) == 0:
+            _ = pthread_detach(thread)
+    late := clock() + 5.0
+    while true:
+        sleep(0.001)
+        with lock(sounding.mixer):
+            o := trust output(out)
+            switch o.stage:
+            case Playing:
+                return AudioOutput{out}
+            case Failed:
+                failure := AudioError{tmp(o.failure)}
+                forget(out)
+                return failure
+            case:
+                if clock() > late:
+                    o.stage = Stopping
+                    return AudioError{"cannot start audio; the audio system did not respond"}
+
+func stop_audio_output(out: AudioOutput):
+    with lock(sounding.mixer):
+        o := output(out.id) ifnull return
+        o.stage = Stopping
+        for s in sounding.mixer.value.states:
+            s.stopped = s.stopped or s.out == out.id
+    late := clock() + 1.0
+    while clock() < late:
+        sleep(0.001)
+        with lock(sounding.mixer):
+            if output(out.id) == null:
+                return
+
+func set_master_volume(out: AudioOutput, volume: f64):
+    with lock(sounding.mixer):
+        o := output(out.id) ifnull return
+        o.volume = f32(within(volume, 0.0, LOUDEST))
+
+func play_sound(out: AudioOutput, s: Sound, volume: f64 = 1.0, pan: f64 = 0.0, speed: f64 = 1.0, loop: bool = false) -> Voice:
+    source := SoundDecoder{rate = s.rate, channels = s.channels, frames = s.samples.len / max(s.channels, 1), data = [], next = whole, state = 0 as *byte, floats = heap(s.samples[:])}
+    return Voice{begin(State{out = out.id, source = source, data = heap([]), queue = heap([]), window = heap([])}, volume, pan, speed, loop)}
+
+func play_bytes(out: AudioOutput, data: &bytesview, decoder: func(&bytesview) -> SoundDecoder|SoundError, volume: f64 = 1.0, pan: f64 = 0.0, speed: f64 = 1.0, loop: bool = false) -> Voice|SoundError:
+    copy := heap(data)
+    source := decoder(copy)
+    if source is SoundError:
+        free(copy)
+        return source
+    return Voice{begin(State{out = out.id, source = source, data = copy, queue = heap([]), window = heap([])}, volume, pan, speed, loop)}
+
+func play_stream(out: AudioOutput, rate: i32, channels: i32, seconds: f64 = 0.1) -> AudioStream:
+    source := SoundDecoder{rate = rate, channels = channels, frames = 0, data = [], next = whole, state = 0 as *byte}
+    room := max(i64(within(seconds, 0.01, 10.0) * f64(rate)), 1) * channels
+    return AudioStream{begin(State{out = out.id, source = source, data = heap([]), queue = heap([]), window = heap([]), room = room, starved = true}, 1.0, 0.0, 1.0, false)}
+
+func available_frames(s: AudioStream) -> i64:
+    with lock(sounding.mixer):
+        found := state(s.id) ifnull return 0
+        return (found.room - found.queue.len) / found.source.channels
+
+# how many frames the stream took
+func push_samples(s: AudioStream, samples: &listview[f32]) -> i64:
+    with lock(sounding.mixer):
+        found := state(s.id) ifnull return 0
+        frames := min(available_frames(s), samples.len / found.source.channels)
+        append(found.queue, samples[:frames * found.source.channels])
+        return frames
+
+func is_playing(v: $V) -> bool where $V is Voice|AudioStream:
+    with lock(sounding.mixer):
+        return state(v.id) != null
+
+func set_volume(v: $V, volume: f64) where $V is Voice|AudioStream:
+    with lock(sounding.mixer):
+        s := state(v.id) ifnull return
+        s.volume = f32(within(volume, 0.0, LOUDEST))
+
+func set_pan(v: $V, pan: f64) where $V is Voice|AudioStream:
+    with lock(sounding.mixer):
+        s := state(v.id) ifnull return
+        s.pan = f32(within(pan, -1.0, 1.0))
+
+func set_speed(v: $V, speed: f64) where $V is Voice|AudioStream:
+    with lock(sounding.mixer):
+        s := state(v.id) ifnull return
+        s.speed = within(speed, 0.01, 100.0)
+
+func set_loop(v: Voice, loop: bool):
+    with lock(sounding.mixer):
+        s := state(v.id) ifnull return
+        s.loop = loop
+
+func set_paused(v: $V, paused: bool) where $V is Voice|AudioStream:
+    with lock(sounding.mixer):
+        s := state(v.id) ifnull return
+        s.paused = paused
+
+func stop(v: $V) where $V is Voice|AudioStream:
+    with lock(sounding.mixer):
+        s := state(v.id) ifnull return
+        s.stopped = true
+
+priv func within(x: f64, low: f64, high: f64) -> f64:
+    return min(max(low, x), high) # low for a nan
+
+# the one block of a sound that is decoded already
+priv func whole(d: *SoundDecoder) -> &listview[f32]:
+    return d.floats[:d.frames * d.channels if d.at == 0 else 0]
+
+priv func output(id: i64) -> *Output?:
+    for o in sounding.mixer.value.outputs:
+        if o.id == id:
+            return ptr(o)
+    return null
+
+priv func forget(out: i64):
+    m := ptr(sounding.mixer.value)
+    for s in m.states:
+        if s.id != 0 and s.out == out:
+            finish(s)
+    for k, o in m.outputs:
+        if o.id == out:
+            free(o.device)
+            free(o.failure)
+            _ = remove(m.outputs, k)
+            break
+    if m.outputs.len == 0:
+        free(m.states)
+        free(m.filters)
+        free(m.decoded)
+        m.filter_ends = {}
+
+# of a voice or a stream
+priv func state(id: i64) -> *State?:
+    all := sounding.mixer.value.states
+    k := i64(u64(id) % PLACES)
+    if id == 0 or k >= all.len or all[k].id != id or all[k].stopped:
+        return null
+    return ptr(all[k])
+
+priv func begin(new: State, volume: f64, pan: f64, speed: f64, loop: bool) -> i64:
+    with lock(sounding.mixer):
+        m := ptr(sounding.mixer.value)
+        place := m.states.len
+        playing := 0
+        for k, s in m.states:
+            if s.id == 0:
+                place = min(place, k)
+            elif s.out == new.out:
+                playing += 1
+        o := output(new.out)
+        if o == null or o.stage == Stopping or playing == VOICES or new.source.rate <= 0 or new.source.channels <= 0 or new.source.channels > MOST_CHANNELS:
+            finish(new)
+            return 0
+        if place == m.states.len:
+            append(m.states, new)
+        s := ptr(m.states[place])
+        s.* = new
+        m.begun += 1
+        s.id = m.begun * PLACES + place
+        while s.window.len < 2 * WINDOW:
+            append(s.window, 0.0)
+        v := Voice{s.id}
+        set_volume(v, volume)
+        set_pan(v, pan)
+        set_speed(v, speed)
+        set_loop(v, loop)
+        s.gains = aims(s)
+        return s.id
+
+priv func finish(s: *State):
+    free(s.source)
+    free(s.data)
+    free(s.queue)
+    free(s.window)
+    s.id = 0
+
+priv func aims(s: *State) -> simd[f32, 4]:
+    volume: f32 = 0.0 if s.paused or s.stopped or s.starved else s.volume
+    return [volume * min(1.0 - s.pan, 1.0), volume * min(1.0 + s.pan, 1.0), 0.0, 0.0]
+
+priv func share(speaker: byte, ahead: byte, behind: byte) -> f32:
+    if speaker == 'M' or speaker == ahead:
+        return 1.0
+    if speaker == 'C' or speaker == behind:
+        return 0.70710678
+    return 0.5 if speaker == 'b' else 0.0
+
+# the next frames of an output
+priv func mix(out: i64, block: &listslice[f32]):
+    for x in block:
+        x = 0.0
+    with lock(sounding.mixer):
+        m := ptr(sounding.mixer.value)
+        for s in m.states:
+            if s.id == 0 or s.out != out:
+                continue
+            channels := i64(s.source.channels)
+            pace := min(f64(s.source.rate) * s.speed / RATE, FASTEST) # frames of the sound for each one of the mix
+            step := i64(pace * FRAME)
+            reach := 2 * max(i64(ceil(pace * REACH / 2.0)), REACH / 2)
+            if m.filter_ends[reach / 2] == 0:
+                for phase in 0..=PHASES:
+                    for k in 1 - reach..=reach:
+                        x := (f64(k) - f64(phase) / PHASES) / f64(reach)
+                        angle := PI * REACH * x
+                        weight := (1.0 if angle == 0.0 else sin(angle) / angle) * exp(9.0 * sqrt(1.0 - x * x) - 9.0) * REACH / f64(reach)
+                        append(m.filters, f32(weight) if abs(weight) > 1.0e-9 else 0.0) # so what has the pace of the mix comes out as it is
+                m.filter_ends[reach / 2] = m.filters.len
+            end := m.filter_ends[reach / 2]
+            filter := m.filters[end - (PHASES + 1) * 2 * reach:end]
+            at := 0
+            while at < block.len:
+                aim := aims(s)
+                resting := s.paused or s.stopped or s.starved
+                if resting and all(s.gains == aim):
+                    if s.stopped:
+                        finish(s)
+                    if s.stopped or s.paused or s.queue.len == 0:
+                        break
+                    s.starved = false
+                    s.filled = PAST
+                    s.place = PAST * FRAME
+                    for x in s.window:
+                        x = 0.0
+                    continue
+                if s.ended and s.place / FRAME - reach >= s.end:
+                    finish(s)
+                    break
+                ahead := (s.filled - reach) * FRAME - s.place
+                if ahead <= 0: # the window moves on
+                    gone := s.place / FRAME - PAST
+                    for k in gone..s.filled:
+                        s.window[k - gone] = s.window[k]
+                        s.window[WINDOW + k - gone] = s.window[WINDOW + k]
+                    s.place -= gone * FRAME
+                    s.filled -= gone
+                    s.end -= gone
+                    clear(m.decoded)
+                    if s.room > 0 and not s.starved:
+                        count := min((WINDOW - s.filled) * channels, s.queue.len)
+                        append(m.decoded, s.queue[:count])
+                        for k in count..s.queue.len:
+                            s.queue[k - count] = s.queue[k]
+                        s.queue.len -= count
+                        s.starved = count == 0
+                    rewound := false
+                    while s.room == 0 and not s.ended and m.decoded.len < (WINDOW - s.filled) * channels:
+                        got := read_frames(s.source, m.decoded, WINDOW - s.filled - m.decoded.len / channels)
+                        if got == 0:
+                            s.ended = rewound or not s.loop
+                            s.end = s.filled + m.decoded.len / channels
+                            rewind(s.source)
+                        rewound = got == 0
+                    new := m.decoded.len / channels
+                    for k in s.filled..WINDOW: # silence after the end, and the last sample where a stream was cut
+                        s.window[k] = s.window[k - 1] if s.starved else 0.0
+                        s.window[WINDOW + k] = s.window[WINDOW + k - 1] if s.starved else 0.0
+                    speakers: &bytesview = LAYOUTS[min(channels, 8)]
+                    for c, speaker in speakers:
+                        to_left := share(speaker, 'L', 'l')
+                        to_right := share(speaker, 'R', 'r')
+                        for k in 0..new:
+                            x := m.decoded[k * channels + c]
+                            if abs(x) < 1.0e6: # and it is not a nan
+                                s.window[s.filled + k] += x * to_left
+                                s.window[WINDOW + s.filled + k] += x * to_right
+                    s.filled = min(s.filled + new + (2 * reach if s.starved or s.ended else 0), WINDOW)
+                    continue
+                gains := s.gains
+                place := s.place
+                lefts := s.window[:WINDOW]
+                rights := s.window[WINDOW:]
+                count := min((ahead - 1) / step + 1, (block.len - at) / 2)
+                if resting:
+                    count = min(count, i64(ceil(f64(max(s.gains[0], s.gains[1])) * FADE)))
+                for n in 0..count:
+                    row := place % FRAME / (FRAME / PHASES) * 2 * reach
+                    blend := f32(place % (FRAME / PHASES)) / (FRAME / PHASES)
+                    first := place / FRAME - reach + 1
+                    left := simd[f32, 4](0.0)
+                    right := simd[f32, 4](0.0)
+                    for k in 0..reach / 2:
+                        near := (ptr(filter[row + 4 * k]) as *simd[f32, 4]).*
+                        far := (ptr(filter[row + 2 * reach + 4 * k]) as *simd[f32, 4]).*
+                        weights := near + (far - near) * blend
+                        left = left + weights * (ptr(lefts[first + 4 * k]) as *simd[f32, 4]).*
+                        right = right + weights * (ptr(rights[first + 4 * k]) as *simd[f32, 4]).*
+                    gains = gains + min(max(aim - gains, -1.0 / FADE), 1.0 / FADE)
+                    block[at] += sum(left) * gains[0]
+                    block[at + 1] += sum(right) * gains[1]
+                    place += step
+                    at += 2
+                s.gains = gains
+                s.place = place
+        o := trust output(out)
+        for k, x in block:
+            if k % 2 == 0:
+                o.gain += clamp(o.volume - o.gain, -1.0 / FADE, 1.0 / FADE)
+            x = clamp(x * o.gain, -1.0, 1.0)
+
+priv export func flag_audio_thread(out: *byte) -> *byte:
+    sounding.run(out as i64)
+    return out
+
+# feeds the device until the output stops
+priv func run(out: i64):
+    name: &strview = ""
+    with lock(sounding.mixer):
+        name = (trust output(out)).device
+    device: Device
+    failed := open_device(device, name)
+    if failed is AudioError:
+        with lock(sounding.mixer):
+            o := trust output(out)
+            if o.stage == Stopping: # nobody waits for it now
+                forget(out)
+            else:
+                o.failure = failed.reason
+                o.stage = Failed
+        return
+    with lock(sounding.mixer):
+        o := trust output(out)
+        if o.stage == Starting:
+            o.stage = Playing
+    block: array[f32, SAMPLES]
+    working := true
+    again := 0.0 # when it looks for a device
+    next := 0.0 # block without one
+    left := LATENCY + 2 # blocks until the last fade was heard
+    while left > 0:
+        with lock(sounding.mixer):
+            left -= i64((trust output(out)).stage == Stopping)
+        if working and not feed(device, out):
+            close_device(device)
+            working = false
+            next = clock()
+        if not working and clock() >= again:
+            again = clock() + 1.0
+            with scratch():
+                working = open_device(device, name) is null
+        if not working: # the voices go on
+            mix(out, block[:])
+            next += f64(BLOCK) / RATE
+            sleep(next - clock())
+    if working:
+        close_device(device)
+    with lock(sounding.mixer):
+        forget(out)
+
+priv func add(found: *&list[AudioDevice], id: &strview, name: &strview):
+    for d in found.*:
+        if d.id == id:
+            return
+    append(found, AudioDevice{tmp(id), tmp(name)})
+
+where @linux():
+    priv type Device: # the functions of the one that plays, the other ones are null
+        handle: *byte # pa_simple or snd_pcm_t
+        pulse_write: extern func(*byte, *byte, i64, *i32) -> i32
+        pulse_free: extern func(*byte)
+        alsa_write: extern func(*byte, *byte, u64) -> i64
+        alsa_recover: extern func(*byte, i32, i32) -> i32
+        alsa_close: extern func(*byte) -> i32
+
+    priv type Sink: # pa_sink_info
+        id: cstr
+        index: u32
+        name: cstr
+
+    priv export func flag_audio_sink(context: *byte, sink: *Sink, end: i32, found: *&list[AudioDevice]):
+        if end == 0:
+            add(found, view(sink.id), view(sink.name))
+
+    func audio_devices() -> &listview[AudioDevice]:
+        found: &list[AudioDevice] = heap([])
+        defer free(found)
+        pulse := load_library("libpulse.so.0")
+        if pulse is Library:
+            iterate := trust find_symbol(pulse, "pa_mainloop_iterate") as extern func(*byte, i32, *i32) -> i32
+            state := trust find_symbol(pulse, "pa_context_get_state") as extern func(*byte) -> i32
+            running := trust find_symbol(pulse, "pa_operation_get_state") as extern func(*byte) -> i32
+            loop := (trust find_symbol(pulse, "pa_mainloop_new") as extern func() -> *byte)()
+            api := (trust find_symbol(pulse, "pa_mainloop_get_api") as extern func(*byte) -> *byte)(loop)
+            context := (trust find_symbol(pulse, "pa_context_new") as extern func(*byte, cstr) -> *byte)(api, cstr(file_name(program_path())))
+            late := clock() + 5.0
+            _ = (trust find_symbol(pulse, "pa_context_connect") as extern func(*byte, cstr, i32, *byte) -> i32)(context, 0 as cstr, 0, 0 as *byte)
+            while state(context) >= 1 and state(context) <= 3 and clock() < late: # PA_CONTEXT_CONNECTING to PA_CONTEXT_SETTING_NAME
+                if iterate(loop, 0, 0 as *i32) == 0:
+                    sleep(0.0005)
+            if state(context) == 4: # PA_CONTEXT_READY
+                asked := [(trust find_symbol(pulse, "pa_context_get_sink_info_by_name") as extern func(*byte, cstr, extern func(*byte, *Sink, i32, *&list[AudioDevice]), *&list[AudioDevice]) -> *byte)(context, "@DEFAULT_SINK@", flag_audio_sink, found), (trust find_symbol(pulse, "pa_context_get_sink_info_list") as extern func(*byte, extern func(*byte, *Sink, i32, *&list[AudioDevice]), *&list[AudioDevice]) -> *byte)(context, flag_audio_sink, found)]
+                for operation in asked:
+                    while running(operation) == 0 and clock() < late: # PA_OPERATION_RUNNING
+                        if iterate(loop, 0, 0 as *i32) == 0:
+                            sleep(0.0005)
+                    (trust find_symbol(pulse, "pa_operation_unref") as extern func(*byte))(operation)
+            (trust find_symbol(pulse, "pa_context_disconnect") as extern func(*byte))(context)
+            (trust find_symbol(pulse, "pa_context_unref") as extern func(*byte))(context)
+            (trust find_symbol(pulse, "pa_mainloop_free") as extern func(*byte))(loop)
+        if found.len == 0 and load_library("libasound.so.2") is Library:
+            table := read_file("/proc/asound/pcm") iferror return [] # a line is 00-03: HDMI 0 : HDMI 0 : playback 1
+            defer free(table)
+            add(found, "default", "Default")
+            for line in split(view(table), "\n"):
+                parts := split(line, ": ")
+                if parts.len < 2 or find(line, "playback") is null:
+                    continue
+                card := parse_int(line[:2]) ifnull continue
+                device := parse_int(line[3:5]) ifnull continue
+                name := read_file("/proc/asound/card" + card + "/id") iferror continue
+                defer free(name)
+                card_name := trim(view(name))
+                add(found, "plughw:CARD=" + card_name + ",DEV=" + device, trim(parts[1]) + " (" + card_name + ")")
+        return tmp(found)
+
+    priv func open_device(d: *Device, id: &strview) -> AudioError?: # the default one for ""
+        pulse_failed: &strview = "not installed"
+        alsa_failed: &strview = "not installed"
+        error: i32
+        pulse := load_library("libpulse-simple.so.0")
+        if pulse is Library and d.alsa_write as u64 == 0:
+            name := cstr(file_name(program_path()))
+            format: array[u32, 3] = [5, RATE, 2] # PA_SAMPLE_FLOAT32LE
+            sizes: array[u32, 5] = [0xffff_ffff, LATENCY * BLOCK * 8, 0xffff_ffff, BLOCK * 8, 0xffff_ffff] # maxlength, tlength, prebuf, minreq and fragsize, in bytes
+            start := trust find_symbol(pulse, "pa_simple_new") as extern func(cstr, cstr, i32, cstr, cstr, *array[u32, 3], *byte, *array[u32, 5], *i32) -> *byte
+            d.handle = start(0 as cstr, name, 1, cstr(id) if id != "" else 0 as cstr, name, ptr(format), 0 as *byte, ptr(sizes), ptr(error)) # PA_STREAM_PLAYBACK
+            if d.handle as u64 != 0:
+                d.pulse_write = trust find_symbol(pulse, "pa_simple_write") as extern func(*byte, *byte, i64, *i32) -> i32
+                d.pulse_free = trust find_symbol(pulse, "pa_simple_free") as extern func(*byte)
+                return null
+            pulse_failed = view((trust find_symbol(pulse, "pa_strerror") as extern func(i32) -> cstr)(error))
+        alsa := load_library("libasound.so.2")
+        if alsa is Library and d.pulse_write as u64 == 0:
+            quiet := trust find_symbol(alsa, "snd_asoundlib_version") # instead of writing in stderr
+            _ = (trust find_symbol(alsa, "snd_lib_error_set_handler") as extern func(*byte) -> i32)(quiet)
+            error = (trust find_symbol(alsa, "snd_pcm_open") as extern func(**byte, cstr, i32, i32) -> i32)(ptr(d.handle), cstr(id if id != "" else "default"), 0, 1) # SND_PCM_STREAM_PLAYBACK and SND_PCM_NONBLOCK, or it waits for a device in use
+            if error >= 0:
+                d.alsa_close = trust find_symbol(alsa, "snd_pcm_close") as extern func(*byte) -> i32
+                _ = (trust find_symbol(alsa, "snd_pcm_nonblock") as extern func(*byte, i32) -> i32)(d.handle, 0)
+                error = (trust find_symbol(alsa, "snd_pcm_set_params") as extern func(*byte, i32, i32, u32, u32, i32, u32) -> i32)(d.handle, 14, 3, 2, RATE, 1, LATENCY * BLOCK * 1_000_000 / RATE) # SND_PCM_FORMAT_FLOAT_LE and SND_PCM_ACCESS_RW_INTERLEAVED
+                if error >= 0:
+                    d.alsa_write = trust find_symbol(alsa, "snd_pcm_writei") as extern func(*byte, *byte, u64) -> i64
+                    d.alsa_recover = trust find_symbol(alsa, "snd_pcm_recover") as extern func(*byte, i32, i32) -> i32
+                    return null
+                _ = d.alsa_close(d.handle)
+            alsa_failed = view((trust find_symbol(alsa, "snd_strerror") as extern func(i32) -> cstr)(error))
+        return AudioError{"cannot start audio; PulseAudio: " + pulse_failed + ", ALSA: " + alsa_failed}
+
+    priv func feed(d: *Device, out: i64) -> bool:
+        block: array[f32, SAMPLES]
+        mix(out, block[:])
+        if d.pulse_write as u64 != 0:
+            return d.pulse_write(d.handle, ptr(block) as *byte, @sizeof(array[f32, SAMPLES]), 0 as *i32) == 0
+        written := d.alsa_write(d.handle, ptr(block) as *byte, BLOCK)
+        return written >= 0 or d.alsa_recover(d.handle, i32(written), 1) >= 0
+
+    priv func close_device(d: *Device):
+        if d.pulse_write as u64 != 0:
+            d.pulse_free(d.handle)
+        else:
+            _ = d.alsa_close(d.handle)
+
+where @windows():
+    priv type Device: # its objects are null until they are made
+        enumerator: *byte # IMMDeviceEnumerator
+        endpoint: *byte # IMMDevice
+        client: *byte # IAudioClient
+        render: *byte # IAudioRenderClient
+        wanted: *byte # an event
+        size: u32 # in frames
+        moves: bool # to another default device
+        turns: i64
+
+    priv type Guid = array[u32, 4]
+
+    priv type Format: # WAVEFORMATEX
+        tag: u16 = 3 # WAVE_FORMAT_IEEE_FLOAT
+        channels: u16 = 2
+        rate: u32 = RATE
+        speed: u32 = RATE * 8
+        frame: u16 = 8
+        bits: u16 = 32
+        extra: u16
+
+    priv CLSID_MMDeviceEnumerator: Guid = [0xbcde0395, 0x467ce52f, 0x57c43d8e, 0x2e699192]
+    priv IID_IMMDeviceEnumerator: Guid = [0xa95664d2, 0x4f359614, 0x8dde46a7, 0xe61736b6]
+    priv IID_IAudioClient: Guid = [0x1cb9ad4c, 0x4c32dbfa, 0xf5c278b1, 0xb203a768]
+    priv IID_IAudioRenderClient: Guid = [0xf294acfc, 0x44833146, 0xdcadbfa7, 0xe260c2a7]
+    priv DEVICE_NAME: array[u32, 5] = [0xa45c254e, 0x4efddf1c, 0xd1672080, 0xe050a846, 14] # PKEY_Device_FriendlyName
+    priv E_NOTFOUND = 0x8007_0490
+
+    priv extern "ole32":
+        func CoInitializeEx(reserved: *byte, kind: u32) -> i32
+        func CoUninitialize()
+        func CoCreateInstance(class: *Guid, outer: *byte, context: u32, interface: *Guid, into: **byte) -> i32
+        func CoTaskMemFree(at: *byte)
+        func PropVariantClear(value: *array[u64, 3]) -> i32
+
+    priv extern "c":
+        func CreateThread(security: *byte, stack: i64, run: extern func(*byte) -> *byte, turn: *byte, flags: u32, id: *u32) -> *byte
+        func CreateEventW(security: *byte, manual: i32, on: i32, name: *byte) -> *byte
+        func WaitForSingleObject(handle: *byte, milliseconds: u32) -> u32
+        func CloseHandle(handle: *byte) -> i32
+        func GetCurrentThread() -> *byte
+        func SetThreadPriority(thread: *byte, priority: i32) -> i32
+
+    priv func open_device(d: *Device, id: &strview) -> AudioError?: # the default one for ""
+        d.* = {}
+        _ = SetThreadPriority(GetCurrentThread(), 15) # THREAD_PRIORITY_TIME_CRITICAL
+        _ = CoInitializeEx(0 as *byte, 0)
+        format: Format
+        d.wanted = CreateEventW(0 as *byte, 0, 0, 0 as *byte)
+        code := CoCreateInstance(ptr(CLSID_MMDeviceEnumerator), 0 as *byte, 1, ptr(IID_IMMDeviceEnumerator), ptr(d.enumerator))
+        d.moves = id == ""
+        if code >= 0 and d.moves:
+            code = (method(d.enumerator, 4) as extern func(*byte, i32, i32, **byte) -> i32)(d.enumerator, 0, 0, ptr(d.endpoint)) # GetDefaultAudioEndpoint
+        elif code >= 0:
+            code = (method(d.enumerator, 5) as extern func(*byte, wstr, **byte) -> i32)(d.enumerator, wstr(id), ptr(d.endpoint)) # GetDevice
+        if code >= 0:
+            code = (method(d.endpoint, 3) as extern func(*byte, *Guid, u32, *byte, **byte) -> i32)(d.endpoint, ptr(IID_IAudioClient), 1, 0 as *byte, ptr(d.client)) # Activate
+        if code >= 0:
+            flags: u32 = 0x8804_0000 # AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, SRC_DEFAULT_QUALITY and EVENTCALLBACK
+            code = (method(d.client, 3) as extern func(*byte, i32, u32, i64, i64, *Format, *Guid) -> i32)(d.client, 0, flags, LATENCY * BLOCK * 10_000_000 / RATE, 0, ptr(format), 0 as *Guid) # Initialize
+        if code >= 0:
+            code = (method(d.client, 13) as extern func(*byte, *byte) -> i32)(d.client, d.wanted) # SetEventHandle
+        if code >= 0:
+            code = (method(d.client, 4) as extern func(*byte, *u32) -> i32)(d.client, ptr(d.size)) # GetBufferSize
+        if code >= 0:
+            code = (method(d.client, 14) as extern func(*byte, *Guid, **byte) -> i32)(d.client, ptr(IID_IAudioRenderClient), ptr(d.render)) # GetService
+        if code >= 0:
+            code = (method(d.client, 10) as extern func(*byte) -> i32)(d.client) # Start
+        if code >= 0:
+            return null
+        close_device(d)
+        if code as u32 == E_NOTFOUND:
+            return AudioError{"cannot start audio; no output device available" if id == "" else "cannot start audio; no output device has the id " + id}
+        return AudioError{"cannot start audio; WASAPI failed with error " + hex(code)}
+
+    func audio_devices() -> &listview[AudioDevice]:
+        found: &list[AudioDevice] = heap([])
+        defer free(found)
+        began := CoInitializeEx(0 as *byte, 0)
+        enumerator := 0 as *byte
+        if CoCreateInstance(ptr(CLSID_MMDeviceEnumerator), 0 as *byte, 1, ptr(IID_IMMDeviceEnumerator), ptr(enumerator)) >= 0:
+            endpoint := 0 as *byte
+            if (method(enumerator, 4) as extern func(*byte, i32, i32, **byte) -> i32)(enumerator, 0, 0, ptr(endpoint)) >= 0: # GetDefaultAudioEndpoint
+                add(found, endpoint)
+            all := 0 as *byte
+            count: u32
+            if (method(enumerator, 3) as extern func(*byte, i32, u32, **byte) -> i32)(enumerator, 0, 1, ptr(all)) >= 0: # EnumAudioEndpoints, the active ones
+                _ = (method(all, 3) as extern func(*byte, *u32) -> i32)(all, ptr(count)) # GetCount
+            for k in 0..count:
+                if (method(all, 4) as extern func(*byte, u32, **byte) -> i32)(all, k, ptr(endpoint)) >= 0: # Item
+                    add(found, endpoint)
+            release(all)
+            release(enumerator)
+        if began >= 0:
+            CoUninitialize()
+        return tmp(found)
+
+    priv func add(found: *&list[AudioDevice], endpoint: *byte):
+        name: array[u64, 3] # a PROPVARIANT
+        properties := 0 as *byte
+        if (method(endpoint, 4) as extern func(*byte, u32, **byte) -> i32)(endpoint, 0, ptr(properties)) >= 0: # OpenPropertyStore
+            _ = (method(properties, 5) as extern func(*byte, *array[u32, 5], *array[u64, 3]) -> i32)(properties, ptr(DEVICE_NAME), ptr(name)) # GetValue
+        add(found, endpoint_id(endpoint), tmp(name[1] as wstr) if u16(name[0]) == 31 else "") # VT_LPWSTR
+        _ = PropVariantClear(ptr(name))
+        release(properties)
+        release(endpoint)
+
+    priv func release(object: *byte):
+        if object as u64 != 0:
+            _ = (method(object, 2) as extern func(*byte) -> u32)(object)
+
+    priv func method(object: *byte, k: i64) -> *byte:
+        return (((object as **byte).* + 8 * k) as **byte).*
+
+    priv func endpoint_id(endpoint: *byte) -> &strview:
+        id := 0 as wstr
+        _ = (method(endpoint, 5) as extern func(*byte, *wstr) -> i32)(endpoint, ptr(id)) # GetId
+        defer CoTaskMemFree(id as *byte)
+        return tmp(id)
+
+    priv func feed(d: *Device, out: i64) -> bool:
+        if WaitForSingleObject(d.wanted, 1000) != 0:
+            return false
+        d.turns += 1
+        if d.moves and d.turns % 100 == 0:
+            now := 0 as *byte
+            moved := (method(d.enumerator, 4) as extern func(*byte, i32, i32, **byte) -> i32)(d.enumerator, 0, 0, ptr(now)) >= 0 # GetDefaultAudioEndpoint
+            with scratch():
+                moved = moved and endpoint_id(now) != endpoint_id(d.endpoint)
+            release(now)
+            if moved:
+                return false
+        padding: u32
+        if (method(d.client, 6) as extern func(*byte, *u32) -> i32)(d.client, ptr(padding)) < 0: # GetCurrentPadding
+            return false
+        data := 0 as *byte
+        if (method(d.render, 3) as extern func(*byte, u32, **byte) -> i32)(d.render, d.size - padding, ptr(data)) < 0: # GetBuffer
+            return false
+        block: &listslice[f32]
+        block = data
+        block.len = i64(d.size - padding) * 2
+        mix(out, block)
+        return (method(d.render, 4) as extern func(*byte, u32, u32) -> i32)(d.render, d.size - padding, 0) >= 0 # ReleaseBuffer
+
+    priv func close_device(d: *Device):
+        for object in [d.render, d.client, d.endpoint, d.enumerator]:
+            release(object)
+        _ = CloseHandle(d.wanted)
+        CoUninitialize()
+
+where @macos():
+    priv type Device:
+        queue: *byte # AudioQueueRef
+        buffers: array[*Buffer, LATENCY]
+        next: i64
+        played: *byte # a semaphore that counts the buffers that the queue gave back
+
+    priv type Buffer: # AudioQueueBuffer
+        capacity: u32
+        data: *byte
+        size: u32
+
+    priv type Format: # AudioStreamBasicDescription
+        rate: f64 = 48000.0
+        id: u32 = 0x6c70_636d # kAudioFormatLinearPCM
+        flags: u32 = 9 # kAudioFormatFlagIsFloat and kAudioFormatFlagIsPacked
+        packet_bytes: u32 = 8
+        packet_frames: u32 = 1
+        frame_bytes: u32 = 8
+        channels: u32 = 2
+        bits: u32 = 32
+        reserved: u32
+
+    priv type Address = array[u32, 3] # AudioObjectPropertyAddress: what, of what part, and the element
+    priv WHOLE = 0x676c_6f62 # kAudioObjectPropertyScopeGlobal
+    priv UTF8 = 0x0800_0100 # kCFStringEncodingUTF8
+
+    priv extern "CoreAudio.framework":
+        func AudioObjectGetPropertyDataSize(object: u32, what: *Address, qualifiers: u32, qualifier: *byte, size: *u32) -> i32
+        func AudioObjectGetPropertyData(object: u32, what: *Address, qualifiers: u32, qualifier: *byte, size: *u32, data: *byte) -> i32
+
+    priv extern "CoreFoundation.framework":
+        func CFStringCreateWithCString(allocator: *byte, text: cstr, encoding: u32) -> *byte
+        func CFStringGetCString(text: *byte, into: *byte, size: i64, encoding: u32) -> bool
+        func CFRelease(object: *byte)
+
+    priv extern "AudioToolbox.framework":
+        func AudioQueueSetProperty(queue: *byte, what: u32, data: *byte, size: u32) -> i32
+        func AudioQueueNewOutput(format: *Format, given_back: extern func(*byte) -> i64, data: *byte, loop: *byte, mode: *byte, flags: u32, queue: **byte) -> i32
+        func AudioQueueAllocateBuffer(queue: *byte, size: u32, buffer: **Buffer) -> i32
+        func AudioQueueEnqueueBuffer(queue: *byte, buffer: *Buffer, packets: u32, descriptions: *byte) -> i32
+        func AudioQueueStart(queue: *byte, time: *byte) -> i32
+        func AudioQueueDispose(queue: *byte, now: bool) -> i32
+
+    priv extern "c":
+        func dispatch_semaphore_create(count: i64) -> *byte
+        func dispatch_semaphore_signal(semaphore: *byte) -> i64
+        func dispatch_semaphore_wait(semaphore: *byte, time: u64) -> i64
+        func dispatch_time(from: u64, nanoseconds: i64) -> u64
+        func dispatch_release(object: *byte)
+        func pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32
+
+    func audio_devices() -> &listview[AudioDevice]:
+        found: &list[AudioDevice] = heap([])
+        defer free(found)
+        devices: array[u32, 256] # AudioObjectIDs, the default one first
+        size: u32 = 4
+        _ = AudioObjectGetPropertyData(1, ptr(Address{0x644f_7574, WHOLE, 0}), 0, 0 as *byte, ptr(size), ptr(devices) as *byte) # kAudioHardwarePropertyDefaultOutputDevice of kAudioObjectSystemObject
+        size = 255 * 4
+        _ = AudioObjectGetPropertyData(1, ptr(Address{0x6465_7623, WHOLE, 0}), 0, 0 as *byte, ptr(size), ptr(devices[1]) as *byte) # kAudioHardwarePropertyDevices
+        for device in devices:
+            streams: u32
+            if AudioObjectGetPropertyDataSize(device, ptr(Address{0x7374_6d23, 0x6f75_7470, 0}), 0, 0 as *byte, ptr(streams)) == 0 and streams > 0: # kAudioDevicePropertyStreams of kAudioObjectPropertyScopeOutput
+                add(found, text(device, 0x7569_6420), text(device, 0x6c6e_616d)) # kAudioDevicePropertyDeviceUID and kAudioObjectPropertyName
+        return tmp(found)
+
+    priv func text(device: u32, what: u32) -> &strview:
+        value := 0 as *byte
+        size: u32 = 8
+        if AudioObjectGetPropertyData(device, ptr(Address{what, WHOLE, 0}), 0, 0 as *byte, ptr(size), ptr(value) as *byte) != 0:
+            return ""
+        defer CFRelease(value)
+        utf8: array[byte, 1024]
+        return tmp(view(ptr(utf8) as cstr)) if CFStringGetCString(value, ptr(utf8) as *byte, 1024, UTF8) else ""
+
+    priv func open_device(d: *Device, id: &strview) -> AudioError?: # the default one for ""
+        d.* = {}
+        _ = pthread_set_qos_class_self_np(0x21, 0) # QOS_CLASS_USER_INTERACTIVE
+        format: Format
+        d.played = dispatch_semaphore_create(0)
+        code := AudioQueueNewOutput(ptr(format), dispatch_semaphore_signal, d.played, 0 as *byte, 0 as *byte, 0, ptr(d.queue)) # the queue calls it when it gives a buffer back, with the semaphore first
+        if code == 0 and id != "":
+            device := CFStringCreateWithCString(0 as *byte, cstr(id), UTF8)
+            code = AudioQueueSetProperty(d.queue, 0x6171_6364, ptr(device) as *byte, 8) # kAudioQueueProperty_CurrentDevice
+            CFRelease(device)
+        for b in d.buffers:
+            if code == 0:
+                code = AudioQueueAllocateBuffer(d.queue, 8 * BLOCK, ptr(b))
+            if code == 0:
+                b.size = 8 * BLOCK
+                _ = memset(b.data, 0, 8 * BLOCK)
+                code = AudioQueueEnqueueBuffer(d.queue, b, 0, 0 as *byte)
+        if code == 0:
+            code = AudioQueueStart(d.queue, 0 as *byte)
+        if code == 0:
+            return null
+        close_device(d)
+        return AudioError{"cannot start audio; AudioQueue failed with error " + code}
+
+    priv func feed(d: *Device, out: i64) -> bool:
+        if dispatch_semaphore_wait(d.played, dispatch_time(0, 1_000_000_000)) != 0:
+            return false
+        b := d.buffers[d.next]
+        d.next = (d.next + 1) % LATENCY
+        block: &listslice[f32]
+        block = b.data
+        block.len = SAMPLES
+        mix(out, block)
+        return AudioQueueEnqueueBuffer(d.queue, b, 0, 0 as *byte) == 0
+
+    priv func close_device(d: *Device):
+        if d.queue as u64 != 0:
+            _ = AudioQueueDispose(d.queue, true)
+        dispatch_release(d.played)

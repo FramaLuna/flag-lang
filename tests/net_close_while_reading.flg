@@ -1,21 +1,22 @@
 use net
 use os
 
-func reader(s: Socket) -> i64:
+func reader(s: TcpConn) -> i64:
     n := 0
-    while read_line(s) is &strview:
-        n += 1
-    return n
+    while true:
+        data := receive(s) iferror null
+        if data is null:
+            return n
+        n += data.len
 
 func main():
-    server := trust listen(0, "127.0.0.1")
-    c := trust connect("127.0.0.1", port(server))
-    peer := trust accept(server)
+    server := trust open_tcp_server("127.0.0.1", 0)
+    c := trust connect_tcp("127.0.0.1", local_port(server))
+    peer := trust wait_conn(server)
     t := parallel reader(c)
-    write(peer, "one\ntwo\n")
-    _ = flush(peer)
+    trust send(peer, "one\ntwo\n")
     sleep(0.5)
     close(c)
-    print("the reader got ", wait(t))
+    print("the reader got ", wait(t), " bytes")
     close(peer)
     close(server)

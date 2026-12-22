@@ -31,8 +31,8 @@ SCALARS = {
     "uint32_t": "u32", "int32_t": "i32", "uint64_t": "u64", "int64_t": "i64", "int": "i32", "unsigned int": "u32",
     "size_t": "i64", "NS::TimeInterval": "f64", "CFTimeInterval": "f64", "TimeInterval": "f64", "char": "u8",
     "unsigned char": "u8", "short": "i16", "unsigned short": "u16", "long": "i64", "unsigned long": "u64",
-    "NS::unichar": "u16", "unichar": "u16", "CGFloat": "f64", "IOSurfaceRef": "*bytes", "dispatch_queue_t": "*bytes",
-    "dispatch_data_t": "*bytes", "CGColorSpaceRef": "*bytes", "mach_port_t": "u32", "kern_return_t": "i32",
+    "NS::unichar": "u16", "unichar": "u16", "CGFloat": "f64", "IOSurfaceRef": "*byte", "dispatch_queue_t": "*byte",
+    "dispatch_data_t": "*byte", "CGColorSpaceRef": "*byte", "mach_port_t": "u32", "kern_return_t": "i32",
     "task_id_token_t": "u32", "pid_t": "i32", "uintptr_t": "u64", "intptr_t": "i64", "NS::ExceptionName": "*NSString",
     "unsigned long long": "u64", "long long": "i64",
 }
@@ -235,7 +235,7 @@ class Apple:
         if t in ("void",):
             if stars:
                 stars -= 1
-                return "*" * stars + "*bytes"
+                return "*" * stars + "*byte"
             return "void"
         if t == "char" and stars == 1:
             return "cstr"
@@ -257,7 +257,7 @@ class Apple:
                 raise cgen.Unsupported(text)
         if base.startswith("*") and stars:
             return "*" * stars + base
-        if base not in self.known and not base.startswith("*") and base not in SCALARS.values() and base not in ("SEL", "Class", "CGSize", "bytes"):
+        if base not in self.known and not base.startswith("*") and base not in SCALARS.values() and base not in ("SEL", "Class", "CGSize", "byte"):
             raise cgen.Unsupported(text)
         return "*" * stars + base
 
@@ -307,7 +307,7 @@ class Apple:
                 here = space(text, m, ns)
                 name = here + m.group(1)
                 try:
-                    under = "*bytes" if "^" in m.group(2) or "std::function" in m.group(2) else self.cpp_type(m.group(2).replace("std::", ""), local)
+                    under = "*byte" if "^" in m.group(2) or "std::function" in m.group(2) else self.cpp_type(m.group(2).replace("std::", ""), local)
                 except cgen.Unsupported:
                     continue
                 if name not in self.known and mod.declare(name, "type"):
@@ -465,7 +465,7 @@ class Apple:
             if inner == "c_char":
                 return "cstr"
             if inner == "c_void":
-                return "*bytes"
+                return "*byte"
             try:
                 return "*" + self.rust_type(inner, cls)
             except cgen.Unsupported:
@@ -497,7 +497,7 @@ class Apple:
         if inner == "AnyClass":
             return "Class"
         if "Block" in inner or inner.startswith("dyn ") or inner.startswith("block2"):
-            return "*bytes"
+            return "*byte"
         if inner in RUST_SCALARS or inner in ("NSRect", "NSPoint", "NSSize", "NSRange"):
             return "*" + RUST_SCALARS.get(inner, inner)
         if not re.match(r"^[A-Z]\w*$", inner):

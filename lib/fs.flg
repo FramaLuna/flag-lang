@@ -1,28 +1,29 @@
 module fs
 
 priv extern "c":
-    func fopen(path: cstr, mode: cstr) -> *bytes
+    func fopen(path: cstr, mode: cstr) -> *byte
     func open(path: cstr, flags: i32, ...) -> i32
-    func fwrite(from: *bytes, size: i64, count: i64, file: *bytes) -> i64
-    func fclose(file: *bytes) -> i32
-    func stat(path: cstr, into: *bytes) -> i32
-    func lstat(path: cstr, into: *bytes) -> i32
+    func read(fd: i32, into: *byte, size: i64) -> i32
+    func fwrite(from: *byte, size: i64, count: i64, file: *byte) -> i64
+    func fclose(file: *byte) -> i32
+    func stat(path: cstr, into: *byte) -> i32
+    func lstat(path: cstr, into: *byte) -> i32
     func remove(path: cstr) -> i32
     func rename(from: cstr, to: cstr) -> i32
     func mkdir(path: cstr, mode: u32) -> i32
-    func opendir(path: cstr) -> *bytes
-    func readdir(dir: *bytes) -> *bytes
-    func closedir(dir: *bytes) -> i32
-    func _wfopen(path: wstr, mode: wstr) -> *bytes
+    func opendir(path: cstr) -> *byte
+    func readdir(dir: *byte) -> *byte
+    func closedir(dir: *byte) -> i32
+    func _wfopen(path: wstr, mode: wstr) -> *byte
     func _wopen(path: wstr, flags: i32, ...) -> i32
     func _wremove(path: wstr) -> i32
     func _wrmdir(path: wstr) -> i32
     func _wmkdir(path: wstr) -> i32
-    func _wopendir(path: wstr) -> *bytes
-    func _wreaddir(dir: *bytes) -> *bytes
-    func _wclosedir(dir: *bytes) -> i32
+    func _wopendir(path: wstr) -> *byte
+    func _wreaddir(dir: *byte) -> *byte
+    func _wclosedir(dir: *byte) -> i32
     func MoveFileExW(from: wstr, to: wstr, flags: u32) -> i32
-    func CreateFileW(path: wstr, access: u32, share: u32, security: *bytes, how: u32, flags: u32, template: u64) -> u64
+    func CreateFileW(path: wstr, access: u32, share: u32, security: *byte, how: u32, flags: u32, template: u64) -> u64
     func GetFileInformationByHandle(file: u64, into: *array[u32, 13]) -> i32
     func CloseHandle(handle: u64) -> i32
     func GetLastError() -> u32
@@ -45,41 +46,43 @@ priv func opened(path: &strview, mode: i64, action: &strview) -> File|FsError:
         return FsError{errno(), action, path}
     return file(fd, path)
 
-func read_file(path: &strview) -> &str|FsError:
+func read_file(path: &strview) -> &bytes|FsError:
     f := try open_file(path)
-    out: &str = heap("")
+    defer close(f)
+    out: &bytes = heap([])
     known := status(path)
     if known is Status:
-        reserve(out, known.size + 1)
-    got: i64|FsError = 1
-    while got is i64 and got > 0:
+        reserve(out, known.size + 1) # the byte past the end shows that it is the end
+    while true:
         if out.len == out.cap:
             reserve(out, out.len + 65536)
-        got = read(f, out, out.cap - out.len)
-    close(f)
-    if got is FsError:
-        free(out)
-        return got
-    return out
+        got := read(f.fd, ptr(out.*) + out.len, min(out.cap - out.len, 1 << 30)) # macOS refuses 2 GiB in one call
+        if got == 0:
+            return out
+        if got > 0:
+            out.len += got
+        elif errno() != 4: # EINTR
+            free(out)
+            return FsError{errno(), "read", path}
 
-func write_file(path: &strview, text: &strview) -> FsError?:
-    return put_file(path, text, "wbe" if @linux() else "wb") # e: a program that another thread runs doesn't get the file
+func write_file(path: &strview, data: &bytesview) -> FsError?:
+    return put_file(path, data, "wbe" if @linux() else "wb") # e: a program that another thread runs doesn't get the file
 
-func append_file(path: &strview, text: &strview) -> FsError?:
-    return put_file(path, text, "abe" if @linux() else "ab")
+func append_to_file(path: &strview, data: &bytesview) -> FsError?:
+    return put_file(path, data, "abe" if @linux() else "ab")
 
-priv func put_file(path: &strview, text: &strview, mode: &strview) -> FsError?:
-    file := 0 as *bytes
+priv func put_file(path: &strview, data: &bytesview, mode: &strview) -> FsError?:
+    file := 0 as *byte
     with scratch():
         file = _wfopen(wstr(path), wstr(mode)) if @windows() else fopen(cstr(path), cstr(mode))
     if file as u64 == 0:
         return FsError{errno(), "write", path}
-    done := fwrite(ptr(text.*), 1, text.len, file)
-    if fclose(file) != 0 or done != text.len:
+    done := fwrite(ptr(data.*), 1, data.len, file)
+    if fclose(file) != 0 or done != data.len:
         return FsError{errno(), "write", path}
     return null
 
-func exists(path: &strview) -> bool:
+func path_exists(path: &strview) -> bool:
     return status(path) is Status
 
 func is_dir(path: &strview) -> bool:
@@ -92,8 +95,8 @@ func file_size(path: &strview) -> i64|FsError:
         return FsError{21, "read the size of", path} # EISDIR on every system
     return found.size
 
-func modified_time(path: &strview) -> f64|FsError:
-    found := status(path) ifnull return FsError{failure(), "read the time of", path}
+func last_modification_time(path: &strview) -> f64|FsError:
+    found := status(path) ifnull return FsError{failure(), "read the modification time of", path}
     return found.modified
 
 func remove_file(path: &strview) -> FsError? where not @windows():
@@ -135,7 +138,7 @@ func make_dir(path: &strview) -> FsError?:
             if slash(path[i]) and above is null and make_one(path[:i]) != 0:
                 code := errno()
                 if code != 17 and not is_dir(path[:i]): # EEXIST, or a drive like C: that is there
-                    above = FsError{code, "make", path[:i]}
+                    above = FsError{code, "create directory", path[:i]}
     if is_dir(path):
         return null
     code: i32 = 0
@@ -143,7 +146,7 @@ func make_dir(path: &strview) -> FsError?:
         if make_one(path) != 0:
             code = errno()
     if code != 0 and not is_dir(path): # another program may have just made it
-        return above ifnull FsError{code, "make", path}
+        return above ifnull FsError{code, "create directory", path}
     return null
 
 func list_dir(path: &strview) -> &listview[&strview]|FsError where not @windows():
@@ -213,11 +216,12 @@ func join_path(first: &strview, second: &strview) -> &strview:
         tail = tail[1:]
     return head + "/" + tail
 
-func base_name(path: &strview) -> &strview:
-    return path[name_start(path):]
+func file_name(path: &strview) -> &strview:
+    whole := trimmed(path)
+    return whole[name_start(whole):]
 
-func extension(path: &strview) -> &strview:
-    name := base_name(path)
+func path_extension(path: &strview) -> &strview:
+    name := file_name(path)
     while starts_with(name, "."):
         name = name[1:]
     dot := find_last(name, ".")
@@ -225,10 +229,10 @@ func extension(path: &strview) -> &strview:
         return name[dot:]
     return ""
 
-func dir_of(path: &strview) -> &strview:
-    if name_start(path) == 0:
-        return "./"
-    return path[:name_start(path)]
+func file_dir(path: &strview) -> &strview:
+    whole := trimmed(path)
+    start := name_start(whole)
+    return "./" if start == 0 else whole[:start]
 
 priv type Status:
     folder: bool
@@ -240,9 +244,9 @@ priv func status(path: &strview, follow_links: bool = true) -> Status? where not
     with scratch():
         found: i32 = 0
         if follow_links:
-            found = stat(cstr(path), ptr(room) as *bytes)
+            found = stat(cstr(path), ptr(room) as *byte)
         else:
-            found = lstat(cstr(path), ptr(room) as *bytes)
+            found = lstat(cstr(path), ptr(room) as *byte)
         if found != 0:
             return null
     place := (
@@ -250,22 +254,19 @@ priv func status(path: &strview, follow_links: bool = true) -> Status? where not
         [16, 48, 88] if @linux() else
         [4, 96, 48] if @arm64() else
         [8, 72, 40]) # the stat of 32-bit inodes on macOS x86_64, the one of the plain symbol
-    at := ptr(room) as *bytes
+    at := ptr(room) as *byte
     mode := ((at + place[0]) as *u16).* and 0xf000
     time := (at + place[2]) as *array[i64, 2] # a struct timespec
     return Status{mode == 0x4000, ((at + place[1]) as *i64).*, f64(time.*[0]) + f64(time.*[1]) / 1000000000.0} # S_IFDIR
 
 # what _wstat64 does inside, without dropping the 100 ns of the time
 priv func status(path: &strview, follow_links: bool = true) -> Status? where @windows():
-    plain := path
-    while plain.len > 1 and slash(plain[-1]) and plain[-2] != ':':
-        plain = plain[:-1] # Windows doesn't find a folder with a / after it
     flags: u32 = 0x200_0000 # FILE_FLAG_BACKUP_SEMANTICS, so it opens a folder too
     if not follow_links:
         flags = flags or 0x20_0000 # FILE_FLAG_OPEN_REPARSE_POINT
     file: u64 = 0
     with scratch():
-        file = CreateFileW(wstr(plain), 0x80, 7, 0 as *bytes, 3, flags, 0) # FILE_READ_ATTRIBUTES, shared, OPEN_EXISTING
+        file = CreateFileW(wstr(trimmed(path)), 0x80, 7, 0 as *byte, 3, flags, 0) # FILE_READ_ATTRIBUTES, shared, OPEN_EXISTING; Windows finds no folder with a / after it
     if file == 0xffff_ffff_ffff_ffff: # INVALID_HANDLE_VALUE
         return null
     info: array[u32, 13] # BY_HANDLE_FILE_INFORMATION
@@ -286,8 +287,15 @@ priv func make_one(path: &strview) -> i32 where not @windows():
 priv func make_one(path: &strview) -> i32 where @windows():
     return _wmkdir(wstr(path))
 
-priv func slash(c: u8) -> bool:
+priv func slash(c: byte) -> bool:
     return c == '/' or @windows() and c == '\\'
+
+# without the slashes after its name, and with the one of a root
+priv func trimmed(path: &strview) -> &strview:
+    whole := path
+    while whole.len > 1 and slash(whole[-1]) and not (@windows() and whole[-2] == ':'):
+        whole = whole[:-1]
+    return whole
 
 priv func name_start(path: &strview) -> i64:
     for k in reverse 0..path.len:

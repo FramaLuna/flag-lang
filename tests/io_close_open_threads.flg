@@ -1,23 +1,22 @@
 use fs
 use net
 
-func sockets(server: *Server):
+func sockets(server: *TcpServer):
     for i in 0..300:
-        s := trust connect("127.0.0.1", port(server.*))
-        peer := trust accept(server.*)
+        s := trust connect_tcp("127.0.0.1", local_port(server.*))
+        peer := trust wait_conn(server.*)
         close(peer)
         close(s) # its number goes back to the system, and the other thread can get it
 
 func main():
-    server := trust listen(0)
+    server := trust open_tcp_server("0.0.0.0", 0)
     parallel sockets(server)
     lost := 0
     for i in 0..300:
         with scratch():
             path := "build/tests/io_close_open_threads." + i % 4
             f := trust create_file(path)
-            s: &str = heap("")
-            got := read(f, s, 1)
+            got := read_bytes(f, 1)
             if got is FsError and got.path != path:
                 lost += 1
             close(f)

@@ -20,6 +20,9 @@ AGG = 16 # the classes past those of the backend name a type: an aggregate of th
 CAGG = 1 << 30
 SMALL = 35
 CUT = 48 # bytes of a slot that chop cuts into registers
+SPARSE = 512 # and of one that it cuts when the code reads at most FEW of its pieces
+FEW = 8
+INLINED = 128 # bytes that a copy moves with instructions, more go with a call
 LARGE = 500
 ROOMY = 4096 # bytes of slots, a page: a function with more is not inlined on its own, every caller's frame would take them
 SNUG = 32 # the same into a recursive caller, each level of the recursion takes them: about what the call takes
@@ -250,11 +253,116 @@ func mention(name: &strview, a: Arg, type: i64, tok: i64):
             remove(comp.held, k) # the slot of a variable is never given back
             return
 
-# inlines the small functions into their callers, keeps the functions that main, an export or a function value reaches,
-# and threads their jumps
-func shrink():
+# puts the functions declared inline into their callers, and with small those of a few instructions too
+func embed(small: bool):
     ids: &map[&strview, i64] = heap({})
     defer free(ids)
+    used: &list[Arg] = heap([])
+    defer free(used)
+    # a slot that one instruction writes, whole and before anything reads it, is what goes there: a number, or the place
+    # of what the function takes by value, when it changes nothing of its caller
+    bases: &list[i64] = heap([]) # of each temp that points into a slot, the slot, or 0
+    defer free(bases)
+    writers: &list[i64] = heap([]) # of each slot, the instruction that writes it, 0 for none yet and NONE when it stays
+    defer free(writers)
+    values: &list[Arg] = heap([]) # of each slot that goes, the number in it
+    defer free(values)
+    worth: &list[Arg] = heap([]) # of each temp that goes, what stands for it
+    defer free(worth)
+    for f in 0..comp.procs.len:
+        p := ptr(comp.procs[f])
+        put(ids, p.name, f)
+        if not small and declared(p.node) != "inline": # its variables stay for the debugger and for -memory
+            continue
+        first := i64(p.temps)
+        bases.len = 0
+        writers.len = 0
+        values.len = 0
+        worth.len = 0
+        for t in p.temps..=p.last:
+            append(bases, 0)
+            append(writers, 0)
+            append(values, Arg{})
+            append(worth, Arg{})
+        p.still = true
+        for k in p.code..p.end:
+            i := comp.code[k]
+            if i.ghost:
+                continue
+            if is_alloc(i.op):
+                bases[i64(i.to) - first] = i64(i.to)
+                continue
+            called := callee(i, ids)
+            own := i.b.kind == Temp and bases[i.b.n - first] != 0
+            p.still = p.still and not is_atomic(i.op) and (own or not is_store(i.op) and i.op != Oblit) and (i.op != Ocall or comp.code[k + 1].op == Ohalt or called < f and comp.procs[called].still)
+            for n, a in operands(i, used):
+                s := bases[a.n - first] if a.kind == Temp else 0
+                if s == 0:
+                    continue
+                w := writers[s - first]
+                writer := comp.code[max(w, 0)].op
+                goes := false
+                if i.op == Oadd and n == 0 and i.b.kind == Const:
+                    bases[i64(i.to) - first] = s
+                    goes = w > 0 and writer == Oblit
+                elif w == 0 and n == 1 and a.n == s:
+                    writers[s - first] = k
+                    goes = is_store(i.op) or i.op == Oblit and (i.a.kind == Temp and i.a.n < first + p.count or i.a.kind == Global and starts_with(comp.globals[i.a.n], "$flag.sv."))
+                elif w > 0 and is_store(writer) and is_load(i.op) and a.n == s:
+                    goes = load_size(Instr{op = i32(i.op), cls = i32(i.cls)}) == store_size(Instr{op = i32(writer)}) and bank(i.cls) == bank(OPERATIONS[writer].arg_class[0])
+                elif w > 0 and writer == Oblit and n > 2:
+                    given := comp.passes[i64(i.first) + n - 3]
+                    goes = given.value != VOID or given.cls >= AGG
+                elif w > 0 and writer == Oblit:
+                    goes = n == 0 and (is_load(i.op) or i.op == Oblit or i.op == Oreturn)
+                if not goes:
+                    writers[s - first] = NONE
+        for w in ptr(writers):
+            if w > 0 and comp.code[w].op == Oblit and comp.code[w].a.kind == Temp and not p.still:
+                w = NONE
+        mentioned := p.mentions
+        for k in p.mentions..p.mentioned:
+            m := comp.mentions[k]
+            if not small and writers[m.temp - first] <= 0 and (m.pointer == 0 or writers[m.pointer - first] <= 0): # the slot of the variable stays
+                comp.mentions[mentioned] = m
+                mentioned += 1
+        p.mentioned = mentioned
+        kept := p.code
+        places: &list[i64] = heap([i64(0)]) # how many slots stay before each one
+        for k in p.code..p.end:
+            i := comp.code[k]
+            goes := is_alloc(i.op) and writers[i64(i.to) - first] > 0
+            if is_alloc(i.op):
+                append(places, places[-1] + i64(not goes))
+            if goes or i.ghost and (small or i.a.kind == Temp and bases[i.a.n - first] != 0):
+                continue
+            if i.op == Oended:
+                i.a.n = places[i.a.n]
+                i.b.n = places[i.b.n]
+            for a in ptr([ptr(i.a), ptr(i.b), ptr(i.c)]):
+                if a.kind == Temp and worth[a.n - first].kind != Empty:
+                    a.* = worth[a.n - first]
+            for j in i.first..i.first + i.count * u32(i.op == Ocall):
+                a := ptr(comp.passes[j].arg)
+                if a.kind == Temp and worth[a.n - first].kind != Empty:
+                    a.* = worth[a.n - first]
+            if i.b.kind == Temp and writers[i.b.n - first] == k:
+                if i.op == Oblit:
+                    worth[i.b.n - first] = i.a
+                else:
+                    values[i.b.n - first] = i.a
+                continue
+            if is_load(i.op) and i.a.kind == Temp and values[i.a.n - first].kind != Empty:
+                i.a = values[i.a.n - first]
+                if i.op == Oload or (i.op == Oloadi32 or i.op == Oloadu32) and i.cls != Int64:
+                    worth[i64(i.to) - first] = i.a
+                    continue
+                i.op = i.op - Oloadi8 + Oexti8
+            comp.code[kept] = i
+            kept += 1
+        free(places)
+        p.end = kept
+    clear(ids)
     sizes: &list[i64] = heap([])
     defer free(sizes)
     rooms: &list[i64] = heap([])
@@ -263,8 +371,12 @@ func shrink():
     defer free(framed)
     for f in 0..comp.procs.len:
         p := comp.procs[f]
-        if not comp.debug:
-            large := p.end - p.code > LARGE
+        inside := false # it calls a function that goes in it
+        large := p.end - p.code > LARGE
+        for i in comp.code[p.code:p.end]:
+            g := callee(i, ids)
+            inside = inside or g < f and (declared(comp.procs[g].node) == "inline" or small and sizes[g] <= SMALL)
+        if inside:
             top := p.labels
             for i in comp.code[p.code:p.end]:
                 if i.op == Olabel and u32(i.a.n) > top:
@@ -281,13 +393,18 @@ func shrink():
                 given.arg = named(given.arg, names, first)
                 append(comp.passes, given)
             p.params = params
+            for k in p.mentions..p.mentioned:
+                m := ptr(comp.mentions[k])
+                m.temp = u32(names[m.temp - first].n)
+                if m.pointer != 0:
+                    m.pointer = u32(names[m.pointer - first].n)
             slots: &list[Ins] = heap([])
             body: &list[Ins] = heap([])
             pool: &list[Ins] = heap([])
             for k in p.code..p.end:
                 i := renamed(comp.code[k], names, first, hop)
                 g := callee(i, ids)
-                if g < f and (sizes[g] <= SMALL and not large and rooms[g] <= ROOMY and (rooms[g] <= SNUG or not p.recursive) or declared(comp.procs[g].node) == "inline") and not comp.procs[g].recursive and not framed[g] and not comp.procs[g].export:
+                if g < f and (small and sizes[g] <= SMALL and not large and rooms[g] <= ROOMY and (rooms[g] <= SNUG or not p.recursive) or declared(comp.procs[g].node) == "inline") and not comp.procs[g].recursive and not framed[g] and not comp.procs[g].export:
                     q := comp.procs[g]
                     inner := fresh(q.temps, q.last)
                     taken: &list[i64] = heap([])
@@ -296,7 +413,7 @@ func shrink():
                         given := comp.passes[i.first + j]
                         at := want.arg.n - i64(q.temps)
                         inner[at] = given.arg
-                        if want.cls >= AGG:
+                        if want.cls >= AGG and not q.still:
                             t := want.cls - AGG
                             inner[at] = pooled(Ins{op = alloc_op(t), a = int_arg(i64(room(t)))}, g, pool, taken)
                             append(body, Ins{op = Oblit, a = given.arg, b = inner[at], c = int_arg(i64(comp.types[t].size)), pos = i.pos})
@@ -309,6 +426,7 @@ func shrink():
                         c := comp.code[j]
                         if is_alloc(c.op):
                             inner[c.to - q.temps] = pooled(c, g, pool, taken)
+                        if is_alloc(c.op) or c.op == Odebugmark or c.op == Oended: # a scope of its own has no place in the caller's
                             continue
                         c = renamed(c, inner, q.temps, i64(after) - i64(q.labels))
                         if q.file != p.file:
@@ -359,15 +477,19 @@ func shrink():
             if is_alloc(i.op):
                 room += i.a.n
                 cut[i.to - p.temps] = i.a.n <= CUT
-            elif i.op == Oadd and cut_at(cut, i.a, p.temps) and i.b.kind == Const:
+            elif i.op == Oadd and marked(cut, i.a, p.temps) and i.b.kind == Const:
                 cut[i.to - p.temps] = true
-            elif not (i.ghost or is_load(i.op) and cut_at(cut, i.a, p.temps) or is_store(i.op) and cut_at(cut, i.b, p.temps) or i.op == Oblit and cut_at(cut, i.a, p.temps) and cut_at(cut, i.b, p.temps)):
+            elif not (i.ghost or is_load(i.op) and marked(cut, i.a, p.temps) or is_store(i.op) and marked(cut, i.b, p.temps) or i.op == Oblit and marked(cut, i.a, p.temps) and marked(cut, i.b, p.temps)):
                 stays += 1
             frame = frame or i.op == Ocall and i.a.kind == Global and comp.globals[i.a.n] == "$flag_frame" # it reads the frame of its caller, panic for the chain
         free(cut)
         append(sizes, stays)
         append(rooms, room)
         append(framed, frame)
+
+# keeps the functions that main, an export or a function value reaches, once their calls are inlined, and threads their jumps
+func shrink():
+    embed(not comp.debug)
     # the backend reads no ghost, nor a label after the end of a block that only jumps on: the jumps to it land where it
     # jumps
     moved: &list[i64] = heap([]) # where a jump to each label goes on to, or 0
@@ -401,17 +523,20 @@ func shrink():
                 comp.code[p.end] = i
                 p.end += 1
         comp.procs[f] = p
+    ids: &map[&strview, i64] = heap({})
+    defer free(ids)
     live: &list[bool] = heap([])
     defer free(live)
     work: &list[i64] = heap([])
     defer free(work)
+    used: &list[Arg] = heap([])
+    defer free(used)
     for f in 0..comp.procs.len:
         p := comp.procs[f]
+        put(ids, p.name, f)
         append(live, exported(p) or comp.insts[p.inst].taken_as != VOID)
         if live[f]:
             append(work, f)
-    used: &list[Arg] = heap([])
-    defer free(used)
     while work.len > 0:
         p := comp.procs[trust pop(work)]
         for i in comp.code[p.code:p.end]:
@@ -462,8 +587,8 @@ func pooled(slot: Ins, callee: i64, pool: *&list[Ins], taken: *&list[i64]) -> Ar
     append(taken, k)
     return Arg{Temp, i64(pool[k].to)}
 
-func cut_at(cut: &list[bool], a: Arg, first: u32) -> bool:
-    return a.kind == Temp and cut[a.n - i64(first)]
+func marked(temps: &list[bool], a: Arg, first: u32) -> bool:
+    return a.kind == Temp and temps[a.n - i64(first)]
 
 func fresh(first: u32, last: u32) -> &list[Arg]:
     names: &list[Arg] = heap([])
@@ -482,6 +607,10 @@ func renamed(i: Ins, names: &list[Arg], first: u32, labels: i64) -> Ins:
         i.to = u32(names[i.to - first].n)
     if i.op == Olabel or i.op == Ojump:
         i.a.n += labels
+    if i.op == Oround or i.op == Owalked: # the label of their walk
+        i.b.n += labels
+    if i.op == Oadd and i.first != 0:
+        i.first = u32(i64(i.first) + labels)
     if i.op == Obranch:
         i.b.n += labels
         i.c.n += labels

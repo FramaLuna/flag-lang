@@ -620,6 +620,7 @@ type Exit:
 type Bitset: # of a set of temps, registers or blocks, the words that are not zero and always the first, by their index
     words: &list[u64] = heap([])
     index: &list[u32] = heap([])
+    last: i64 # where the word looked for before was
 
 type Phi:
     to: Ref
@@ -1060,8 +1061,8 @@ DEBRUIJN: array[u8, 64] = [0, 1, 2, 53, 3, 7, 54, 27, 4, 38, 41, 8, 34, 55, 48, 
 
 # the first word with an index of w or more
 func word_index(s: *Bitset, w: u32) -> i64:
-    if i64(w) < s.words.len and s.index[w] == w:
-        return i64(w) # no word missing up to w
+    if s.last < s.words.len and s.index[s.last] == w:
+        return s.last
     lo := 0
     hi := s.words.len
     while lo < hi:
@@ -1070,6 +1071,7 @@ func word_index(s: *Bitset, w: u32) -> i64:
             lo = m + 1
         else:
             hi = m
+    s.last = lo
     return lo
 
 func word_of(s: *Bitset, w: u32) -> u64:
@@ -1574,12 +1576,15 @@ func free_version(n: i64):
     fn.versions[n].outer = fn.free_version
     fn.free_version = n
 
-func rename_def(r: Ref, b: i64, stk: &list[i64]) -> Ref:
+# the name that r has from here on in b, name when it is a copy of that one
+func rename_def(r: Ref, b: i64, stk: &list[i64], name: Ref = EMPTY) -> Ref:
     t := i64(r)
     if r == EMPTY or fn.temps[t].visit == 0:
         return r
-    r1 := new_version(t)
-    fn.temps[r1].visit = i32(t)
+    r1 := name
+    if name == EMPTY:
+        r1 = new_version(t)
+        fn.temps[r1].visit = i32(t)
     n := fn.free_version
     if n != 0:
         fn.free_version = fn.versions[n].outer
@@ -1601,20 +1606,27 @@ func version_in(t: i64, b: i64, stk: &list[i64]) -> Ref:
         return UNDEF
     return fn.versions[n].name
 
-func rename_block(b: i64, stk: &list[i64]):
+# source has, of each temp that is a copy of another, that one
+func rename_block(b: i64, stk: &list[i64], source: *&list[Ref]):
     p := fn.blocks[b].phi
     while p != 0:
         fn.phis[p].to = rename_def(fn.phis[p].to, b, stk)
         p = fn.phis[p].next
     for k in 0..fn.blocks[b].ins.len:
-        for m in 0..2:
-            a := fn.blocks[b].ins[k].arg[m]
-            if ref_kind(a) == RefTemp and fn.temps[a].visit != 0:
-                fn.blocks[b].ins[k].arg[m] = version_in(i64(a), b, stk)
-        fn.blocks[b].ins[k].to = rename_def(fn.blocks[b].ins[k].to, b, stk)
+        i := fn.blocks[b].ins[k]
+        for a in i.arg:
+            if ref_kind(a) == RefTemp:
+                a = version_in(i64(a), b, stk) if fn.temps[a].visit != 0 else source[a]
+        if i.op == Ocopy and ref_kind(i.arg[0]) == RefTemp and i.arg[0] != UNDEF and fn.temps[i.arg[0]].cls == i.cls:
+            if rename_def(i.to, b, stk, i.arg[0]) == i.to:
+                source[i.to] = i.arg[0]
+            i = Instr{op = Onop}
+        else:
+            i.to = rename_def(i.to, b, stk)
+        fn.blocks[b].ins[k] = i
     a := fn.blocks[b].exit.arg
-    if ref_kind(a) == RefTemp and fn.temps[a].visit != 0:
-        fn.blocks[b].exit.arg = version_in(i64(a), b, stk)
+    if ref_kind(a) == RefTemp:
+        fn.blocks[b].exit.arg = version_in(i64(a), b, stk) if fn.temps[a].visit != 0 else source[a]
     pair: array[i64, 2]
     for s in successors(b, ptr(pair)):
         p = fn.blocks[s].phi
@@ -1627,7 +1639,7 @@ func rename_block(b: i64, stk: &list[i64]):
             p = fn.phis[p].next
     s := fn.blocks[b].dominated
     while s != 0:
-        rename_block(s, stk)
+        rename_block(s, stk, source)
         s = fn.blocks[s].sibling
 
 func ssa():
@@ -1707,7 +1719,7 @@ func ssa():
                 include(ptr(u), fn.blocks[b].id)
                 append(stack, b)
             if merge_class(ptr(k), i64(i.cls)):
-                panic("a temporary of " + fn.name + " is defined with conflicting types")
+                panic("a temporary of " + fn.name + " is defined with conflicting classes")
         copy_set(ptr(defs), ptr(u))
         while stack.len > 0:
             fn.temps[t].visit = i32(t)
@@ -1762,12 +1774,27 @@ func ssa():
     defer free(stk)
     for t in 0..nt:
         append(stk, 0)
-    rename_block(fn.start, stk)
+    source: &list[Ref] = heap([])
+    defer free(source)
+    for t in 0..fn.temp_count:
+        append(source, u32(t))
+    rename_block(fn.start, stk, source)
+    drop_nops()
     for t in reverse 0..nt:
         while stk[t] != 0:
             v := stk[t]
             stk[t] = fn.versions[v].outer
             free_version(v)
+
+func drop_nops():
+    for o in fn.order[:fn.ordered]:
+        ins := ptr(fn.blocks[o].ins)
+        kept := 0
+        for k in 0..ins.len:
+            if ins[k].op != Onop:
+                ins[kept] = ins[k]
+                kept += 1
+        ins.len = kept
 
 func phi_misplaced(p: i64, b: i64, t: Ref) -> bool:
     for n in 0..fn.phis[p].arg.len:
@@ -1791,7 +1818,7 @@ func check_ssa():
             for u in fn.temps[r].uses[:fn.temps[r].used]:
                 bu := fn.order[u.block]
                 if u.type == ByPhi and phi_misplaced(u.at, b, r) or u.type != ByPhi and bu != b and not strictly_dominates(b, bu):
-                    panic("a temporary of " + fn.name + " is used where its definition does not dominate")
+                    panic("an SSA temporary of " + fn.name + " is used where its definition does not dominate")
             p = fn.phis[p].next
         for k in 0..fn.blocks[b].ins.len:
             r := fn.blocks[b].ins[k].to
@@ -1807,7 +1834,7 @@ func check_ssa():
                 else:
                     bad = not strictly_dominates(b, bu)
                 if bad:
-                    panic("a temporary of " + fn.name + " is used where its definition does not dominate")
+                    panic("an SSA temporary of " + fn.name + " is used where its definition does not dominate")
         b = fn.blocks[b].next
 
 # a proc of comp lowered to the function in fn
@@ -1987,7 +2014,7 @@ func lower(p: Proc):
                 elif c >= Int8:
                     append(ins, Instr{op = i32(Oargi8 + c - Int8), cls = Int32, arg = [r, EMPTY]})
                 else:
-                    append(ins, Instr{op = Oarg, cls = i32(c), arg = [r, EMPTY]})
+                    append(ins, Instr{op = Oarg, cls = i32(c), arg = [r, EMPTY if given.value == VOID or comp.types[given.value].size >= 1 << 28 else ref(RefInt, comp.types[given.value].size)]})
             kind: Ref = EMPTY
             if kc == Aggregate:
                 kc = Int64
@@ -2037,6 +2064,6 @@ func check_classes():
     while b != 0:
         for i in fn.blocks[b].ins:
             if i.to != EMPTY and merge_class(ptr(fn.temps[i.to].cls), i64(i.cls)):
-                panic("a temporary of " + fn.name + " is assigned with multiple types")
+                panic("a temporary of " + fn.name + " is defined with conflicting classes")
         b = fn.blocks[b].next
     fn.ordered = fn.block_count

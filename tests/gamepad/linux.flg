@@ -1,0 +1,71 @@
+module gamepad
+use bitset
+
+priv func names(set: BitSet[64]) -> &strview:
+    text: &strview = ""
+    for k in set:
+        text = text + " " + BUTTONS[k]
+    return text
+
+# a pad with these codes, its sticks from -100 to 100 and its triggers from 0 to 100
+priv func plug(keys: &strview, axes: &strview, vendor: &strview) -> Layout:
+    l := trust layout(keys, axes, vendor)
+    for k, code in l.axes:
+        if code != ABS_NONE:
+            l.ranges[code] = {-100 if k < 4 else 0, 100}
+    return l
+
+priv func play(what: &strview, l: *Layout, events: array[(i64, i64, i64), $$n]):
+    s := State{}
+    for e in events:
+        apply(s, l, u16(e.0), u16(e.1), i32(e.2))
+    print(what, ": down", names(s.down), ", pressed", names(s.pressed), ", released", names(s.released), ", axes ", s.axes)
+
+func check_linux():
+    xbox := plug("7cdb000000000000 0 0 0 0", "3003f", "045e")
+    print("xbox: ", xbox.axes, " hat ", xbox.hat, " by letter ", xbox.by_letter)
+    play("xbox A B X Y", xbox, [{EV_KEY, 0x130, 1}, {EV_KEY, 0x131, 1}, {EV_KEY, 0x133, 1}, {EV_KEY, 0x134, 1}])
+    play("xbox X", xbox, [{EV_KEY, 0x133, 1}])
+    play("xbox tap", xbox, [{EV_KEY, 0x130, 1}, {EV_KEY, 0x130, 0}])
+    play("xbox repeat", xbox, [{EV_KEY, 0x130, 1}, {EV_KEY, 0x130, 2}, {EV_KEY, 0x130, 1}])
+    play("xbox middle and shoulders", xbox, [{EV_KEY, 0x136, 1}, {EV_KEY, 0x137, 1}, {EV_KEY, 0x13a, 1}, {EV_KEY, 0x13b, 1}, {EV_KEY, 0x13c, 1}, {EV_KEY, 0x13d, 1}, {EV_KEY, 0x13e, 1}])
+    play("xbox hat", xbox, [{EV_ABS, 0x10, -1}, {EV_ABS, 0x11, 1}, {EV_ABS, 0x10, 1}])
+    play("xbox hat let go", xbox, [{EV_ABS, 0x10, -1}, {EV_ABS, 0x10, 0}])
+    play("xbox sticks", xbox, [{EV_ABS, 0, 50}, {EV_ABS, 1, -50}, {EV_ABS, 3, 100}, {EV_ABS, 4, -100}])
+    play("xbox triggers", xbox, [{EV_ABS, 2, 25}, {EV_ABS, 5, 75}])
+    play("xbox past its range", xbox, [{EV_ABS, 0, 1000}, {EV_ABS, 1, -2147483648}, {EV_ABS, 2, 2147483647}])
+    sony := plug("7fdb000000000000 0 0 0 0", "3003f", "054c")
+    play("sony triangle", sony, [{EV_KEY, 0x133, 1}])
+    play("sony trigger reports twice", sony, [{EV_KEY, 0x138, 1}, {EV_ABS, 2, 10}])
+    nintendo := plug("7ffb000000000000 0 0 0 0", "3001b", "057e")
+    print("switch: ", nintendo.axes)
+    play("switch ZL ZR", nintendo, [{EV_KEY, 0x138, 1}, {EV_KEY, 0x139, 1}, {EV_KEY, 0x138, 0}])
+    android := plug("7fff000000000000 0 0 0 0", "30627", "18d1")
+    print("android: ", android.axes)
+    play("android", android, [{EV_ABS, 2, 50}, {EV_ABS, 5, -50}, {EV_ABS, 10, 100}, {EV_ABS, 9, 50}])
+    deck := plug("f00000000 0 0 0 7cdb000000000000 0 0 0 0", "33001b", "28de")
+    print("deck: ", deck.axes, " hat ", deck.hat)
+    play("deck", deck, [{EV_KEY, 0x220, 1}, {EV_KEY, 0x223, 1}, {EV_ABS, 0x10, -100}, {EV_ABS, 0x15, 100}, {EV_ABS, 0x14, 50}])
+    for other in [{"1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe", "0"}, {"fff00000000 0 0 0 0", "3f"}, {"7cdb000000000000 0 0 0 0", "30000"}, {"7cdb000000000000 0 0 0 0", ""}, {"", "3003f"}, {"not hex 0 0 0 0", "3003f"}, {"17cdb000000000000 0 0 0 0", "3003f"}]: # a keyboard, a joystick, and text that says nothing of a pad
+        assert layout(other.0, other.1, "045e") == null
+    broken := plug("7cdb000000000000 0 0 0 0", "3003f", "045e")
+    broken.ranges[0] = {5, 5}
+    broken.ranges[1] = {100, -100}
+    broken.ranges[3] = {-2147483648, 2147483647}
+    play("ranges with nothing in them, and the widest", broken, [{EV_ABS, 0, 5}, {EV_ABS, 1, 50}, {EV_ABS, 3, 2147483647}])
+    play("codes of no pad", android, [{EV_ABS, 0x16, 1}, {EV_ABS, 0xffff, 1}, {EV_KEY, 0xffff, 1}, {0xffff, 0, 1}, {EV_SYN, SYN_DROPPED, 0}])
+    seed: u32 = 1
+    s := State{}
+    for turn in 0..20_000:
+        for l in [xbox, sony, nintendo, android, deck, broken]:
+            numbers: array[u32, 3]
+            for n in numbers:
+                seed = seed * 1664525 + 1013904223
+                n = seed >> 8
+            if numbers[0] % 2 == 0:
+                apply(s, ptr(l), EV_KEY, u16(numbers[1] % 0x400), i32(numbers[2] % 2))
+            else:
+                apply(s, ptr(l), EV_ABS, u16(numbers[1] % 0x40), i32(numbers[2]) - 0x80_0000)
+        for v in s.axes:
+            assert v >= -1.0 and v <= 1.0
+    print("all pressed at some time:", names(s.pressed))

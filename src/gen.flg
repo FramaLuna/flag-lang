@@ -4,7 +4,6 @@ use fs
 UNKNOWN = "typed top-level constants must be compile-time constants (literals and constants), not runtime expressions; omit the type annotation to evaluate it at each use"
 KNOWN = "defaults must be compile-time constants (literals, constants, or empty heap([]), heap(\"\"), heap({}))"
 ENTRY = "'main' is the program entry point and cannot be called or used as a value"
-VIEW = "&strview is read-only; mutate the owning &str instead"
 STACK = "cannot return a pointer to stack memory; it becomes invalid when this function returns"
 STRAIGHT = 32 # cases tested in order: one mispredicted jump, where each halving costs half of one
 TABLED = 8 # cases from which a switch on numbers can jump through a table, one load and one jump for all of them
@@ -29,7 +28,7 @@ func gen_program(check: bool, testing: bool) -> Fail?:
         d := comp.syms[k].node
         kind := comp.nodes[d].kind
         if (kind == Struct or kind == Fat or kind == Context or kind == Alias) and not generic(d):
-            t := try make_type(k, [], kind == Fat, comp.tokens[comp.nodes[d].tok].at)
+            t := try make_type(k, [], fatptr(d), comp.tokens[comp.nodes[d].tok].at)
             comp.syms[k].type = t
             ty := comp.types[t]
             if kind == Context: # nothing runs when a thread starts, so a field that starts without a value never gets one
@@ -165,6 +164,41 @@ func gen_program(check: bool, testing: bool) -> Fail?:
                     for j in p..params(f):
                         if comp.nodes[i].kind == Name and comp.nodes[i].module.len == 0 and text(i) == text(kid(f, j)): # a later parameter, also with the name of a function
                             return fail("default value of parameter " + text(c) + " cannot reference " + text(i) + "; defaults can only reference earlier parameters", at_of(i))
+    for held in comp.syms: # what the language and core give to a type goes to every use of it, also in core
+        f := held.node
+        name := text(f)
+        if comp.nodes[f].kind == Func and params(f) > 0 and (name == "[]" or name == "for" or name == "reverse" or name == "wait"):
+            saved := open_frame()
+            for i in kid(f, 0)..kid(f, params(f)):
+                t := comp.tokens[comp.nodes[i].tok]
+                if t.kind == Generic and bound(t.text) == 0:
+                    placeholder := Item{name = t.text, type = U8, n = 1}
+                    if starts_with(t.text, "$$"):
+                        placeholder.type = VOID
+                    append(comp.binds, placeholder)
+            first := try resolve(kid(f, 0) + 1)
+            target := first
+            if comp.types[first].kind == Ptr:
+                target = comp.types[first].elem
+            yours := file_of(comp.tokens[comp.nodes[f].tok].at) != 0
+            owned := yours and (sequence(first) or textual(first)) or comp.types[target].kind == Array
+            if name == "wait":
+                owned = yours and comp.types[target].kind == Thread
+            if name == "[]":
+                owned = false
+                if params(f) > 1 and yours and (sequence(target) or textual(target) or comp.types[target].kind == Array):
+                    second := try resolve(kid(f, 1) + 1)
+                    for t in I8..=U64:
+                        owned = owned or accepts(second, Value{type = t}) >= 0
+            close_frame(saved)
+            shown := comp.types[target].name
+            shown = shown[:find(shown, "[") ifnull shown.len]
+            if owned and name == "wait":
+                return fail("'wait' on " + shown + " is built into the language and cannot be redeclared", comp.tokens[comp.nodes[f].tok].at)
+            if owned and name == "[]":
+                return fail("integer indexing x[i] on " + shown + " is built into the language; 'operator []' cannot be declared for it", comp.tokens[comp.nodes[f].tok].at)
+            if owned:
+                return fail("'for' iteration over " + shown + " is built into the language; 'operator " + name + "' cannot be declared for it", comp.tokens[comp.nodes[f].tok].at)
     done := try gen_from(0)
     reached := comp.types.len
     funcs := comp.procs.len
@@ -205,38 +239,6 @@ func gen_program(check: bool, testing: bool) -> Fail?:
                 append(comp.vars, Local{text(c), t, alloc(t), 0, comp.nodes[c].tok, 0, "", 0, true, false})
             put_back(0, aside)
             drop(body, slots, 0)
-        name := text(f)
-        if comp.nodes[f].kind == Func and params(f) > 0 and (name == "[]" or name == "for" or name == "reverse" or name == "wait"):
-            saved := open_frame()
-            for i in kid(f, 0)..kid(f, params(f)):
-                t := comp.tokens[comp.nodes[i].tok]
-                if t.kind == Generic and bound(t.text) == 0:
-                    placeholder := Item{name = t.text, type = U8, n = 1}
-                    if starts_with(t.text, "$$"):
-                        placeholder.type = VOID
-                    append(comp.binds, placeholder)
-            first := try resolve(kid(f, 0) + 1)
-            target := first
-            if comp.types[first].kind == Ptr:
-                target = comp.types[first].elem
-            owned := sequence(first) or textual(first) or comp.types[target].kind == Array
-            if name == "wait":
-                owned = comp.types[target].kind == Thread and file_of(comp.tokens[comp.nodes[f].tok].at) != 0
-            if name == "[]":
-                owned = false
-                if params(f) > 1 and (sequence(target) or textual(target) or comp.types[target].kind == Array):
-                    second := try resolve(kid(f, 1) + 1)
-                    for t in I8..=U64:
-                        owned = owned or accepts(second, Value{type = t}) >= 0
-            close_frame(saved)
-            shown := comp.types[target].name
-            shown = shown[:find(shown, "[") ifnull shown.len]
-            if owned and name == "wait":
-                return fail("'wait' on " + shown + " is built into the language and cannot be redeclared", comp.tokens[comp.nodes[f].tok].at)
-            if owned and name == "[]":
-                return fail("integer indexing x[i] on " + shown + " is built into the language; 'operator []' cannot be declared for it", comp.tokens[comp.nodes[f].tok].at)
-            if owned:
-                return fail("'for' iteration over " + shown + " is built into the language; 'operator " + name + "' cannot be declared for it", comp.tokens[comp.nodes[f].tok].at)
     try gen_from(done)
     ids: &map[&strview, i64] = heap({})
     for k in 0..comp.procs.len:
@@ -252,58 +254,69 @@ func gen_program(check: bool, testing: bool) -> Fail?:
     visits: &list[i64] = heap([])
     lows: &list[i64] = heap([])
     stacked: &list[bool] = heap([])
+    groups: &list[i64] = heap([]) # the cycle each one is in
     for p in comp.procs:
         append(visits, 0)
         append(lows, 0)
         append(stacked, false)
+        append(groups, 0)
     stack: &list[i64] = heap([])
     path: &list[i64] = heap([])
     edges: &list[i64] = heap([])
     order: &list[i64] = heap([])
-    for root in 0..comp.procs.len:
-        if visits[root] == 0:
-            append(path, root)
-            append(edges, 0)
-        while path.len > 0:
-            v := path[-1]
-            if visits[v] == 0:
-                visits[v] = order.len + stack.len + 1
-                lows[v] = visits[v]
-                append(stack, v)
-                stacked[v] = true
-            if edges[-1] < calls[v].len:
-                w := calls[v][edges[-1]]
-                edges[-1] += 1
-                if visits[w] == 0:
-                    append(path, w)
-                    append(edges, 0)
-                elif stacked[w] and visits[w] < lows[v]:
-                    lows[v] = visits[w]
-                continue
-            path.len -= 1
-            edges.len -= 1
-            if path.len > 0 and lows[v] < lows[path[-1]]:
-                lows[path[-1]] = lows[v]
-            if lows[v] == visits[v]:
-                first := order.len
-                while stacked[v]:
-                    w := trust pop(stack)
-                    stacked[w] = false
-                    append(order, w)
-                cycle := order.len - first > 1 or contains(calls[v], v)
-                for m in order[first:]:
-                    comp.procs[m].recursive = cycle
-                    f := comp.procs[m].node
-                    if cycle and declared(f) == "inline":
-                        shown := text(f)
-                        if comp.tokens[comp.nodes[f].tok - 1].text == "operator":
-                            shown = "operator " + shown
-                        for c in order[first:]:
-                            for i in comp.code[comp.procs[c].code:comp.procs[c].end]:
-                                if i.op == Ocall and i.a.kind == Global and comp.globals[i.a.n] == comp.procs[m].name:
-                                    failed := fail("recursive function " + shown + " cannot be 'inline'; remove 'inline'", comp.tokens[comp.nodes[f].tok].at)
-                                    note("recursive call back to " + shown + " is here", i.pos)
-                                    return failed
+    for settled in [false, true]: # the second time a function declared inline goes before those of its cycle that are not, so it goes into them
+        order.len = 0
+        for root in 0..comp.procs.len:
+            visits[root] = 0
+        for root in 0..comp.procs.len:
+            if visits[root] == 0:
+                append(path, root)
+                append(edges, 0)
+            while path.len > 0:
+                v := path[-1]
+                if visits[v] == 0:
+                    visits[v] = order.len + stack.len + 1
+                    lows[v] = visits[v]
+                    append(stack, v)
+                    stacked[v] = true
+                if edges[-1] < calls[v].len:
+                    w := calls[v][edges[-1]]
+                    edges[-1] += 1
+                    if settled and groups[w] == groups[v] and declared(comp.procs[v].node) == "inline" and declared(comp.procs[w].node) != "inline":
+                        continue
+                    if visits[w] == 0:
+                        append(path, w)
+                        append(edges, 0)
+                    elif stacked[w] and visits[w] < lows[v]:
+                        lows[v] = visits[w]
+                    continue
+                path.len -= 1
+                edges.len -= 1
+                if path.len > 0 and lows[v] < lows[path[-1]]:
+                    lows[path[-1]] = lows[v]
+                if lows[v] == visits[v]:
+                    first := order.len
+                    while stacked[v]:
+                        w := trust pop(stack)
+                        stacked[w] = false
+                        append(order, w)
+                    cycle := order.len - first > 1 or contains(calls[v], v)
+                    for m in order[first:]:
+                        f := comp.procs[m].node
+                        if not settled:
+                            groups[m] = v
+                        if not settled or declared(f) == "inline":
+                            comp.procs[m].recursive = cycle
+                        if cycle and settled and declared(f) == "inline":
+                            shown := text(f)
+                            if comp.tokens[comp.nodes[f].tok - 1].text == "operator":
+                                shown = "operator " + shown
+                            for c in order[first:]:
+                                for i in comp.code[comp.procs[c].code:comp.procs[c].end]:
+                                    if i.op == Ocall and i.a.kind == Global and comp.globals[i.a.n] == comp.procs[m].name:
+                                        failed := fail("recursive function " + shown + " cannot be 'inline'; remove 'inline'", comp.tokens[comp.nodes[f].tok].at)
+                                        note("recursive call back to " + shown + " is here", i.pos)
+                                        return failed
     procs: &list[Proc] = heap([])
     for k in order:
         if k < funcs:
@@ -394,7 +407,7 @@ func gen_from(from: i64) -> i64|Fail:
                 blit(offset(block, used), global("thread $ctx." + comp.types[t].name), t)
                 used += room(t)
             store(shape.ret, try emit(op1(Int64, Oload, offset(block, start)), passes, shape.ret, false, inst.at, comp.binds[-1].type), offset(block, HEAD))
-            append(args, Value{type = pointer(BYTES), at = block})
+            append(args, Value{type = pointer(BYTE), at = block})
             append(args, truth(holds_pointer(shape.ret)))
             try invoke("finished", args, 0)
             terminate(Oreturn, int_arg(0))
@@ -506,8 +519,6 @@ func gen_from(from: i64) -> i64|Fail:
             t := try resolve(c + 1)
             if gathers(c): # ..items: T is a &listview[T]
                 t = try fat_type("listview", t, comp.at)
-            if comp.types[t].kind == Bytes:
-                return fail("parameter " + text(c) + " cannot have type 'bytes' (unknown size); take '*bytes' instead", comp.tokens[comp.nodes[c].tok].at)
             if comp.types[t].kind == Atomic:
                 return fail("parameter " + text(c) + " cannot take " + comp.types[t].name + " by value; atomics cannot be copied, so take '*" + comp.types[t].name + "'", comp.tokens[comp.nodes[c].tok].at)
             if comp.types[t].kind == Given: # it takes nothing at run time
@@ -605,7 +616,7 @@ func gen_from(from: i64) -> i64|Fail:
                 return fail("'operator " + name + "' for " + comp.types[first].name + " and " + comp.types[second].name + " is unreachable; numeric operations are built into the language", comp.at)
             if name != "=" and name != "+=" and first == second and native(name, comp.types[target].kind) != Onone and native(name, comp.types[first].kind) != Onone:
                 return fail("'operator " + name + "' on " + comp.types[first].name + " is built into the language and cannot be redeclared", comp.at)
-            if (name == "+" or name == "-") and first != target and target == BYTES and (integer(second) or name == "-" and second == first):
+            if (name == "+" or name == "-") and first != target and target == BYTE and (integer(second) or name == "-" and second == first):
                 return fail("'operator " + name + "' for " + comp.types[first].name + " and " + comp.types[second].name + " is built into the language and cannot be redeclared", comp.at)
             right := second
             if comp.types[second].kind == Ptr:
@@ -831,8 +842,6 @@ func gen(n: i64, want: i64) -> Value|Fail:
             return fail("cannot infer type of " + tok.text + " from an empty literal; specify its type explicitly: " + tok.text + example, tok.at)
         if t == VOID:
             t = v.type
-        if comp.types[t].kind == Bytes:
-            return fail("variable " + tok.text + " cannot have type 'bytes' (unknown size)", tok.at)
         slot := alloc(t, true)
         mention(tok.text, slot, t, node.tok)
         if c == node_end(n) or v.type != t:
@@ -1247,7 +1256,7 @@ func gen(n: i64, want: i64) -> Value|Fail:
             try hidden(tok.text, true, tok.at)
             try hidden(tok.text, false, tok.at)
             id := comp.type_ids[tok.text]
-            if node.module.len == 0 and id is i64 and id <= BYTES:
+            if node.module.len == 0 and id is i64 and id <= BYTE:
                 return fail(tok.text + " is a type, not a value", tok.at)
             if reserved(tok.text):
                 return fail("'" + tok.text + "' is a keyword and cannot be used as a value", tok.at)
@@ -1284,7 +1293,7 @@ func gen(n: i64, want: i64) -> Value|Fail:
         if tok.kind == Int:
             return literal(false, try int_value(tok.text, tok.at))
         if tok.kind == Float:
-            x := strtod(cstr(replace(tok.text, "_", "")), 0 as *bytes)
+            x := strtod(cstr(replace(tok.text, "_", "")), 0 as *byte)
             if x - x != 0.0:
                 return fail("float literal " + tok.text + " overflows f64 (maximum is 1.7976931348623157e+308); write 'inf' for infinity", tok.at)
             return float_literal(x)
@@ -1323,7 +1332,7 @@ func gen(n: i64, want: i64) -> Value|Fail:
             for i, part in parts:
                 try assign(offset(made.at, comp.items[comp.types[made.type].first + i].n), part.type, part, tok.at)
             return made
-        if ty.kind != Struct and ty.kind != Array and (c < node_end(n) or ty.kind == Bytes):
+        if ty.kind != Struct and ty.kind != Array and c < node_end(n):
             return fail(ty.name + "{...} requires a struct or array type, but " + ty.name + " is neither", tok.at)
         slot := alloc(t)
         try zero(t, slot)
@@ -1589,13 +1598,11 @@ func iterate(n: i64) -> Fail?:
     l_exit := label()
     slot := Arg{}
     stop := Arg{}
-    t := VOID
+    t := I64 # of what counts the elements
     at := at_of(subject)
     start := literal(false, 0)
     end: Value
     walked: Value
-    elem := VOID
-    addr := Arg{}
     limit: u64 = 0
     every := false # a walk that visits every element, for -memory: of an array, a list or what next gives
     rounds := false
@@ -1619,35 +1626,22 @@ func iterate(n: i64) -> Fail?:
         pointee := comp.types[walked.type].elem
         if comp.types[walked.type].kind == Ptr and (comp.types[pointee].kind == Array or sequence(pointee) or textual(pointee)):
             walked = Value{type = pointee, at = load(walked).at, mem = true, place = true}
-        seq := walked.type
-        addr = walked.at
-        t = field_of(try fat_type("strview", VOID, tok.at), "len").type # a for counts in the type of a length
-        every = comp.types[seq].kind == Array or owner(seq) or comp.sliced == subject
-        if comp.types[seq].kind == Array:
-            elem = comp.types[seq].elem
-            end = literal(false, u64(comp.types[seq].count))
-        elif sequence(seq):
-            elem = element(seq)
-            field := field_of(seq, "len")
-            end = load(Value{type = field.type, at = offset(addr, field.n), mem = true})
-            addr = op1(Int64, Oload, addr)
+        every = comp.types[walked.type].kind == Array or owner(walked.type) or comp.sliced == subject or starts_with(comp.types[walked.type].name, "&map[") # the elements of a map stay in it, where those of a Channel leave
+        end = literal(false, u64(comp.types[walked.type].count))
     round := comp.slots.len # the slots of a round, after those of the subject, which lives as long as the loop
-    if range or elem != VOID:
+    named := code_of(subject)
+    temporary := view(heap("cannot assign to loop variable " + tok.text + " because the iterated expression is not a variable; assigning would only mutate a temporary copy"))
+    if range or comp.types[walked.type].kind == Array:
         low := load(try convert(start, t, Arg{}, at)).at
         high := load(try convert(end, t, Arg{}, at)).at
-        last := high
-        runs := compare(Olei32, t)
-        if not inclusive:
-            last = op(cls(t), Osub, high, int_arg(1))
-            runs = compare(Olti32, t)
         from := low
-        stop = last
+        stop = high
         if backward:
-            from = last
+            from = high if inclusive else op(cls(t), Osub, high, int_arg(1))
             stop = low
         slot = alloc(t)
         store(t, Value{type = t, at = from}, slot)
-        branch(op(Int32, runs, low, high), l_body, l_exit)
+        branch(op(Int32, compare(Olei32 if inclusive else Olti32, t), low, high), l_body, l_exit)
         open_block(l_body)
         opened = comp.body.len
         current := load(Value{type = t, at = slot, mem = true}).at
@@ -1655,16 +1649,14 @@ func iterate(n: i64) -> Fail?:
             mention(tok.text, slot, t, node.tok)
             append(comp.vars, Local{tok.text, t, slot, comp.loops.len, node.tok, limit, counting(tok.text), 0, true, false})
         else:
+            elem := comp.types[walked.type].elem
             count: u32 = 0
-            if comp.types[walked.type].kind == Array and comp.types[walked.type].count <= 0xffff_ffff:
+            if comp.types[walked.type].count <= 0xffff_ffff:
                 count = u32(comp.types[walked.type].count) # -memory keeps the elements of an array apart from what follows it
-            place := add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = addr, b = times(current, comp.types[elem].size), count = count})
+            place := add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = walked.at, b = times(current, comp.types[elem].size), count = count})
             rounds = round(place, elem, l_body, true)
             mention(tok.text, place, elem, node.tok)
-            fixed: &strview
-            if not walked.place:
-                fixed = view(heap("cannot assign to loop variable " + tok.text + " because the iterated expression is not a variable; assigning would only mutate a temporary copy"))
-            append(comp.vars, Local{tok.text, elem, place, comp.loops.len, node.tok, 0, fixed, 0, true, true})
+            append(comp.vars, Local{tok.text, elem, place, comp.loops.len, node.tok, 0, "" if walked.place else temporary, 0, true, true})
         if counter != 0:
             count := alloc(t)
             store(t, Value{type = t, at = current}, count)
@@ -1681,30 +1673,16 @@ func iterate(n: i64) -> Fail?:
                 whole = ends + 1
         append(comp.loops, Loop{l_exit, l_step, comp.defers.len, round, counted, l_body, whole, false})
     else:
-        if backward and counter != 0:
-            return fail("'reverse' over " + comp.types[walked.type].name + " cannot provide index " + text(counter) + " (only arrays, lists, and listviews have reverse indices); track the count in a separate variable", comp.tokens[comp.nodes[counter].tok].at)
-        chars := textual(walked.type)
-        walker := walked
-        if chars:
-            addr = op1(Int64, Oload, walked.at)
-            field := field_of(walked.type, "len")
-            end = load(Value{type = field.type, at = offset(walked.at, field.n), mem = true})
-            slot = alloc(t)
-            if backward:
-                store(t, end, slot)
-            else:
-                store(t, Value{type = t, at = int_arg(0)}, slot)
-        else:
-            if comp.types[walked.type].kind == Simd:
-                return fail("cannot iterate over simd lanes directly; convert to an array: for x in array[" + comp.types[lane_value(walked.type)].name + ", " + comp.types[walked.type].count + "](v)", at)
-            args: &list[Value] = heap([])
-            append(args, walked)
-            walk: &strview = "for"
-            if backward:
-                walk = "reverse"
-            walker = try invoke(walk, args, at)
-            slot = alloc(walker.type)
-            store(walker.type, walker, slot)
+        if comp.types[walked.type].kind == Simd:
+            return fail("cannot iterate over simd lanes directly; convert to an array: for x in array[" + comp.types[lane_value(walked.type)].name + ", " + comp.types[walked.type].count + "](v)", at)
+        args: &list[Value] = heap([])
+        append(args, walked)
+        walker := try invoke("reverse" if backward else "for", args, at)
+        slot = alloc(walker.type)
+        store(walker.type, walker, slot)
+        index := field_of(walker.type, "index")
+        if backward and counter != 0 and index.type != t:
+            return fail("'reverse' over " + comp.types[walked.type].name + " cannot provide index " + text(counter) + " because its 'operator reverse' gives " + comp.types[walker.type].name + ", which has no 'index: i64' field; track the count in a separate variable", comp.tokens[comp.nodes[counter].tok].at)
         count := Arg{}
         if counter != 0:
             count = alloc(t)
@@ -1713,88 +1691,45 @@ func iterate(n: i64) -> Fail?:
         open_block(l_head)
         if counter != 0:
             store(t, Value{type = t, at = op(Int64, Oadd, load(Value{type = t, at = count, mem = true}).at, int_arg(1))}, count)
+        args.len = 0
+        append(args, Value{type = pointer(walker.type), at = slot})
+        inside := try in_place("operator next", args, tok.at) # the variable is the element, where it is
+        got := try invoke("operator next", args, tok.at)
+        rest: &list[i64] = heap([])
+        for m in members(got.type):
+            if m != ITERATIONEND:
+                append(rest, m)
+        if comp.types[got.type].kind != Union or rest.len == members(got.type).len:
+            return fail("'operator next' on " + comp.types[walker.type].name + " must return a union with IterationEnd, got " + comp.types[got.type].name, tok.at)
+        item := try union_of(rest, Union, tok.at)
+        branch(op(Int32, Oeqi32, tag(got), tag_of(ITERATIONEND)), l_exit, l_body)
+        open_block(l_body)
+        place := payload(got.at, item)
+        if inside:
+            place = load(Value{type = item, at = place, mem = true}).at
+            item = comp.types[item].elem
+        if counter != 0:
+            if backward:
+                store(t, Value{type = t, at = offset(slot, index.n), mem = true}, count)
             mention(text(counter), count, t, comp.nodes[counter].tok)
-            append(comp.vars, Local{text(counter), t, count, comp.loops.len, comp.nodes[counter].tok, 0, counting(text(counter)), 0, true, false})
-        item := VOID
-        place := Arg{}
-        if chars:
-            i := load(Value{type = t, at = slot, mem = true}).at
-            if backward:
-                branch(op(Int32, Oltu64, int_arg(0), i), l_body, l_exit)
-            else:
-                branch(op(Int32, Oltu64, i, end.at), l_body, l_exit)
-            open_block(l_body)
-            item = try fat_type("strview", VOID, tok.at)
-            here := op(Int64, Oadd, addr, i)
-            near := here
-            if backward:
-                near = op(Int64, Osub, here, int_arg(1))
-            sized := alloc(t)
-            l_one := label()
-            l_wide := label()
-            l_piece := label()
-            branch(op(Int32, Oltu32, op1(Int32, Oloadu8, near), int_arg(0x80)), l_one, l_wide)
-            open_block(l_one)
-            store(t, Value{type = t, at = int_arg(1)}, sized)
-            jump(l_piece)
-            open_block(l_wide)
-            trail := Arg{}
-            lead := here
-            if backward:
-                trail = continued(near, -1, int_arg(3), op(Int64, Osub, i, int_arg(1)))
-                lead = op(Int64, Osub, near, trail)
-            first := op1(Int32, Oloadu8, lead)
-            w := int_arg(1)
-            for edge in [0xc2, 0xe0, 0xf0]:
-                w = op(Int32, Oadd, w, op(Int32, Ogeu32, first, int_arg(i64(edge))))
-            w = op1(Int64, Oextu32, op(Int32, Osub, w, op(Int32, Omul, op(Int32, Ogeu32, first, int_arg(0xf5)), int_arg(3))))
-            if not backward:
-                trail = continued(op(Int64, Oadd, here, int_arg(1)), 1, op(Int64, Osub, w, int_arg(1)), op(Int64, Osub, op(Int64, Osub, end.at, i), int_arg(1)))
-            second := op1(Int32, Oloadu8, op(Int64, Oadd, lead, op1(Int64, Oextu32, op(Int32, Onei64, trail, int_arg(0)))))
-            # the second byte goes from 80 to bf, E0 and F0 raise the floor, ED and F4 lower the top
-            low := op(Int32, Oadd, int_arg(0x80), op(Int32, Oadd, op(Int32, Omul, op(Int32, Oeqi32, first, int_arg(0xe0)), int_arg(0x20)), op(Int32, Omul, op(Int32, Oeqi32, first, int_arg(0xf0)), int_arg(0x10))))
-            high := op(Int32, Osub, int_arg(0xbf), op(Int32, Oadd, op(Int32, Omul, op(Int32, Oeqi32, first, int_arg(0xed)), int_arg(0x20)), op(Int32, Omul, op(Int32, Oeqi32, first, int_arg(0xf4)), int_arg(0x30))))
-            inside := op(Int32, Oand, op(Int32, Ogeu32, second, low), op(Int32, Oleu32, second, high))
-            whole := op1(Int64, Oextu32, op(Int32, Oand, op(Int32, Oeqi64, w, op(Int64, Oadd, trail, int_arg(1))), inside))
-            store(t, Value{type = t, at = op(Int64, Oadd, int_arg(1), op(Int64, Omul, whole, trail))}, sized)
-            jump(l_piece)
-            open_block(l_piece)
-            size := load(Value{type = t, at = sized, mem = true}).at
-            next := op(Int64, Oadd, i, size)
-            if backward:
-                next = op(Int64, Osub, i, size)
-                here = op(Int64, Oadd, addr, next)
-            store(t, Value{type = t, at = next}, slot)
-            place = alloc(item, true)
-            add(Ins{op = Ostorei64, a = here, b = place})
-            field := field_of(item, "len")
-            store(field.type, Value{type = field.type, at = size}, offset(place, field.n))
-        else:
-            args: &list[Value] = heap([])
-            append(args, Value{type = pointer(walker.type), at = slot})
-            got := try invoke("operator next", args, tok.at)
-            rest: &list[i64] = heap([])
-            for m in members(got.type):
-                if m != ITERATIONEND:
-                    append(rest, m)
-            if comp.types[got.type].kind != Union or rest.len == members(got.type).len:
-                return fail("'operator next' on " + comp.types[walker.type].name + " must return a union with IterationEnd, got " + comp.types[got.type].name, tok.at)
-            item = try union_of(rest, Union, tok.at)
-            branch(op(Int32, Oeqi32, tag(got), tag_of(ITERATIONEND)), l_exit, l_body)
-            open_block(l_body)
-            place = payload(got.at, item)
-            if starts_with(comp.types[walked.type].name, "&map["): # its elements stay in it, where those of a Channel leave
-                every = true
-                rounds = round(place, item, l_body, false)
-        named := code_of(subject)
-        fixed := "cannot assign to loop variable " + tok.text + "; it is a copy returned by 'operator next' and would not update " + named + " (copy it to a local variable to mutate)"
-        if chars:
+        if every or sequence(walked.type):
+            rounds = round(place, item, l_body, inside)
+        fixed: &strview
+        if inside and not walked.place:
+            fixed = temporary
+        elif textual(walked.type):
             fixed = "cannot assign to loop variable " + tok.text + "; it is a read-only view into the text (build a new &str instead)"
-        elif field_of(item, "key").type != VOID and starts_with(comp.types[walked.type].name, "&map["):
+        elif not inside and field_of(item, "key").type != VOID and starts_with(comp.types[walked.type].name, "&map["):
             fixed = "cannot assign to map loop variable " + tok.text + "; it is a copy and would not update " + named + " (assign directly via " + named + "[" + tok.text + ".key] = v)"
+        elif not inside:
+            fixed = "cannot assign to loop variable " + tok.text + "; it is a copy returned by 'operator next' and would not update " + named + " (copy it to a local variable to mutate)"
         mention(tok.text, place, item, node.tok)
-        append(comp.vars, Local{tok.text, item, place, comp.loops.len, node.tok, 0, view(heap(fixed)), 0, true, false})
-        append(comp.loops, Loop{l_exit, l_head, comp.defers.len, round, 0, 0, 0, false})
+        append(comp.vars, Local{tok.text, item, place, comp.loops.len, node.tok, 0, view(heap(fixed)), 0, true, inside})
+        counted := 0
+        if counter != 0:
+            append(comp.vars, Local{text(counter), t, count, comp.loops.len, comp.nodes[counter].tok, 0, counting(text(counter)), 0, true, false})
+            counted = comp.vars.len
+        append(comp.loops, Loop{l_exit, l_head, comp.defers.len, round, counted, l_body, subject, false})
     try statements(node_end(subject))
     if range: # a walk by index when the body reads x[i], for -memory
         for i in comp.body[opened:]:
@@ -1803,13 +1738,13 @@ func iterate(n: i64) -> Fail?:
         if rounds:
             insert(comp.body, opened, Ins{op = Oround, b = int_arg(i64(l_body)), pos = comp.at, ghost = true})
     comp.at = tok.at
-    if range or elem != VOID:
+    if range or comp.types[walked.type].kind == Array:
         jump(l_step)
         open_block(l_step)
         current := load(Value{type = t, at = slot, mem = true}).at
-        step := Osub if backward else Oadd
-        store(t, Value{type = t, at = op(cls(t), step, current, int_arg(1))}, slot)
-        branch(op(Int32, compare(Onei32, t), current, stop), l_body, l_exit)
+        next := op(cls(t), Osub if backward else Oadd, current, int_arg(1))
+        store(t, Value{type = t, at = next}, slot)
+        branch(op(Int32, compare(Onei32, t), current if backward or inclusive else next, stop), l_body, l_exit) # an inclusive end has no number past it to compare
     else:
         jump(l_head)
     close_scope(round)
@@ -2176,7 +2111,7 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
     else:
         if node.module.len == 0:
             id := comp.type_ids[name]
-            if id is i64 and id <= BYTES:
+            if id is i64 and id <= BYTE:
                 target = id
         if not declared and node.module.len == 0 and (name == "sizeof" or name == "offset_of" or name == "can_assign"):
             close := node.tok + 1
@@ -2282,7 +2217,7 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
             if kids(n) != 1 or comp.tokens[comp.nodes[n + 1].tok].kind != Str:
                 return fail("@embed expects a single text literal path relative to this file's directory: @embed(\"shader.spv\")", tok.at)
             file := view(comp.files[file_of(tok.at)].path)
-            path := join_path(file[:file.len - base_name(file).len], unquoted(text(n + 1)))
+            path := join_path(file[:file.len - file_name(file).len], unquoted(text(n + 1)))
             key: &str = heap("@")
             key += path
             id := comp.stored[view(key)] ifnull i64(comp.globals.len)
@@ -2296,7 +2231,7 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
                 put(comp.stored, view(key), id)
                 define(Data{name = "$flag.file." + id, fixed = true}, ptr([Piece{kind = File, text = path}, Piece{kind = Number, size = 1}]))
                 define(Data{name = view(pair), fixed = true}, ptr([Piece{kind = Address, text = comp.data[-1].name}, Piece{kind = Number, size = 8, n = size}]))
-            return Value{type = try fat_type("strview", VOID, tok.at), at = Arg{Global, id}, mem = true, lit = true}
+            return Value{type = try fat_type("listview", BYTE, tok.at), at = Arg{Global, id}, mem = true, lit = true}
         if name == "@offset_of":
             if kids(n) != 2 or comp.nodes[kid(n, 1)].kind != Name:
                 return fail("@offset_of expects a type and a field name: @offset_of(Point, y)", tok.at)
@@ -2333,7 +2268,7 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
                 if found != 0 and not comp.syms[found].export:
                     return fail("ptr() on a function only works with 'export func' (for C pointers); in Flag, use the function name directly: f := " + text(a), tok.at)
                 if found != 0:
-                    return Value{type = pointer(BYTES), at = global("$" + text(a))}
+                    return Value{type = pointer(BYTE), at = global("$" + text(a))}
             pointee := want
             if comp.types[want].kind == Ptr:
                 pointee = comp.types[want].elem
@@ -2347,7 +2282,7 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
             return try runtime(name[1:], asked, tok.at)
         if name == "@argc":
             return Value{type = I32, at = op1(Int32, Oloadi32, global("$flag.argc"))}
-        return Value{type = pointer(BYTES), at = op1(Int64, Oload, global("$flag.argv"))}
+        return Value{type = pointer(BYTE), at = op1(Int64, Oload, global("$flag.argv"))}
     if empty_owner(n) and not threaded: # the compiler knows the empty owners, and writes them without the call
         k := comp.nodes[n + 1].kind
         wanted := comp.types[want].name
@@ -2389,7 +2324,7 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
                 names_type = k != Void and k != Context # those are values too, a void type is its one value
             else:
                 id := comp.type_ids[text(head)]
-                names_type = comp.nodes[head].module.len == 0 and (id is i64 and id > NULL and id <= BYTES or text(head) == "Thread")
+                names_type = comp.nodes[head].module.len == 0 and (id is i64 and id > NULL and id <= BYTE or text(head) == "Thread")
         if names_type and types_given:
             append(values, Value{type = given_of(try spelled_type(arg))})
         else:
@@ -2465,7 +2400,9 @@ func operation(n: i64, want: i64) -> Value|Fail:
         t := comp.types[v.type]
         if o == ".*":
             if t.kind == Fat:
-                return Value{type = BYTES, at = op1(Int64, Oload, v.at), mem = true, place = true}
+                if comp.target != n or comp.nodes[n - 1].kind == Assign:
+                    return fail(code_of(n) + " is not a value; ptr(" + code_of(n) + ") gives the address of what " + t.name + " points to", tok.at)
+                return Value{type = BYTE, at = op1(Int64, Oload, v.at), mem = true, place = true}
             if t.kind != Ptr:
                 return fail("cannot dereference non-pointer type " + t.name + " with .*", tok.at)
             if comp.target == n and (v.type == CSTR or v.type == WSTR): # assigned, or given to ptr
@@ -2508,8 +2445,13 @@ func operation(n: i64, want: i64) -> Value|Fail:
             if not try offers("not", operand, tok.at):
                 return fail("'not' requires bool, an integer, a simd mask/integer, or a type with 'operator not', got " + t.name, tok.at)
             return invoke("not", operand, tok.at)
-        if t.kind != Union:
-            return fail("'" + o + "' requires a union, got " + t.name, tok.at)
+        given := try hoped(v, want, tok.at)
+        if given != VOID:
+            v = try convert(v, given, Arg{}, tok.at)
+        if comp.types[v.type].kind != Union:
+            wanted: &strview = "" if want == VOID else ", and no 'operator =' converts it to a union of " + comp.types[want].name + (" with an error" if o == "try" else " with an error or null")
+            return fail("'" + o + "' requires a union, got " + t.name + wanted, tok.at)
+        t = comp.types[v.type]
         removed: &list[i64] = heap([])
         rest: &list[i64] = heap([])
         for m in members(v.type):
@@ -2594,6 +2536,9 @@ func operation(n: i64, want: i64) -> Value|Fail:
             append(chain, c)
             c += 1
         v := try value(c, want)
+        given := try hoped(v, want, at_of(c))
+        if given != VOID:
+            v = try convert(v, given, Arg{}, at_of(c))
         for k in reverse chain:
             o = text(k)
             at := comp.tokens[comp.nodes[k].tok].at
@@ -3141,16 +3086,11 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
             append(comp.elements, Value{type = t, at = addr, mem = true})
             append(comp.elements, index)
             spot.element = comp.elements.len # a lane of a mask is made from its bits, a call that takes it by pointer would change a copy
-    elif (array or (sequence(t) or textual(t)) and integer(index.type)) and kids(n) == 2:
-        if not integer(index.type):
+    elif array and kids(n) == 2:
+        if not integer(index.type) or index.type == BYTE:
             return fail("array index must be an integer, got " + comp.types[index.type].name, at_of(kid(n, 1)))
         elem := comp.types[t].elem
         length := literal(false, u64(comp.types[t].count))
-        if not array:
-            elem = element(t)
-            field := field_of(t, "len")
-            length = load(Value{type = field.type, at = offset(addr, field.n), mem = true})
-            addr = op1(Int64, Oload, addr)
         wide := U64
         if comp.types[index.type].kind == Int:
             wide = I64
@@ -3162,8 +3102,8 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
         limit: u64 = 0
         if local_of(kid(n, 1)) != 0:
             limit = comp.vars[local_of(kid(n, 1)) - 1].limit
-        known := array and limit != 0 and limit <= comp.types[t].count
-        if array and index.at.kind == Const:
+        known := limit != 0 and limit <= comp.types[t].count
+        if index.at.kind == Const:
             place := index.at.n + i64(back) * i64(comp.types[t].count)
             known = place >= 0 and place < i64(comp.types[t].count)
         if not known:
@@ -3177,32 +3117,17 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
             append(bounds, try place_of(tok.at))
             try runtime("out_of_bounds", bounds, tok.at)
             open_block(l_in)
-        scaled := times(i, comp.types[elem].size)
         count: u32 = 0
-        if array and comp.types[t].count <= 0xffff_ffff:
+        if comp.types[t].count <= 0xffff_ffff:
             count = u32(comp.types[t].count) # -memory keeps the elements of an array apart from what follows it
-        walk: u32 = 0 # x[i] of a list or an array, with the i that counts a walk, is its element of the round, for -memory
-        if local_of(kid(n, 1)) != 0 and (array or owner(t)):
-            for k in 0..comp.loops.len:
-                l := comp.loops[k]
-                if l.counter == local_of(kid(n, 1)):
-                    walk = l.walk
-                    whole := l.whole > 0 and code_of(l.whole) == code_of(kid(n, 0)) or array and limit == comp.types[t].count
-                    if holds_pointer(elem) and not whole: # so the walk doesn't free every element
-                        comp.loops[k].whole = NONE
-        spot = Value{type = elem, at = add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = addr, b = scaled, count = count, first = walk, shape = elem, copy = walk != 0}), mem = true, place = base.place or not array, lit = base.lit and aggregate(elem)}
-        if ty.name == "&strview" and assignment != 0:
-            return fail(VIEW, at_of(n + 1))
-        if ty.name == "&strview" and passing:
-            append(comp.elements, base)
-            append(comp.elements, index)
-            spot.element = comp.elements.len # a call that takes it by pointer would write the text
+        walk := walk_of(n, elem, limit == comp.types[t].count)
+        spot = Value{type = elem, at = add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = addr, b = times(i, comp.types[elem].size), count = count, first = walk, shape = elem, copy = walk != 0}), mem = true, place = base.place, lit = base.lit and aggregate(elem)}
     else:
         args: &list[Value] = heap([])
         if array:
-            whole := address(Value{type = t, at = addr, mem = true, place = base.place, lit = base.lit})
+            whole := address(Value{type = t, at = addr, mem = true, place = base.place, lit = base.lit and kids(n) != 3}) # a cut only reads a constant, so it takes no copy
             if kids(n) == 3:
-                whole = try convert(whole, try fat_type("listview", comp.types[t].elem, tok.at), Arg{}, tok.at)
+                whole = try convert(whole, try fat_type("listview" if base.lit else "listslice", comp.types[t].elem, tok.at), Arg{}, tok.at)
             append(args, whole)
         else:
             append(args, base)
@@ -3238,22 +3163,26 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
                         ends[k] = Value{type = I64, at = op(Int64, Osub, counted, op(Int64, Oand, wide, op(Int64, Osar, counted, int_arg(63))))} # before the start it stays as written, for the message
                     signed = signed or comp.types[ends[k].type].kind == Int and (not ends[k].lit or ends[k].neg)
                 for k, e in ends:
-                    if signed and integer(e.type) and not e.lit:
+                    if signed and integer(e.type) and e.type != BYTE and not e.lit:
                         ends[k] = try convert_number(e, I64, tok.at)
             append(args, ends[:])
             shown := try invoke("[:]", args, tok.at)
             if cut and sequence(shown.type) and holds_pointer(element(shown.type)):
                 add(Ins{op = Opart, a = shown.at, ghost = true})
             return shown
+        if from_end(index) and (sequence(t) or textual(t)):
+            field := field_of(t, "len")
+            index = Value{type = I64, at = op(Int64, Oadd, load(Value{type = field.type, at = offset(addr, field.n), mem = true}).at, index.at)}
         append(args, index)
         read := try returned("[]", args, tok.at)
+        inside := try in_place("[]", args, tok.at)
         under := comp.target
         while under < n and (comp.nodes[under].kind == Field or comp.nodes[under].kind == Index):
             under += 1
         placing := assignment == 0 and under == n
         if placing and comp.nodes[comp.target - 1].kind != Assign and read != VOID: # ptr(x[i]) points at the element when operator []=(x, i) gives its place, and else at a copy
             placing = comp.types[try returned("[]=", args, tok.at)].kind == Ptr
-        if (assignment != 0 or placing) and read != VOID and comp.types[read].kind != Ptr:
+        if (assignment != 0 or placing) and read != VOID and not inside:
             kept := try present(read, tok.at)
             place := try returned("[]=", args, tok.at)
             if assignment != 0 and text(assignment) == "=": # the value first, then the place that operator []=(x, i) gives, or operator []=(x, i, v)
@@ -3279,7 +3208,7 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
                 return invoke("[]=", args, tok.at)
         else:
             p := try invoke("[]", args, tok.at)
-            if comp.types[p.type].kind != Ptr and passing:
+            if not inside and passing:
                 key := load(args[1])
                 if key.mem:
                     key = Value{type = key.type, at = alloc(key.type), mem = true}
@@ -3287,11 +3216,14 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
                 append(comp.elements, args[0])
                 append(comp.elements, key)
                 p.element = comp.elements.len # a call that takes it by pointer puts it back in x[i]
-            elif comp.types[p.type].kind != Ptr:
+            elif not inside:
                 p.element = -1 # a field of it is of a copy that a call cannot put back
-            if comp.types[p.type].kind != Ptr:
+            if not inside:
                 return p
             spot = Value{type = comp.types[p.type].elem, at = load(p).at, mem = true, place = true}
+            walk := walk_of(n, spot.type, false) if owner(t) else 0
+            if walk != 0:
+                spot.at = add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = spot.at, b = int_arg(0), first = walk, shape = spot.type, copy = true})
     if assignment == 0:
         return spot
     mask := ty.kind == Simd and lane_value(t) == BOOL
@@ -3306,6 +3238,18 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
     else:
         try update(spot, assignment, first)
     return none
+
+# x[i] with the i that counts a walk is the element of x of its round, for -memory: the walk, or 0; whole says that the
+# walk visits every element of x
+func walk_of(n: i64, elem: i64, whole: bool) -> u32:
+    walk: u32 = 0
+    if local_of(kid(n, 1)) != 0:
+        for l in comp.loops:
+            if l.counter == local_of(kid(n, 1)):
+                walk = l.walk
+                if holds_pointer(elem) and not whole and not (l.whole > 0 and code_of(l.whole) == code_of(kid(n, 0))): # so the walk doesn't free every element
+                    l.whole = NONE
+    return walk
 
 func present(t: i64, at: i64) -> i64|Fail:
     rest: &list[i64] = heap([])
@@ -3409,7 +3353,7 @@ func read_in_turn(values: *&list[Value], n: i64, want: i64) -> Fail?:
     return null
 
 # each value read before code that calls something, the turns from turns on, keeps what it read, ahead of that code, unless it goes where a pointer to it goes
-func in_turn(values: &listview[Value], turns: i64, to: &listview[i64] = []):
+func in_turn(values: &listslice[Value], turns: i64, to: &listview[i64] = []):
     t := comp.turns.len
     while t > turns:
         t -= 2
@@ -3425,7 +3369,7 @@ func in_turn(values: &listview[Value], turns: i64, to: &listview[i64] = []):
 
 func calls(first: i64, last: i64) -> bool:
     for i in first..last:
-        if comp.body[i].op == Ocall and not comp.body[i].copy and (i + 1 == comp.body.len or comp.body[i + 1].op != Ohalt): # a copy of memory is a call, and a call before hlt is a panic
+        if comp.body[i].op == Ocall and not comp.body[i].copy and not comp.body[i].still and (i + 1 == comp.body.len or comp.body[i + 1].op != Ohalt): # a copy of memory is a call, and a call before hlt is a panic
             return true
     return false
 
@@ -3491,7 +3435,7 @@ func spelled_type(n: i64) -> i64|Fail:
 
 func put_text(place: Value, v: Value, at: i64) -> Fail?:
     if comp.types[v.type].kind == Func:
-        return put_text(place, Value{type = pointer(BYTES), at = load(v).at}, at)
+        return put_text(place, Value{type = pointer(BYTE), at = load(v).at}, at)
     t := comp.types[v.type]
     if t.kind == Atomic: # in a struct, what it holds now
         one: &list[Value] = heap([])
@@ -3532,7 +3476,7 @@ func put_text(place: Value, v: Value, at: i64) -> Fail?:
         return put_words(place, ")", at)
     shown := t.name
     home := comp.files[file_of(comp.tokens[comp.nodes[t.decl].tok].at)].module
-    if shown.len > home.len and starts_with(shown, home) and items(shown)[home.len] == '.':
+    if shown.len > home.len and starts_with(shown, home) and shown[home.len] == '.':
         shown = shown[home.len + 1:]
     if t.kind == Void:
         return put_words(place, shown, at)
@@ -3690,7 +3634,7 @@ func textual(t: i64) -> bool:
     return comp.types[t].name == "&str" or comp.types[t].name == "&strview"
 
 func sequence(t: i64) -> bool:
-    return comp.types[t].kind == Fat and (starts_with(comp.types[t].name, "&list[") or starts_with(comp.types[t].name, "&listview["))
+    return comp.types[t].kind == Fat and (starts_with(comp.types[t].name, "&list[") or starts_with(comp.types[t].name, "&listslice[") or starts_with(comp.types[t].name, "&listview["))
 
 # the field of a struct or a fat pointer with that name, an Item of type VOID when it has none
 func field_of(t: i64, name: &strview) -> Item:
@@ -3866,7 +3810,7 @@ func place_type(n: i64) -> i64|Fail:
         return field_of(t, text(n)).type
     if k == Unary or ty.kind == Array or ty.kind == Simd:
         return t if k == Unary else ty.elem
-    if ty.kind == Fat and (text(ty.decl) == "list" or text(ty.decl) == "listview"):
+    if sequence(t):
         return element(t)
     if ty.decl != 0 and (ty.kind == Fat and text(ty.decl) == "map" or ty.kind == Struct and text(ty.decl) == "fixmap"):
         return comp.items[ty.args + 1].type
@@ -3895,7 +3839,7 @@ func emptied(t: i64) -> &strview:
         return "\"\""
     if starts_with(name, "&list["):
         return "heap([])"
-    if starts_with(name, "&listview["):
+    if starts_with(name, "&listview[") or starts_with(name, "&listslice["):
         return "[]"
     if starts_with(name, "&map["):
         return "heap({})"
@@ -4313,26 +4257,6 @@ func run_defers(from: i64) -> Fail?:
         put_back(d.visible, aside)
     return null
 
-func continued(first: Arg, step: i64, most: Arg, left: Arg) -> Arg:
-    count := alloc(I64)
-    store(I64, Value{type = I64, at = int_arg(0)}, count)
-    l_scan := label()
-    l_byte := label()
-    l_next := label()
-    l_done := label()
-    jump(l_scan)
-    open_block(l_scan)
-    k := load(Value{type = I64, at = count, mem = true}).at
-    branch(op(Int32, Oand, op(Int32, Oltu64, k, most), op(Int32, Oltu64, k, left)), l_byte, l_done)
-    open_block(l_byte)
-    b := op1(Int32, Oloadu8, op(Int64, Oadd, first, op(Int64, Omul, k, int_arg(step))))
-    branch(op(Int32, Oeqi32, op(Int32, Oand, b, int_arg(0xc0)), int_arg(0x80)), l_next, l_done)
-    open_block(l_next)
-    store(I64, Value{type = I64, at = op(Int64, Oadd, k, int_arg(1))}, count)
-    jump(l_scan)
-    open_block(l_done)
-    return load(Value{type = I64, at = count, mem = true}).at
-
 func statements(n: i64) -> Fail?:
     defers := comp.defers.len
     outer := comp.scope
@@ -4394,7 +4318,7 @@ func statement(n: i64, dropped: &strview) -> Fail?:
         if fails(comp.types[v.type].elem):
             return fail("detached 'parallel' call would silently drop errors from " + comp.types[comp.types[v.type].elem].name + "; bind the thread handle and await it: t := parallel f(x)", at_of(n))
         args: &list[Value] = heap([])
-        append(args, Value{type = pointer(BYTES), at = v.at})
+        append(args, Value{type = pointer(BYTE), at = v.at})
         try runtime("detach", args, at_of(n))
         return null
     if v.type != VOID and comp.nodes[n].kind != Call and comp.nodes[n].kind != Assign and o != "try" and o != "trust":
@@ -4624,7 +4548,7 @@ func blit(from: Arg, to: Arg, t: i64):
             add(Ins{op = Ostorevector, a = op1(Vector, Oload, offset(from, 16 * half)), b = offset(to, 16 * half)}) # a slot only loaded and stored whole becomes a register
         return
     size := i64(comp.types[t].size)
-    if not big(t):
+    if size < 1 << 28: # what an Oblit counts
         add(Ins{op = Oblit, a = from, b = to, c = int_arg(size), shape = t, copy = true})
         return
     first := comp.passes.len
@@ -4712,7 +4636,7 @@ func text_data(text: &strview) -> Arg:
     if found is i64:
         return Arg{Global, found}
     id := comp.texts.len
-    define(Data{name = "$flag.str." + id, fixed = true}, ptr([Piece{kind = Text, text = text}, Piece{kind = Number, size = 1}]))
+    define(Data{name = comp.globals[global("$flag.str." + id).n], fixed = true}, ptr([Piece{kind = Text, text = text}, Piece{kind = Number, size = 1}]))
     define(Data{name = "$flag.sv." + id, fixed = true}, ptr([Piece{kind = Address, text = comp.data[-1].name}, Piece{kind = Number, size = 8, n = text.len}])) # the data of the compiler is in flag., a function is name.number
     append(comp.texts, text.len)
     made := global(comp.data[-1].name)
@@ -4729,16 +4653,15 @@ func define(d: Data, parts: &listview[Piece]):
 func unquoted(literal: &strview) -> &strview:
     out: &str = heap("")
     defer free(out)
-    bytes := items(literal)
     i := 1
     while i < literal.len - 1:
-        b := bytes[i]
+        b := literal[i]
         if b == '\\':
             i += 1
             b = escaped(literal, i)
-            if bytes[i] == 'x':
+            if literal[i] == 'x':
                 i += 2
-        elif b == '\r' and bytes[i + 1] == '\n':
+        elif b == '\r' and literal[i + 1] == '\n':
             b = '\n'
             i += 1
         add_byte(out, b)

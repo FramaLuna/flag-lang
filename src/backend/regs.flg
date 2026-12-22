@@ -92,7 +92,7 @@ func fill_live():
                 nlv[bank(fn.temps[t].cls)] += 1
                 t = next_in(ptr(p.live_in), t + 1)
             if ref_kind(p.exit.arg) == RefCall:
-                assert count(ptr(p.live_in)) == popcount(m.always_live) and p.live_in.words[0] == m.always_live, "a temp of " + fn.name + " is alive after its return"
+                assert count(ptr(p.live_in)) == popcount(m.always_live) and p.live_in.words[0] == m.always_live, "a temporary of " + fn.name + " is live after return"
                 p.live_in.words[0] = p.live_in.words[0] or m.return_regs(p.exit.arg, ptr(nlv))
             else:
                 mark_used(p.exit.arg, b, ptr(nlv))
@@ -540,14 +540,14 @@ func reg_of(m: *RegisterMap, t: i64) -> i64:
 func reg_or_slot(m: *RegisterMap, t: i64) -> Ref:
     r := reg_of(m, t)
     if r == -1:
-        assert fn.temps[t].slot != -1, "a temp of " + fn.name + " is neither in a register nor on the stack"
+        assert fn.temps[t].slot != -1, "a temporary of " + fn.name + " is neither in a register nor on the stack"
         return ref(RefSlot, i64(fn.temps[t].slot))
     return u32(r)
 
 func take_reg(m: *RegisterMap, t: i64, r: i64):
     mc := ptr(asm.machine)
-    assert (t >= FIRST_TEMP or t == r) and (r >= mc.first_int and r < mc.first_int + mc.ints or r >= mc.first_float and r < mc.first_float + mc.floats), "a temp of " + fn.name + " takes an invalid register"
-    assert (m.taken.words[0] and u64(1) << r) == 0, "a register of " + fn.name + " takes two temps"
+    assert (t >= FIRST_TEMP or t == r) and (r >= mc.first_int and r < mc.first_int + mc.ints or r >= mc.first_float and r < mc.first_float + mc.floats), "a temporary of " + fn.name + " takes an invalid register"
+    assert (m.taken.words[0] and u64(1) << r) == 0, "a register of " + fn.name + " takes two temporaries"
     include(ptr(m.taken), t)
     include(ptr(m.taken), r)
     m.temps[m.count] = i32(t)
@@ -557,7 +557,7 @@ func take_reg(m: *RegisterMap, t: i64, r: i64):
 
 func allocate(m: *RegisterMap, t: i64, trying: bool) -> Ref:
     if t < FIRST_TEMP:
-        assert (m.taken.words[0] and u64(1) << t) != 0, "a register of " + fn.name + " is read before it is set"
+        assert (m.taken.words[0] and u64(1) << t) != 0, "a register of " + fn.name + " is not live when read"
         return u32(t)
     if has(ptr(m.taken), t):
         return u32(reg_of(m, t))
@@ -896,7 +896,7 @@ func assign_registers():
                     if rt != -1:
                         fn.temps[t].visit = -1
                         _ = allocate(cur, t, false)
-                        assert has(ptr(cur.taken), rf), "a hinted temp of " + fn.name + " misses its register"
+                        assert has(ptr(cur.taken), rf), "a hinted temporary of " + fn.name + " misses its register"
                         emit(Ocopy, fn.temps[t].cls, u32(rt), u32(rf), EMPTY)
                         cur.waiting[rf] = 0
                         for x in 0..nr:
@@ -958,7 +958,7 @@ func assign_registers():
             t := i64(m.temps[j])
             r := i64(m.regs[j])
             x := rl[r]
-            assert x != 0 or t < FIRST_TEMP, "a temp of " + fn.name + " has no register in the blocks before"
+            assert x != 0 or t < FIRST_TEMP, "a temporary of " + fn.name + " has no register in the blocks before"
             if x > 0 and not has(ptr(m.taken), x):
                 add_move(u32(x), u32(r), i64(fn.temps[t].cls))
                 m.regs[j] = i32(x)
@@ -987,7 +987,7 @@ func assign_registers():
             while p != 0:
                 ph := fn.phis[p]
                 dst := ph.to
-                assert ref_kind(dst) == RefTemp or ref_kind(dst) == RefSlot, "a phi of " + fn.name + " writes neither a temp nor a slot"
+                assert ref_kind(dst) == RefTemp or ref_kind(dst) == RefSlot, "a phi of " + fn.name + " writes neither a temporary nor a slot"
                 if ref_kind(dst) == RefTemp:
                     r := reg_of(ptr(regs.at_start[fn.blocks[s].id]), i64(dst))
                     if r == -1:

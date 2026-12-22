@@ -315,12 +315,12 @@ func main():
     if fuzz.externs.len > 0:
         fuzz.flag += "\nextern \"c\":\n" + fuzz.externs
     fuzz.flag += "\nfunc main():\n" + calls
-    path := dir_of(args()[0]) + "fuzz_calls_case.flg"
+    path := file_dir(args()[0]) + "fuzz_calls_case.flg"
     if write_file(path, fuzz.flag) is FsError:
         panic("cannot write " + path)
     command: &list[&strview] = heap([env("FLAGC") ifnull "build/flagc", "run", path])
     defer free(command)
-    cpath := dir_of(args()[0]) + "fuzz_calls_case.c"
+    cpath := file_dir(args()[0]) + "fuzz_calls_case.c"
     if with_c:
         mix := "#include <stdint.h>\n#include <string.h>\nstatic uint64_t mix(uint64_t h, int64_t d) { return (h ^ d) * 1099511628211ull; }\n"
         bits := "static int64_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\nstatic int64_t dbits(double f) { int64_t u; memcpy(&u, &f, 8); return u; }\n"
@@ -328,10 +328,9 @@ func main():
             panic("cannot write " + cpath)
         append(command, "-cc")
         append(command, cpath)
-    said: &str = heap("")
+    code, said := trust run_with_output(command)
     defer free(said)
-    code := output(command, said)
-    if code is FsError or code != 0 or said != expected:
+    if code != 0 or said != expected:
         print(path, " printed:")
         print(said)
         print("instead of:")

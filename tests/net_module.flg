@@ -3,7 +3,7 @@ use os
 
 extern "c":
     func fcntl(fd: i32, command: i32, ...) -> i32
-    func GetHandleInformation(handle: *bytes, flags: *u32) -> i32
+    func GetHandleInformation(handle: *byte, flags: *u32) -> i32
     func signal(number: i32, handler: u64) -> u64
 
 func inherited(fd: i32) -> bool where not @windows():
@@ -11,7 +11,7 @@ func inherited(fd: i32) -> bool where not @windows():
 
 func inherited(fd: i32) -> bool where @windows():
     flags: u32 = 0
-    GetHandleInformation(i64(fd) as *bytes, ptr(flags))
+    GetHandleInformation(i64(fd) as *byte, ptr(flags))
     return (flags and 1) != 0 # HANDLE_FLAG_INHERIT
 
 func default_broken_pipe() where not @windows():
@@ -28,56 +28,49 @@ func broken_pipe() where @windows():
 
 func main() -> i32:
     default_broken_pipe()
-    server := listen(0)
+    server := open_tcp_server("0.0.0.0", 0)
     if server is NetError:
         print(server)
         return 1
-    client := connect("127.0.0.1", port(server))
+    client := connect_tcp("127.0.0.1", local_port(server))
     if client is NetError:
         print(client)
         return 1
-    peer := accept(server)
+    peer := wait_conn(server)
     if peer is NetError:
         print(peer)
         return 1
     print(inherited(server.fd), " ", inherited(client.fd), " ", inherited(peer.fd))
-    write(client, "hello over tcp\r\n")
-    write(client, 42)
-    write(client, "\n")
-    print(read_line(peer))
-    print(read_line(peer))
-    write(peer, "and back")
-    _ = flush(peer)
-    got: &str = heap("")
-    defer free(got)
-    print(read(client, got, 3), " ", got)
-    print(read(client, got, 1024), " ", got)
-    timeout(peer, 0.05)
+    trust send(client, "hello over tcp")
+    print(view(trust receive(peer) ifnull ""))
+    trust send(peer, "and back")
+    print(view(trust receive(client) ifnull ""))
+    print(trust send(client, ""))
+    print(poll_conn(server))
+    set_timeout(peer, 0.05)
     start := clock()
-    late := read_line(peer)
+    late := receive(peer)
     if late is NetError:
-        print(late.code == TIMED_OUT, " ", clock() - start >= 0.04, " ", late)
+        print(late.code == TIMED_OUT, " ", clock() - start >= 0.04, " ", late.address == "" + peer.peer, " ", replace("" + late, late.address, "the client"))
     close(client)
-    print(read_line(peer))
-    write(peer, "nobody")
-    lost := flush(peer)
+    print(receive(peer))
+    lost := send(peer, "nobody")
     for i in 0..300:
         if lost is null:
             sleep(0.01)
-            write(peer, "nobody listens")
-            lost = flush(peer)
+            lost = send(peer, "nobody listens")
     if lost is NetError:
         print(lost.action)
     close(peer)
     broken_pipe()
-    taken := listen(port(server))
+    taken := open_tcp_server("0.0.0.0", local_port(server))
     if taken is NetError:
-        print(taken.action, " ", taken.address == "0.0.0.0:" + port(server))
+        print(taken.action, " ", taken.address == "0.0.0.0:" + local_port(server))
     close(server)
-    refused := connect("127.0.0.1", 1)
+    refused := connect_tcp("127.0.0.1", 1)
     if refused is NetError:
         print(refused.action, " ", starts_with("" + refused, "cannot connect to 127.0.0.1:1: "))
-    unknown := connect("nosuch.invalid", 80)
+    unknown := connect_tcp("nosuch.invalid", 80)
     if unknown is NetError:
         print(unknown.code < 0, " ", starts_with("" + unknown, "cannot connect to nosuch.invalid:80: "))
     return 0

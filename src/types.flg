@@ -8,11 +8,12 @@ I8 = 3
 I32 = 5
 I64 = 6
 U8 = 7
+U16 = 8
 U32 = 9
 U64 = 10
 F32 = 11
 F64 = 12
-BYTES = 13
+BYTE = 13
 CSTR = 14
 WSTR = 15
 EMPTYARRAY = 16
@@ -25,7 +26,7 @@ BOOL64 = 23
 HEAD = 64 # core's Started, then the result of a thread
 HEAP = 1 # the arena of an owner whose memory is in the heap, the mark that core reads: 0 is an owner with no memory
 BARE_THREAD = "Thread requires one type argument for its return type: Thread[i32], or Thread[null] if it returns nothing"
-NO_USIZE = "Flag has no 'usize' type; use i64 for lengths, counts, and C's size_t, or *bytes for raw addresses"
+NO_USIZE = "Flag has no 'usize' type; use i64 for lengths, counts, and C's size_t, or *byte for raw addresses"
 DEEP = 500
 LONG = 64000000
 HUGE = 1 << 61 # the most bytes of a type: a multiple of every alignment, and a sum of two never wraps
@@ -103,6 +104,15 @@ func named(name: &strview, module: &strview, at: i64) -> i64|Fail:
         return fail(name + " is declared in both " + comp.syms[clash].module + " and " + comp.syms[found].module + "; qualify it with the module name: " + comp.syms[found].module + "." + name, at)
     return found
 
+# the old name, the new one and its module
+priv RENAMED: array[(&strview, &strview, &strview), 27] = [{"temp", "tmp", ""}, {"flush", "flush_file", ""}, {"read", "read_bytes", ""}, {"open", "open_file", "fs"}, {"create", "create_file", "fs"}, {"append_file", "append_to_file", "fs"}, {"base_name", "file_name", "fs"}, {"dir_of", "file_dir", "fs"}, {"exists", "path_exists", "fs"}, {"extension", "path_extension", "fs"}, {"modified_time", "last_modification_time", "fs"}, {"executable", "program_path", "os"}, {"output", "run_with_output", "os"}, {"start", "spawn", "os"}, {"symbol", "find_symbol", "os"}, {"listen", "open_tcp_server", "net"}, {"accept", "wait_conn", "net"}, {"connect", "connect_tcp", "net"}, {"udp", "open_udp", "net"}, {"address", "find_address", "net"}, {"port", "local_port", "net"}, {"timeout", "set_timeout", "net"}, {"Server", "TcpServer", "net"}, {"Socket", "TcpConn", "net"}, {"Udp", "UdpSocket", "net"}, {"Document", "Json", "json"}, {"Bits", "BitSet", "bitset"}]
+
+func renamed(name: &strview, module: &strview, at: i64) -> Fail?:
+    for r in RENAMED:
+        if r.0 == name and (module.len == 0 or module == r.2):
+            return fail("'" + name + "' has been renamed to '" + r.1 + "'" + (" in module " + r.2 if r.2.len > 0 else ""), at)
+    return null
+
 func hidden(name: &strview, function: bool, at: i64) -> Fail?:
     file := file_of(at)
     s := first_sym(name)
@@ -131,8 +141,10 @@ func hidden(name: &strview, function: bool, at: i64) -> Fail?:
         for f in comp.files:
             known = known or f.library and f.path == path
         if not known:
-            try add_file(path, read_file(view(path)), true)
-            more = true
+            code := read_file(view(path)) iferror continue
+            if contains(view(code), name):
+                try add_file(path, view(code), true)
+                more = true
     if more:
         return hidden(name, function, at)
     return null
@@ -155,6 +167,10 @@ func fat_type(name: &strview, elem: i64, at: i64) -> i64|Fail:
     if elem != VOID:
         append(args, Item{type = elem})
     return core_type(name, args, at)
+
+# whether a declaration of a type, or the alias of one, is written with & where it is used
+func fatptr(decl: i64) -> bool:
+    return comp.tokens[comp.nodes[decl].tok - 1].text == "fatptr"
 
 # a type that core declares and a literal is, like the &strview of a text or the fixmap of pairs
 func core_type(name: &strview, args: &listview[Item], at: i64) -> i64|Fail:
@@ -204,7 +220,15 @@ func add_type(t: Type) -> i64:
     return comp.types.len - 1
 
 func tag_of_shape(shape: &strview) -> u32:
-    return u32(32 + hash(shape) % 0x7fff_ffe0)
+    return u32(32 + fnv(shape) % 0x7fff_ffe0)
+
+# FNV-1a: a program and a library of another version of flagc give a type the same tag and shape, and the hash of core may change
+func fnv(text: &strview) -> u64:
+    h: u64 = FNVBASIS
+    data: &bytesview = text
+    for b in data:
+        h = (h xor u64(b)) * FNVPRIME
+    return h
 
 func enclosed(t: i64) -> &strview:
     ty := comp.types[t]
@@ -450,8 +474,6 @@ func instance(n: i64, fat: bool) -> i64|Fail:
             return fail("array requires an element type and a length: array[i32, 4]", tok.at)
         if comp.types[args[0].type].align == 0:
             return fail("type " + comp.types[args[0].type].name + " contains itself recursively; store it behind a pointer", tok.at)
-        if comp.types[args[0].type].kind == Bytes:
-            return fail("array elements must have a known size, and 'bytes' has unknown length; use array[u8, " + args[1].n + "] for fixed-size bytes", tok.at)
         return array_of(try concrete(args[0].type, tok.at), args[1].n, tok.at)
     if node.module.len == 0 and tok.text == "simd":
         if args.len != 2 or args[0].type == VOID or args[1].type != VOID:
@@ -471,6 +493,7 @@ func instance(n: i64, fat: bool) -> i64|Fail:
         return add_type(Type{kind = Atomic, name = view(key), size = held.size, align = held.size, elem = args[0].type})
     s := try find_type(tok.text, node.module, tok.at)
     if s == 0:
+        try renamed(tok.text, node.module, tok.at)
         try hidden(tok.text, false, tok.at)
         other := try named(tok.text, node.module, tok.at)
         if other != 0 and comp.nodes[comp.syms[other].node].kind == Constant:
@@ -495,6 +518,23 @@ func count_of(n: i64) -> i64|null|Fail:
     count: u64
     if node.kind == Literal:
         count = try int_value(tok.text, tok.at)
+    elif node.kind == Binary or node.kind == Unary or node.kind == Call:
+        if unbound(n) != 0:
+            return null
+        aside := set_aside(0)
+        body := comp.body.len
+        slots := comp.slots.len
+        held := comp.held.len
+        v := value(n, VOID)
+        drop(body, slots, held)
+        put_back(0, aside)
+        if v is Fail:
+            return Fail
+        if not integer(v.type) or v.at.kind != Const:
+            return fail(code_of(n) + " is not a compile-time integer and cannot be used as a count in a type", at_of(n))
+        if v.at.n < 0 and comp.types[v.type].kind == Int:
+            return fail(code_of(n) + " is " + v.at.n + ", and a count in a type cannot be negative", at_of(n))
+        count = u64(v.at.n)
     elif node.kind != TName or node.size != 1:
         return null
     elif tok.kind == Generic:
@@ -538,9 +578,9 @@ func make_type(s: i64, args: &listview[Item], fat: bool, at: i64) -> i64|Fail:
         return failed
     if id is i64:
         return id
-    if kind == Fat and not fat:
-        return fail(sym.name + " is a fat pointer type; write &" + sym.name, at)
-    if fat and kind != Fat:
+    if fatptr(decl) and not fat:
+        return fail(sym.name + " is a fat pointer type; write &" + sym.name + (", or *byte for a raw address" if sym.name == "bytes" else ""), at)
+    if fat and not fatptr(decl):
         return not_fat(sym.name, at)
     if comp.types.len > 100000 or comp.resolving.len > DEEP or comp.spelled > LONG:
         return fail("recursive generic type " + sym.name + " expands infinitely with larger type arguments", at)
@@ -605,8 +645,6 @@ func make_type(s: i64, args: &listview[Item], fat: bool, at: i64) -> i64|Fail:
             return fail("recursive generic type " + sym.name + " expands infinitely with larger type arguments", comp.tokens[comp.nodes[decl].tok].at)
         if f.align == 0:
             return fail("type " + key + " contains itself recursively; store it behind a pointer", field_at)
-        if f.kind == Bytes:
-            return fail("field " + name + " must have a known size; 'bytes' has unknown length", field_at)
         for g in fields:
             if g.name == name:
                 return fail("duplicate field " + name + " in type " + key, field_at)
@@ -825,8 +863,6 @@ func tuple_of(parts: &listview[i64], at: i64) -> i64|Fail:
             if values.len > 0:
                 values += "|"
             return fail("tuples cannot contain error types; return errors in a union alongside the values: -> " + values + comp.types[try union_of(errors, Union, at)].name, at)
-        if t.kind == Bytes:
-            return fail("tuple elements must have a known size; 'bytes' has unknown length", at)
         if t.align == 0:
             return fail("type " + t.name + " contains itself recursively; store it behind a pointer", at)
         size = align_up(size, t.align)
@@ -863,21 +899,20 @@ func type_params(decl: i64) -> i64:
     return count
 
 func int_value(digits: &strview, at: i64) -> u64|Fail:
-    bytes := items(digits)
-    if bytes[0] == '\'':
-        if bytes[1] != '\\':
-            return u64(bytes[1])
+    if digits[0] == '\'':
+        if digits[1] != '\\':
+            return u64(digits[1])
         return u64(escaped(digits, 2))
     value: u64 = 0
     base: u64 = 10
     i := 0
-    if digits.len > 2 and bytes[0] == '0' and (bytes[1] == 'x' or bytes[1] == 'b'):
+    if digits.len > 2 and digits[0] == '0' and (digits[1] == 'x' or digits[1] == 'b'):
         base = 16
-        if bytes[1] == 'b':
+        if digits[1] == 'b':
             base = 2
         i = 2
     while i < digits.len:
-        b := bytes[i]
+        b := digits[i]
         i += 1
         if b == '_':
             continue
@@ -891,8 +926,8 @@ func int_value(digits: &strview, at: i64) -> u64|Fail:
         value = value * base + d
     return value
 
-func escaped(raw: &strview, i: i64) -> u8:
-    b := items(raw)[i]
+func escaped(raw: &strview, i: i64) -> byte:
+    b := raw[i]
     switch b:
     case 'n':
         return '\n'
@@ -905,6 +940,6 @@ func escaped(raw: &strview, i: i64) -> u8:
     case 'e':
         return 27
     case 'x':
-        return u8(trust parse_hex(raw[i + 1:i + 3]))
+        return byte(trust parse_hex(raw[i + 1:i + 3]))
     case:
         return b

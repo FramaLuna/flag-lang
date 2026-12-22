@@ -43,7 +43,7 @@ func assembly() -> &str:
                     shape += ", " + f.name + " " + f.n + " " + f.shared + " " + comp.types[f.type].tag
                 append(tags, u64(ty.tag) << 32 or u64(names.len))
                 append(names, ty.name)
-                append(rows, ptr([Piece{kind = Number, size = 4, n = ty.tag}, Piece{kind = Number, size = 4}, Piece{kind = Number, size = 8, n = hash(view(shape)) as i64}]))
+                append(rows, ptr([Piece{kind = Number, size = 4, n = ty.tag}, Piece{kind = Number, size = 4}, Piece{kind = Number, size = 8, n = fnv(view(shape)) as i64}]))
         for a in 1..comp.syms.len: # an alias and an enum, by the tag of their union
             sym := comp.syms[a]
             if comp.nodes[sym.node].kind == Alias and not sym.priv and not generic(sym.node):
@@ -149,7 +149,7 @@ func assembly() -> &str:
             case Address:
                 target := piece.text[1:]
                 out("\t.quad ")
-                if items(target)[0] != '"':
+                if target[0] != '"':
                     out(asm.machine.symbol_prefix)
                 out(target)
                 if piece.n >= 0:
@@ -158,7 +158,8 @@ func assembly() -> &str:
                 out("\n")
             case Text:
                 quoted := false
-                for b in items(piece.text):
+                bytes: &bytesview = piece.text
+                for b in bytes:
                     plain := b >= ' ' and b <= '~' and b != '"' and b != '\\'
                     if quoted and not plain:
                         out("\"\n")
@@ -319,6 +320,7 @@ func compile():
     m := ptr(asm.machine)
     m.lower_narrow()
     optimize(m.selects)
+    call_copies()
     hoist_thread_data()
     m.lower_calls()
     simplify(true)
@@ -350,6 +352,10 @@ func optimize(selects: bool):
         chop()
         fill_uses()
     promote()
+    if not comp.debug: # with -debug every line keeps its own code
+        order_blocks()
+        thread_jumps(false)
+        thread_jumps(true)
     fill_uses()
     ssa()
     fill_uses()
@@ -360,7 +366,10 @@ func optimize(selects: bool):
     result_slots()
     fill_uses()
     fill_aliases()
+    if not comp.debug:
+        skip_copies()
     coalesce()
+    drop_nops()
     fill_uses()
     fill_dominators()
     check_ssa()
@@ -486,7 +495,7 @@ func format(table: &listview[Form], i: Instr) -> &strview:
 func emit_symbol(name: &strview, export: bool, thread: bool, align: i64, sec: &strview, secf: &strview, kind: i64):
     m := ptr(asm.machine)
     pfx := m.symbol_prefix
-    if items(name)[0] == '"':
+    if name[0] == '"':
         pfx = ""
     sfx: &strview = ""
     if m.apple and thread:
@@ -498,7 +507,7 @@ func emit_symbol(name: &strview, export: bool, thread: bool, align: i64, sec: &s
         sec = ".tls$"
         secf = "\"dw\""
     if sec.len > 0:
-        if m.apple and items(sec)[0] == '"': # Mach-O takes segment,section bare
+        if m.apple and sec[0] == '"': # Mach-O takes segment,section bare
             out(".section " + sec[1:sec.len - 1])
         else:
             out(".section " + sec)
@@ -654,9 +663,9 @@ func pe_end():
 
 # one float as snprintf prints it
 func print_float(into: *&str, spec: cstr, f: f64):
-    buf: array[u8, 400]
-    n := snprintf(ptr(buf) as *u8, 400, spec, f)
+    buf: array[byte, 400]
+    n := snprintf(ptr(buf) as *byte, 400, spec, f)
     text: &strview
-    text = ptr(buf) as *bytes
+    text = ptr(buf) as *byte
     text.len = i64(n)
     into.* += text

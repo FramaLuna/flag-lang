@@ -1,0 +1,26 @@
+use image
+
+RGB = @embed("image_qoi_images/rgb.qoi")
+
+func main():
+    show("rgb", RGB)
+    show("rgba", @embed("image_qoi_images/rgba.qoi"))
+    show("runs", @embed("image_qoi_images/runs.qoi"))
+    show("empty", "")
+    show("text", "not a qoi at all")
+    show("cut inside the header", RGB[:10])
+    show("cut inside the pixels", RGB[:RGB.len - 100])
+    show("no end marker", view(RGB)[:RGB.len - 1] + "\x02")
+    show("two channels", view(RGB)[:12] + "\x02" + view(RGB)[13:])
+    show("too large", view(RGB)[:4] + "\x7f\xff\xff\xff\x7f\xff\xff\xff" + view(RGB)[12:])
+
+func show(name: &strview, file: &bytesview):
+    picture := decode_qoi(file)
+    if picture is ImageError:
+        print(name, ": ", picture)
+        return
+    defer free(picture)
+    hash: u32 = 0x811c_9dc5 # FNV-1a of the pixels
+    for b in picture.pixels:
+        hash = (hash xor b) * 0x0100_0193
+    print(name, ": ", picture.width, "x", picture.height, " ", hex(hash, 8))

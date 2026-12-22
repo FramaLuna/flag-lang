@@ -1,0 +1,42 @@
+use image
+
+func main():
+    draw("still", @embed("image_gif_images/still.gif"))
+    draw("keep", @embed("image_gif_images/keep.gif"))
+    draw("background", @embed("image_gif_images/background.gif"))
+    draw("previous", @embed("image_gif_images/previous.gif"))
+    show("own_table", @embed("image_gif_images/own_table.gif"))
+    show("interlaced", @embed("image_gif_images/interlaced.gif"))
+    show("not_interlaced", @embed("image_gif_images/not_interlaced.gif"))
+    show("full_codes", @embed("image_gif_images/full_codes.gif"))
+
+func show(name: &strview, file: &bytesview):
+    a := decode_gif(file)
+    if a is ImageError:
+        print(name, ": ", a)
+        return
+    defer free(a)
+    for k, seconds in a.seconds:
+        hash: u32 = 0x811c_9dc5 # FNV-1a of the pixels
+        for b in frame_pixels(a, k):
+            hash = (hash xor b) * 0x0100_0193
+        print(name, " ", k, ": ", a.width, "x", a.height, " ", seconds, " s ", hex(hash, 8))
+
+func draw(name: &strview, file: &bytesview): # colors red, green, blue and yellow
+    a := decode_gif(file)
+    if a is ImageError:
+        print(name, ": ", a)
+        return
+    defer free(a)
+    for k, seconds in a.seconds:
+        print(name, " ", k, ": ", seconds, " s")
+        pixels := frame_pixels(a, k)
+        for y in 0..i64(a.height):
+            line := ""
+            for x in 0..i64(a.width):
+                p := pixels[(y * a.width + x) * 4:(y * a.width + x) * 4 + 4]
+                letter: &strview = "."
+                if p[3] > 0:
+                    letter = "y" if p[0] > 0 and p[1] > 0 else "r" if p[0] > 0 else "g" if p[1] > 0 else "b"
+                line = line + letter
+            print(line)

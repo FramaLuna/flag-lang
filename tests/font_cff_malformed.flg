@@ -1,0 +1,84 @@
+use "font_cff.files/otf"
+use font
+
+CFF = 108 # where the table starts, the first of the directory
+
+func put(s: *&bytes, at: i64, value: i64, size: i64):
+    for k in 0..size:
+        s[at + k] = byte(value >> (8 * (size - 1 - k)) and 0xff)
+
+func check(data: &bytesview):
+    f := decode_font(data)
+    if f is FontError:
+        print(f)
+        return
+    print("loaded")
+    free(f)
+
+# a square, then the damage
+func damaged(title: &strview, rest: &strview):
+    data := otf("endchar\n100 hmoveto 300 200 -300 hlineto " + rest, "", "", "")
+    defer free(data)
+    f := decode_font(data)
+    if f is FontError:
+        print(f)
+        return
+    defer free(f)
+    bitmap: &list[u8] = heap([])
+    defer free(bitmap)
+    g := render_glyph(f, 1, 0.01, bitmap)
+    print(title, ": ", g.width, "x", g.height)
+
+func main():
+    sample := otf("endchar\n100 hmoveto 300 700 -300 hlineto -107 callsubr endchar\n-107 callgsubr endchar", "100 hmoveto 300 700 -300 hlineto return", "", "50 hmoveto 700 300 -700 hlineto return")
+    defer free(sample)
+    cid := otf("endchar\n-107 callsubr endchar\n-107 callsubr endchar", "", "\x03\0\x02\0\0\0\0\x02\x01\0\x03", "100 hmoveto 300 700 -300 hlineto return", "100 hmoveto 700 300 -700 hlineto return")
+    defer free(cid)
+    check(sample)
+    check(sample[:CFF + 40])
+    copy: &bytes = heap([])
+    defer free(copy)
+    changes: array[(i64, i64, i64), 13] = [{0, 1, 4}, {12, 'x', 1}, {24, 3, 4}, {24, 60, 4}, {CFF, 2, 1}, {CFF + 2, 0xff, 1}, {CFF + 6, 5, 1}, {CFF + 8, 9, 1}, {CFF + 12, 0xff, 1}, {CFF + 16, 0, 4}, {CFF + 16, 0x7fff_ffff, 4}, {CFF + 16, -1, 4}, {sample.len - 2, 40, 2}]
+    for change in changes:
+        copy.len = 0
+        append(copy, sample)
+        put(copy, change.0, change.1, change.2)
+        check(copy)
+    select := 0
+    for k in 0..cid.len - 7:
+        if cid[k:k + 7] == "\x03\0\x02\0\0\0\0":
+            select = k
+    copy.len = 0
+    append(copy, cid)
+    put(copy, select, 1, 1)
+    check(copy)
+    numbers: &str = heap("")
+    defer free(numbers)
+    for k in 0..49:
+        numbers += "10 "
+    damaged("nothing after", "")
+    damaged("49 numbers", numbers + "rlineto 900 900 rlineto endchar")
+    for word in ["hmoveto", "vmoveto", "7 rmoveto", "rlineto", "hlineto", "rrcurveto", "rcurveline", "rlinecurve", "hhcurveto", "vvcurveto", "hvcurveto", "vhcurveto", "hflex", "flex", "hflex1", "flex1", "callsubr", "callgsubr", "return", "hintmask", "0x00", "0x02", "0x0c63", "0x0c", "0x1c", "0x1c01", "0xff00", "0xf7", "0xfe"]:
+        damaged(word, word)
+        damaged(word + " and more", word + " 100 hmoveto 400 600 -400 hlineto endchar")
+    state: u64 = 88172645463325252
+    loaded := 0
+    for k in 0..20000:
+        copy.len = 0
+        append(copy, cid if k % 2 == 0 else sample)
+        for m in 0..3:
+            state = state xor state << 13
+            state = state xor state >> 7
+            state = state xor state << 17
+            copy[i64(state >> 32) % copy.len] = byte(state)
+        size := copy.len if k % 8 < 7 else i64(state >> 16 and 0xffff) % copy.len
+        f := decode_font(copy[:size])
+        if f is FontError:
+            continue
+        loaded += 1
+        bitmap: &list[u8] = heap([])
+        for glyph in 0..min(f.glyphs, 4):
+            g := render_glyph(f, i32(glyph), scale_for(f, 16.0), bitmap)
+        free(bitmap)
+        free(f)
+    print("damaged at random: ", loaded > 0)

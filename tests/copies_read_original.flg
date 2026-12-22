@@ -1,0 +1,67 @@
+type Wide:
+    id: i64
+    at: array[i64, 30]
+
+type Pair:
+    a: Wide
+    b: Wide
+
+noinline func changes_list(w: Wide, l: &list[Wide]) -> i64:
+    l[0].id = 5
+    return w.id
+
+noinline func changes_copy(w: Wide) -> i64:
+    w.id += 1
+    w.at[3] = 9
+    return w.id + w.at[3]
+
+noinline func swapped(p: *Pair):
+    kept := p.a
+    p.a = p.b
+    p.b = kept
+
+noinline func picked(l: &listview[Wide], i: i64) -> i64:
+    w := l[i]
+    x := w
+    y := x
+    return y.id + y.at[i]
+
+noinline func in_loop(l: &listslice[Wide]) -> i64:
+    last: Wide
+    sum := 0
+    for w in l:
+        sum += last.id
+        last = w
+        w.id = 100
+        sum += last.id
+    return sum
+
+noinline func either(c: bool, l: &listview[Wide]) -> Wide:
+    w := l[0]
+    if c:
+        w = l[1]
+    return w
+
+noinline func kept(l: &listslice[Wide], out: *Wide):
+    w := l[0]
+    out.* = w
+    l[0].id = -1
+    out.at[1] = w.id
+
+func main():
+    l: &list[Wide] = heap([])
+    defer free(l)
+    append(l, Wide{id = 1})
+    append(l, Wide{id = 2})
+    l[1].at[1] = 40
+    print(changes_list(l[0], l), " ", l[0].id)
+    print(changes_copy(l[0]), " ", l[0].id, " ", l[0].at[3])
+    p := Pair{l[0], l[1]}
+    swapped(p)
+    print(p.a.id, " ", p.b.id, " ", p.a.at[1])
+    print(picked(l, 1))
+    print(either(true, l).id, " ", either(false, l).id)
+    out: Wide
+    kept(l, out)
+    print(out.id, " ", out.at[1], " ", l[0].id)
+    print(in_loop(l), " ", l[0].id, " ", l[1].id)

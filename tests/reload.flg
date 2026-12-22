@@ -14,7 +14,7 @@ type State:
     calm: bool
 
 func build(version: &strview) -> &strview:
-    library := dir_of(args()[0]) + "reload_game_" + version + ".so"
+    library := file_dir(args()[0]) + "reload_game_" + version + ".so"
     compiler := env("FLAGC") ifnull "build/flagc"
     code := run(ptr([compiler, "tests/reload_game_" + version + ".flg", "-shared", "-o", library]))
     if code is FsError or code != 0:
@@ -40,25 +40,25 @@ func show(state: State):
 func main():
     state: State
     library := open("v1")
-    version := trust symbol(library, "version") as extern func() -> i32
-    step := trust symbol(library, "step") as extern func(*State)
-    print("version ", version(), ", a missing symbol is null: ", symbol(library, "missing") is null)
+    version := trust find_symbol(library, "version") as extern func() -> i32
+    step := trust find_symbol(library, "step") as extern func(*State)
+    print("version ", version(), ", a missing symbol is null: ", find_symbol(library, "missing") is null)
     step(ptr(state))
     show(state)
     step(ptr(state))
     show(state)
     wait(parallel call(step, ptr(state)))
     show(state)
-    close(library)
+    unload_library(library)
     library = open("v2")
-    version = trust symbol(library, "version") as extern func() -> i32
-    step = trust symbol(library, "step") as extern func(*State)
+    version = trust find_symbol(library, "version") as extern func() -> i32
+    step = trust find_symbol(library, "step") as extern func(*State)
     print("version ", version())
     step(ptr(state))
     show(state)
     step(ptr(state))
     show(state)
-    close(library)
+    unload_library(library)
     missing := load_library("build/tests/no_such_library.so")
     if missing is LoadError:
         print("cannot load ", missing.path, ", and the system says why: ", missing.reason.len > 0)

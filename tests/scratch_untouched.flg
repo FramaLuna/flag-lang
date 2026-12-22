@@ -19,13 +19,13 @@ func main():
     print("core ", untouched(mark))
     _ = make_dir("build/tests/scratch_untouched.dir/inside")
     _ = write_file("build/tests/scratch_untouched.dir/a.txt", "12345")
-    _ = append_file("build/tests/scratch_untouched.dir/a.txt", "6")
+    _ = append_to_file("build/tests/scratch_untouched.dir/a.txt", "6")
     _ = rename_file("build/tests/scratch_untouched.dir/a.txt", "build/tests/scratch_untouched.dir/b.txt")
     _ = file_size("build/tests/scratch_untouched.dir/b.txt")
-    _ = exists("build/tests/scratch_untouched.dir/b.txt")
+    _ = path_exists("build/tests/scratch_untouched.dir/b.txt")
     _ = is_dir("build/tests/scratch_untouched.dir")
     read := read_file("build/tests/scratch_untouched.dir/b.txt")
-    if read is &str:
+    if read is &bytes:
         free(read)
     file := open_file("build/tests/scratch_untouched.dir/b.txt")
     if file is File:
@@ -46,27 +46,22 @@ func main():
     _ = system_name()
     print("os ", untouched(mark))
     d := parse_json("{\"user\": {\"n\\u0061me\": 1.5, \"age\": 7}, \"tags\": [true]}")
-    if d is Document:
-        _ = number(d, get(d, 0, "user.name"))
-        _ = integer(d, get(d, 0, "user.age"))
-        _ = boolean(d, item(d, get(d, 0, "tags"), 0))
-        _ = count(d, 0)
-        _ = kind(d, 0)
-        _ = raw(d, 0)
+    if d is Json:
+        price: f64|NotFloat = d["user"]["name"]
+        age: i64|NotInt = d["user"]["age"]
+        first: bool|NotBool = d["tags"][0]
+        assert price is f64 and age is i64 and first is bool
+        assert len(d) == 2 and kind(d) == Object
         free(d)
     print("json ", untouched(mark))
-    server := listen(0)
-    if server is Server:
-        client := connect("127.0.0.1", port(server))
-        if client is Socket:
-            peer := accept(server)
-            if peer is Socket:
-                timeout(peer, 1.0)
-                write(client, "ping")
-                _ = flush(client)
-                got: &str = heap("")
-                _ = read(peer, got, 16)
-                free(got)
+    server := open_tcp_server("0.0.0.0", 0)
+    if server is TcpServer:
+        client := connect_tcp("127.0.0.1", local_port(server))
+        if client is TcpConn:
+            peer := wait_conn(server)
+            if peer is TcpConn:
+                set_timeout(peer, 1.0)
+                _ = send(client, "ping")
                 close(peer)
             close(client)
         close(server)

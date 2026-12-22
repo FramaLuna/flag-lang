@@ -662,12 +662,12 @@ ARM64_CONDITIONS: array[&strview, 36] = ["eq", "ne", "ne", "eq", "ge", "lt", "gt
 
 # the name of the register r as of class k
 func arm64_emit_reg(r: i64, k: i64):
-    assert r < FIRST_TEMP or r == V31, "a temp of " + fn.name + " has no register"
+    assert r < FIRST_TEMP or r == V31, "a temporary of " + fn.name + " has no register"
     if r == XSP:
         out("sp")
         return
     n := r - X0
-    c: u8 = 'w' if k == Int32 else 'x'
+    c: byte = 'w' if k == Int32 else 'x'
     if r > X30:
         n = 31 if r == V31 else r - V0
         c = 'd'
@@ -692,12 +692,11 @@ func arm64_slot_offset(r: Ref) -> i64:
 # the instruction i as fmt says: the first space is a tab, %= %0 %1 are the result and the arguments, %M before them
 # their memory, %? the scratch, and W L S D Q V before them name their register as of that class
 func arm64_emit_format(fmt: &strview, i: *Instr):
-    s := items(fmt)
     out("\t")
     tabbed := false
     x := 0
-    while x < s.len:
-        c := s[x]
+    while x < fmt.len:
+        c := fmt[x]
         x += 1
         if c != '%':
             if c == ' ' and not tabbed:
@@ -707,7 +706,7 @@ func arm64_emit_format(fmt: &strview, i: *Instr):
             continue
         k := i64(i.cls)
         while true:
-            c = s[x]
+            c = fmt[x]
             x += 1
             switch c:
             case 'W':
@@ -729,9 +728,9 @@ func arm64_emit_format(fmt: &strview, i: *Instr):
             continue
         memory := c == 'M'
         if memory:
-            c = s[x]
+            c = fmt[x]
             x += 1
-        r := i.to if c == '=' else i.arg[c - '0']
+        r := i.to if c == '=' else i.arg[i64(c - '0')]
         if memory and ref_kind(r) == RefSlot:
             out("[x29, ")
             asm.text += arm64_slot_offset(r)
@@ -785,7 +784,7 @@ func arm64_emit_instr(i: Instr):
         case RefConstant:
             c := fn.constants[ref_value(i.arg[0])]
             if c.type == Addressed:
-                form: &strview = ""
+                form: &bytesview = ""
                 switch c.access:
                 case Direct:
                     form = "\tadrp\tR, S@pageO\n\tadd\tR, R, S@pageoffO\n" if m.apple else "\tadrp\tR, SO\n\tadd\tR, R, #:lo12:SO\n"
@@ -806,12 +805,12 @@ func arm64_emit_instr(i: Instr):
                     below = -offset
                     offset = 0
                 assert below < 1 << 24, "an address " + below + " bytes below a symbol does not fit two subtractions in " + fn.name
-                for b in items(form):
+                for b in form:
                     switch b:
                     case 'R':
                         arm64_emit_reg(i64(i.to), Int64)
                     case 'S':
-                        if items(sym)[0] != '"':
+                        if sym[0] != '"':
                             out(m.symbol_prefix)
                         out(sym)
                     case 'O':
@@ -905,7 +904,7 @@ func arm64_emit_instr(i: Instr):
         if ref_kind(i.arg[0]) == RefConstant:
             sym := asm.symbols[fn.constants[ref_value(i.arg[0])].symbol]
             out("\tbl\t")
-            if items(sym)[0] != '"':
+            if sym[0] != '"':
                 out(m.symbol_prefix)
             out(sym + "\n")
             return
@@ -1112,7 +1111,7 @@ func arm64_emit_function():
                 if c < 0 or c > CONDITIONS:
                     panic("unhandled jump kind " + j + " in " + fn.name)
                 n := 1
-                if p.next == p.no:
+                if p.next == p.no or p.next != p.yes and fn.blocks[p.yes].id <= p.id:
                     s2 := p.yes
                     p.yes = p.no
                     p.no = s2

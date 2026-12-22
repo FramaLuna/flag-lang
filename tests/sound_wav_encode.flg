@@ -1,0 +1,35 @@
+use sound
+
+func main():
+    values: array[f32, 10] = [0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 0.00001, -0.00001, 0.1]
+    s := Sound{44100, 2, heap(ptr(values))}
+    defer free(s)
+    for bits in [16, 24, 32]:
+        file := encode_wav(s, bits)
+        defer free(file)
+        print(bits, " bits, ", file.len, " bytes: ", file[:44])
+        back := decode_wav(file)
+        if back is SoundError:
+            print(back)
+            continue
+        defer free(back)
+        print(back.rate, " Hz ", back.channels, " channels ", back.samples)
+        again := encode_wav(back, bits)
+        defer free(again)
+        print("the same again ", file == again)
+    odd := Sound{8000, 1, heap([f32(0.5)])}
+    defer free(odd)
+    padded := encode_wav(odd, 24)
+    defer free(padded)
+    print(padded.len, " ", padded[4:8], " ", padded[40:])
+    ramp := Sound{8000, 1, heap([])}
+    defer free(ramp)
+    for n in -32768..32768:
+        append(ramp.samples, f32(n) / 32768.0)
+    file := encode_wav(ramp)
+    defer free(file)
+    wrong := 0
+    for n in 0..65536:
+        if (u16(file[44 + 2 * n]) or u16(file[45 + 2 * n]) << 8) != u16(n - 32768):
+            wrong += 1
+    print(wrong, " of the 16 bit samples change")

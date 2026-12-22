@@ -1,0 +1,96 @@
+use sound
+
+JOINT = @embed("sound_files/joint.mp3")
+MIXED = @embed("sound_files/mixed.mp3")
+STEREO = @embed("sound_files/stereo.ogg")
+LEAD = @embed("sound_files/lead.ogg")
+
+func main():
+    mp3("empty", "")
+    mp3("text", "this is not a sound, it only says so")
+    mp3("cut", JOINT[:3000])
+    mp3("after an ID3 tag", "ID3\x04\0\0\0\0\x00\x21" + "a picture \xff\xfb\x90\x00 with a frame in it" + view(JOINT))
+    mp3("before an ID3 tag", view(JOINT) + "TAG" + view(JOINT)[:125])
+    mp3("after garbage", "\0\xff\xfb\xff\xe2" + view(JOINT))
+    copy: &bytes = heap(JOINT)
+    defer free(copy)
+    for k in 0..400:
+        copy[2000 + k] = byte(k * 37)
+    mp3("a frame lost", copy)
+    copy = MIXED
+    for k in 0..10: # lines up to 574, and bits left for more
+        side := (417 + 209 * k + 4) * 8
+        set_bits(copy, side + 30, 287, 9)
+        set_bits(copy, side + 51, 0, 16)
+    mp3("lines to the end", copy)
+    ogg("empty", "")
+    ogg("another codec", view(STEREO)[:28] + "\x01opushd" + view(STEREO)[35:58])
+    ogg("no audio", STEREO[:58])
+    ogg("inside the headers", STEREO[:3000])
+    ogg("cut", LEAD[:LEAD.len - 100])
+    ogg("twice", view(LEAD) + view(LEAD))
+    copy = LEAD
+    copy[1900] = copy[1900] xor 1
+    ogg("a page with another checksum", copy)
+    copy = STEREO
+    copy[200] = copy[200] xor 1
+    ogg("a header with another checksum", copy)
+    state: u32 = 1
+    for file in [MIXED, JOINT, @embed("sound_files/free.mp3"), @embed("sound_files/switch.mp3"), @embed("sound_files/vbr.mp3")]:
+        for round in 0..40:
+            copy = file
+            for k in 0..1 + round % 8:
+                state = state * 1664525 + 1013904223
+                copy[i64(state >> 8) % copy.len] = byte(state >> 24)
+            s := decode_mp3(copy[:copy.len - round * 3])
+            if s is Sound:
+                free(s)
+    for file in [STEREO, @embed("sound_files/surround.ogg"), @embed("sound_files/floor0.ogg"), LEAD, @embed("sound_files/residue0.ogg"), @embed("sound_files/coupled.ogg")]:
+        for round in 0..40:
+            copy = file
+            for k in 0..1 + round % 8:
+                state = state * 1664525 + 1013904223
+                copy[i64(state >> 8) % copy.len] = byte(state >> 24)
+            seal(copy)
+            s := decode_ogg(copy[:copy.len - round * 3])
+            if s is Sound:
+                free(s)
+    print("done")
+
+func mp3(name: &strview, data: &bytesview):
+    show(name, decode_mp3(data))
+
+func ogg(name: &strview, data: &bytesview):
+    show(name, decode_ogg(data))
+
+func show(name: &strview, s: Sound|SoundError):
+    if s is SoundError:
+        print(name, ": ", s)
+        return
+    defer free(s)
+    print(name, ": ", s.samples.len / s.channels, " frames")
+
+func set_bits(text: *&bytes, at: i64, value: i64, size: i64):
+    for k in 0..size:
+        place := at + k
+        mask := u8(128) >> place % 8
+        text[place / 8] = text[place / 8] or mask if ((value >> size - 1 - k) and 1) != 0 else text[place / 8] and not mask
+
+# gives each page its checksum, as damage that it shows is not read
+func seal(text: *&bytes):
+    at := 0
+    while at + 27 < text.len:
+        end := at + 27 + text[at + 26]
+        for k in 0..i64(text[at + 26]):
+            if at + 27 + k < text.len:
+                end += text[at + 27 + k]
+        if text[at] != 'O' or end > text.len:
+            return
+        crc: u32 = 0
+        for k in at..end:
+            crc = crc xor u32(0 if k >= at + 22 and k < at + 26 else text[k]) << 24
+            for bit in 0..8:
+                crc = crc << 1 xor 0x04c1_1db7 if crc >= 0x8000_0000 else crc << 1
+        for k in 0..4:
+            text[at + 22 + k] = byte(crc >> 8 * k)
+        at = end

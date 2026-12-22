@@ -130,10 +130,10 @@ d := u8(a)
 
 - **Integers**: `3`, `-3`, `0xff`, `0b101`. Underscores can separate digits (`1_000_000`). Integer literals adapt to the type expected by their context; on their own they default to `i64` (or `u64` above the maximum `i64`), so `n := 5` gives an `i64`; write `n: i32 = 5` for an `i32`. When either an integer or a float could accept an integer literal, it chooses the integer.
 - **Floats**: `2.5`, `1e3`. Standalone float literals default to `f64`. `inf` and `nan` are written just as `print` outputs them (for example, `low := -inf`). A compile-time computation between finite literals that produces `inf` or `nan` (such as `1.0 / 0.0`) is an error.
-- **Characters**: `'a'` is the numeric code of that character (`97`). It is an integer literal, so it works directly with `u8`.
+- **Characters**: `'a'` is the numeric code of that character (`97`). It is an integer literal, so it works directly with `byte` and `u8`.
 - **Text**: `"hello\n"` has type `&strview`. Supported escapes are `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, `\e`, and `\x41` for a byte by two hexadecimal digits. Text literals may span multiple lines, preserving line breaks and leading spaces as written.
 - **Booleans and null**: `true`, `false`, and `null`.
-- **Arrays**: `[1, 2]` has type `array[i64, 2]`. If elements have different types, the array holds their union: `[1, "hola"]` is `array[i64|&strview, 2]`. `[]` is an `emptyarray`, which becomes either a zeroed array or an empty listview depending on the expected type; `x := []` alone has no type.
+- **Arrays**: `[1, 2]` has type `array[i64, 2]`. If elements have different types, the array holds their union: `[1, "hola"]` is `array[i64|&strview, 2]`. `[]` is an `emptyarray`, which becomes either a zeroed array or an empty view depending on the expected type; `x := []` alone has no type.
 - **Maps**: `{"ana": 30, "bo": 25}` is a `fixmap[&strview, i64, 2]` holding only those entries, and `{}` is an `emptyfixmap` (see [Maps](#maps)).
 - **Structs and tuples**: `{1, 2}` or `{x = 1}` constructs the struct expected by its context (see [Structured types](#structured-types)). Where no struct is expected, `{1, "a"}` is a tuple of type `(i64, &strview)` (see [Returning multiple values](#returning-multiple-values)).
 
@@ -146,7 +146,7 @@ a: array[u8, 3] = [1, 2, 3]
 ages: fixmap[&strview, u8, 4] = {"ana": 30}
 ```
 
-`ptr` forwards the target type to what it points to, so an array literal or constant can become a listview of another integer type:
+`ptr` forwards the target type to what it points to, so an array literal or constant can become a view of another integer type:
 
 ```flag
 SHADER = [0x0723_0203, 0x0001_0000, 0x0008_000b]
@@ -185,7 +185,7 @@ Constants cannot change; mutable global state belongs in a [context](#contexts).
 
 ## Operators
 
-- **Arithmetic**: `+`, `-`, `*`, `/`, and `%` (for integers). `+` and `-` also move a `*bytes` pointer (see [Pointers](#pointers)).
+- **Arithmetic**: `+`, `-`, `*`, `/`, and `%` (for integers). `+` and `-` also move a `*byte` pointer (see [Pointers](#pointers)).
 - **Comparisons**: `==`, `!=`, `<`, `>`, `<=`, `>=`. Comparisons do not chain: `a < b < c` is an error that tells you to write `a < b and b < c`.
 - **Logic**: `and`, `or`, and `not` on `bool`. `and` and `or` short-circuit and skip the right-hand side when the left-hand side already decides the result.
 - **Bitwise**: `and`, `or`, `xor`, and `not` on integers operate bit by bit, and `<<` and `>>` shift bits. Because `and`, `or`, and `xor` have lower precedence than comparisons, wrap bit tests in parentheses: `(flags and MASK) != 0`. Shifts bind tighter than comparisons.
@@ -217,7 +217,7 @@ mode := "-check" if check else "run"
 - Signed integers: `i8`, `i16`, `i32`, `i64`
 - Unsigned integers: `u8`, `u16`, `u32`, `u64`
 - Floating-point numbers: `f32`, `f64`
-- `bytes`: raw memory of unknown size, used only behind a pointer (`*bytes`)
+- `byte`: one byte of a file, a socket, or a text; `*byte` is a raw address. `u8` is for small numbers, like a color channel
 
 Lengths, counts, and positions are always `i64`; Flag has no `usize`.
 
@@ -445,11 +445,11 @@ When a function expects `*T` and you pass a `T` (with no overload taking `T`), t
 
 `null` is not a pointer; a pointer that may be absent has type `*T?`.
 
-`*bytes` points to raw memory (like C's `void *`) and is the only pointer that supports pointer arithmetic: `p + 8` is the address 8 bytes after `p`, and `q - p` is the distance in bytes. Convert other pointers through `as *bytes` first:
+`*byte` points to raw memory (like C's `void *`) and is the only pointer that supports pointer arithmetic: `p + 8` is the address 8 bytes after `p`, and `q - p` is the distance in bytes. Convert other pointers through `as *byte` first:
 
 ```flag
 words: array[i64, 3] = [10, 20, 30]
-second := ptr(words) as *bytes + 8
+second := ptr(words) as *byte + 8
 print((second as *i64).*) # 20
 ```
 
@@ -461,13 +461,14 @@ A fat pointer is a pointer paired with extra metadata, written with `&` before t
 a: &list[i32]
 ```
 
-`core` provides five fat pointers:
+`core` provides six fat pointers:
 
 | Type | Kind | Description |
 |---|---|---|
 | `&strview` | View | Read-only view of text |
 | `&str` | Owner | Growable text that you own |
-| `&listview[T]` | View | View of elements |
+| `&listview[T]` | View | Read-only view of elements |
+| `&listslice[T]` | Slice | Elements that you can change but not grow |
 | `&list[T]` | Owner | Growable list that you own |
 | `&map[K, V]` | Owner | Hash map that you own |
 
@@ -481,14 +482,21 @@ append(a, 1)
 - Using a fat pointer that no path initialized is a compile-time error:
   `a is used before being initialized (&list[i32] has no default zero value); initialize it: a: &list[i32] = heap([])`
 - Growing an owner that might lack memory (because only some paths initialized it) halts at runtime:
-  `flag: this &list has no memory to grow in: give it heap([]) or arena(a, [])`
+  `flag: this &list has no allocated memory to grow; initialize it with heap([]) or arena(a, [])`
 - `-memory` catches that ahead of time with a warning:
   `append cannot grow a; it may not have allocated memory to grow (initialize with heap([]))`
 
-Ownership and view conversions follow three rules:
+Ownership and conversions follow three rules:
 - **Releasing memory**: owned fat pointers (`&str`, `&list`, `&map`) must be released with `free` when you are done with them (`defer` helps), or live in an [arena](#arenas) that releases everything at once.
-- **Owner to view**: a `&str` works wherever a `&strview` is expected, and a `&list` works wherever a `&listview` is expected, without copying.
+- **Owner to slice or view**: a `&str` works wherever a `&strview` is expected, and a `&list` works wherever a `&listslice` or a `&listview` is expected, without copying. A view does not turn back into a slice, so a function that takes a `&listview` only reads your list.
 - **View to owner**: going the other way copies: `heap(v)` or `arena(a, v)` creates a new owner with a copy of `v`, and assigning `t = v` copies into an owner that already has memory. Calls never copy implicitly, so a view cannot be passed to a `&str` or `&list` parameter.
+
+Files, sockets, and text are made of bytes, so `core` names their types: `&bytes` is a `&list[byte]`, `&bytesslice` a `&listslice[byte]`, and `&bytesview` a `&listview[byte]`. Text converts to its bytes by itself, and `view` shows bytes as text:
+
+```flag
+data: &bytesview = "hi"
+print(data, " ", view(data)) # [104, 105] hi
+```
 
 You can define your own fat pointers with `type fatptr`, such as `&ring` in the `ring` module:
 
@@ -624,7 +632,7 @@ for c in "hello":
     print(c)
 ```
 
-Use `reverse` to iterate backward. Whether it works depends on the iterable: ranges, arrays, lists, listviews, and text support it:
+Use `reverse` to iterate backward. Whether it works depends on the iterable: ranges, arrays, lists, slices, views, and text support it:
 
 ```flag
 for element in reverse iterable:
@@ -634,9 +642,9 @@ for i in reverse 0..10: # 9 down to 0
     print(i)
 ```
 
-With `for index, element in reverse list`, `index` is the element's actual index in the list, counting down (`2`, `1`, `0` for three elements). Only arrays, lists, and listviews know that index, so using an index with `reverse` over text or custom types is an error.
+With `for index, element in reverse list`, `index` is the element's actual index in the list, counting down (`2`, `1`, `0` for three elements). Text does not know that index, so using one with `reverse` over text is an error. Your own type gives it in a field `index` of what its `operator reverse` returns.
 
-When iterating over an array, list, or listview, the loop variable refers directly to the element in place (not a copy), so modifying it or its fields modifies the container:
+When iterating over an array, list, or slice, the loop variable refers directly to the element in place (not a copy), so modifying it or its fields modifies the container:
 
 ```flag
 for p in players:
@@ -645,7 +653,7 @@ for s in names:
     free(s) # frees each string and leaves it empty in the list
 ```
 
-Where the loop variable cannot be mutated (such as a character view of text or a map entry copy), assigning to it is an error that explains what to write instead:
+Where the loop variable cannot be mutated (such as an element of a view, a character of a text, or a map entry copy), assigning to it is an error that explains what to write instead:
 
 ```
 error: cannot assign to map loop variable e; it is a copy and would not update ages (assign directly via ages[e.key] = v)
@@ -1133,17 +1141,18 @@ for i in 0..1000000:
 ```
 
 Indexing and slicing operate on bytes:
-- `s[i]` returns a `u8` byte, and `s[a:b]` returns a `&strview` slice.
+- `s[i]` is a `byte`, and `s[a:b]` is a `&strview`.
 - `s[i] = b` mutates a `&str`. A `&strview` is read-only: text literals live in read-only program memory, so copy to a `&str` to modify one.
 - Negative literal or constant indexes count from the end: `s[-1]` is the last byte and `s[-3:-1]` are the two before it.
 - Omitting the start defaults to `0`, and omitting the end goes to the end: `s[2:]` skips the first two bytes and `s[-3:]` keeps the last three.
 
 Functions like `find`, `contains`, `split`, `join`, `replace`, `trim`, and `parse_int` are documented in [Text](Library.md#text).
 
-`@embed("logo.png")` reads a file at compile time (resolved relative to the source file's folder) and embeds it directly into the executable as a `&strview`, like a text literal:
+`@embed("logo.png")` reads a file at compile time (resolved relative to the source file's folder) and embeds it directly into the executable as a `&bytesview`:
 
 ```flag
 FONT = @embed("fonts/mono.ttf")
+HELP = @embed("help.txt") # view(HELP) is its text
 ```
 
 ### Printing
@@ -1185,10 +1194,11 @@ for x in a:
     print(x)
 ```
 
-List and listview functions (such as `sort`) accept an array by its address:
+Functions that take a slice or a view (such as `sort`) accept an array by its address, and a slice of it as it is:
 
 ```flag
 sort(ptr(a))
+sort(a[1:])
 ```
 
 Two arrays of the same type compare element by element with `==`. Arrays hold values and do not support element-wise arithmetic; use `simd` for vectorized math.
@@ -1214,7 +1224,7 @@ Supported lane layouts:
 | `f32`, `i32`, `u32` | 4 lanes | 8 lanes |
 | `f64`, `i64`, `u64` | 2 lanes | 4 lanes |
 | `i16`, `u16` | 8 lanes | 16 lanes |
-| `i8`, `u8` | 16 lanes | 32 lanes |
+| `i8`, `u8`, `byte` | 16 lanes | 32 lanes |
 
 - Comparisons return masks, `select` picks lanes from either side based on a mask, and `min`, `max`, `abs`, and `sqrt` operate lane by lane.
 - On x86_64 and arm64, each operation compiles to one or a few hardware instructions (two for 32-byte vectors) while keeping values in registers, so 4-lane code runs roughly 4x faster than scalar code.
@@ -1225,12 +1235,12 @@ See [SIMD](Reference.md#simd) for the complete rules.
 
 ## Lists
 
-A `&list[T]` is a growable list backed by `heap` or an `arena`. `heap([])` creates an empty heap list, and `heap` on an array or listview creates a heap list with a copy of its elements:
+A `&list[T]` is a growable list backed by `heap` or an `arena`. `heap([])` creates an empty heap list, and `heap` on an array, a slice, or a view creates a heap list with a copy of its elements:
 
 ```flag
 empty: &list[i64] = heap([])
 start := heap([1, 2, 3]) # &list[i64] on the heap
-bytes := heap([u8(1), 2]) # element type comes from the literal, not the target variable
+levels := heap([u8(1), 2]) # element type comes from the literal, not the target variable
 ```
 
 ```flag
@@ -1246,9 +1256,29 @@ last := pop(nums) # removes and returns the last element, or null if empty
 first := remove(nums, 0) # removes and returns the element at index 0
 ```
 
+`nums[a:b]` is a `&listslice`: it shares the list's memory, so changing its elements changes the list. Functions that only read take a `&listview[T]`, and those that change elements take a `&listslice[T]`:
+
+```flag
+func total(values: &listview[i32]) -> i64:
+    sum: i64 = 0
+    for v in values:
+        sum += v
+    return sum
+
+func double(values: &listslice[i32]):
+    for v in values:
+        v *= 2
+
+func main():
+    nums: &list[i32] = heap([i32(1), 2, 3])
+    defer free(nums)
+    double(nums[1:])
+    print(nums, " ", total(nums)) # [1, 4, 6] 11
+```
+
 Only negative indexes known at compile time (literals or constants) count from the end. A negative index computed at runtime is out of bounds like any other (`nums[i - 1]` with `i == 0` stops the program), and position-taking functions like `insert` and `remove` always count from the start.
 
-Other operations include `find` (returns index or `null`), `contains`, `flip` (reverses in place), and `binary_search` for sorted lists; see [Lists and listviews](Library.md#lists-and-listviews). Lists and listviews compare element by element with `==`.
+Other operations include `find` (returns index or `null`), `contains`, `flip` (reverses in place), and `binary_search` for sorted lists; see [Lists, listslices, and listviews](Library.md#lists-listslices-and-listviews). Lists, slices, and views compare element by element with `==`.
 
 ## Maps
 
@@ -1378,7 +1408,7 @@ while not done(level):
 start(try wait(level))
 ```
 
-Writing `parallel f(x)` as a standalone statement detaches the thread. `main` waits for all detached threads before running its `defer` statements, so they can safely reference data kept by `main`. Any stored `Thread` handle must be read (via `wait` or `done`), and `-memory` warns if one is never waited. A function that can return an error cannot be detached, because its error would be lost.
+Writing `parallel f(x)` as a standalone statement detaches the thread. `main` waits for every thread still running before running its `defer` statements, so they can safely reference data kept by `main`. Any stored `Thread` handle must be read (via `wait` or `done`), and `-memory` warns if one is never waited. A function that can return an error cannot be detached, because its error would be lost.
 
 ### Synchronization
 
@@ -1534,6 +1564,14 @@ for text in texts:
     total += parse_int(text) ifnull continue
 ```
 
+Some values convert to a type or to an error, like a value of a JSON document. `try`, `trust`, `iferror`, and `ifnull` convert them to the type you declare and handle the error in one step:
+
+```flag
+try price: f64 = d["price"] # returns the error if it is not a number
+port: i64 = d["port"] iferror 8080
+name: &strview = d["name"] ifnull "anonymous"
+```
+
 ### When the program fails
 
 Unrecoverable errors, such as out-of-bounds indexing, division by zero, failed `assert`, or `panic`, halt the program and print what happened, where it happened, and the call chain of your functions:
@@ -1555,7 +1593,7 @@ To log a failure or save state before exiting, pass a callback to `on_panic`: it
 
 Crashes print the same call chain: dereferencing a null pointer prints `flag: invalid memory access at 0x0`, and unbounded recursion prints `flag: stack overflow`. An error in a [thread](#threads) shows that thread's call chain. Small functions inlined into their caller (see [Inline](#inline)) do not get a separate line unless marked `noinline`.
 
-To inspect a running program, build with `-debug` and run it under `gdb` or `lldb`: they display variables with their Flag types and stop at source lines (see [Debugging](Reference.md#debugging)). With `-debug`, inlining is disabled so every function appears in the call chain.
+To inspect a running program, build with `-debug` and run it under `gdb` or `lldb`: they display variables with their Flag types and stop at source lines (see [Debugging](Reference.md#debugging)). With `-debug`, only functions marked `inline` are inlined, so every other function appears in the call chain.
 
 ## Modules
 
@@ -1622,15 +1660,18 @@ Additional modules are imported with `use` (no extra files needed). Using a name
 | `fs` | Opening files, whole-file I/O, folders, and paths |
 | `os` | CLI arguments, environment variables, subprocesses, shared libraries, CPU cores, and time |
 | `json` | Reading and writing JSON |
-| `png` | Reading and writing PNG images |
-| `net` | TCP connections and UDP |
+| `image` | Reading PNG, JPG, BMP, GIF, and QOI images, and writing PNG |
+| `sound` | Decoding WAV, Ogg Vorbis, and MP3, and writing WAV |
+| `audio` | Playing sounds, music, and samples on Linux, Windows, and macOS |
+| `net` | TCP connections and UDP packets |
 | `math` | `sqrt`, `sin`, `PI`, random numbers, and more |
 | `utf8` | UTF-8 character inspection |
-| `ttf` | Reading TrueType fonts and rendering antialiased glyphs |
-| `bits` | Fixed-size bitsets |
+| `font` | Reading TrueType and OpenType fonts and rendering antialiased glyphs |
+| `bitset` | Fixed-size sets of bits |
 | `ring` | Double-ended growable queue |
 | `gpudraw` | 2D drawing on the GPU for games and app interfaces |
 | `window` | Window creation and events on Linux, Windows, and macOS |
+| `gamepad` | Game controllers on Linux, Windows, and macOS |
 | `vulkan`, `d3d11`, `metal` | Full bindings for the GPU APIs |
 | `objc`, `x11`, `win32`, `cocoa` | Objective-C runtime and window-system bindings for Linux, Windows, and macOS |
 
@@ -1645,13 +1686,13 @@ func main() -> i32:
     if names.len < 2:
         eprint("usage: lines file")
         return 1
-    text := read_file(names[1])
-    if text is FsError:
-        eprint(text) # e.g. cannot open notes.txt: No such file or directory
+    data := read_file(names[1])
+    if data is FsError:
+        eprint(data) # e.g. cannot open notes.txt: No such file or directory
         return 1
-    defer free(text)
+    defer free(data)
     lines := 0
-    for b in items(text):
+    for b in data:
         if b == '\n':
             lines += 1
     print(lines, " lines")
@@ -1689,13 +1730,13 @@ Declare C functions in an `extern` block naming the library (`"c"` is the C stan
 ```flag
 extern "c":
     func abs(x: i32) -> i32
-    func snprintf(into: *u8, size: i64, format: cstr, ...) -> i32
+    func snprintf(into: *byte, size: i64, format: cstr, ...) -> i32
 
 extern "m":
     func sqrt(x: f64) -> f64
 
 extern "ws2_32" where @windows():
-    func WSAStartup(version: u16, into: *bytes) -> i32
+    func WSAStartup(version: u16, into: *byte) -> i32
 ```
 
 A C string has type `cstr` (a pointer to null-terminated text):
@@ -1717,8 +1758,8 @@ Use `= "symbol"` to bind a Flag declaration to a different C symbol name, which 
 
 ```flag
 extern "objc":
-    func send_id(self: *bytes, sel: *bytes) -> *bytes = "objc_msgSend"
-    func send_f64(self: *bytes, sel: *bytes) -> f64 = "objc_msgSend"
+    func send_id(self: *byte, sel: *byte) -> *byte = "objc_msgSend"
+    func send_f64(self: *byte, sel: *byte) -> f64 = "objc_msgSend"
 ```
 
 C global variables are declared by address as pointer constants. An `extern` block can also name a macOS framework or a specific library file:
@@ -1736,21 +1777,21 @@ extern "libfreetype.so.6" where @linux():
 
 ```flag
 extern "c":
-    func qsort(base: *bytes, count: i64, size: i64, compare: extern func(*i32, *i32) -> i32)
+    func qsort(base: *byte, count: i64, size: i64, compare: extern func(*i32, *i32) -> i32)
 
 export func ascending(a: *i32, b: *i32) -> i32:
     return a.* - b.*
 
 func main():
     values: array[i32, 3] = [3, 1, 2] # 4-byte elements matching C's int
-    qsort(ptr(values) as *bytes, 3, 4, ascending)
+    qsort(ptr(values) as *byte, 3, 4, ascending)
 ```
 
 Calls through `extern func(...)` use the C ABI (including structs), so it represents C function tables and any address that C gives you, cast with `as`: `f := address as extern func(f64) -> f64`. Flag's own `func(...)` values do not cross to C.
 
 `@offset_of(T, field)` gives a field's byte offset at compile time, just like `@sizeof` gives a type's size.
 
-Build a dynamically loadable shared library with `-shared`, and load it at runtime with `load_library` and `symbol` from [os](Library.md#libraries). This is how a program or game hot-reloads its code while running; see [Libraries](Reference.md#libraries).
+Build a dynamically loadable shared library with `-shared`, and load it at runtime with `load_library` and `find_symbol` from [os](Library.md#libraries). This is how a program or game hot-reloads its code while running; see [Libraries](Reference.md#libraries).
 
 ## Memory safety
 
@@ -1764,7 +1805,7 @@ flagc main.flg -o main -memory
 
 It is optional because it slows compilation.
 
-Outside `@trust`, a program that passes `-memory` without warnings will not leak memory, double-free, free non-heap memory, use freed memory, or have data races. This guarantee stops at `trust`, `as`, `*bytes` pointer arithmetic, mutating a narrowed variable through a pointer, null/zero pointers, and C code, aside from a few documented blind spots (see [The memory checker](Reference.md#the-memory-checker)).
+Outside `@trust`, a program that passes `-memory` without warnings will not leak memory, double-free, free non-heap memory, use freed memory, or have data races. This guarantee stops at `trust`, `as`, `*byte` pointer arithmetic, mutating a narrowed variable through a pointer, null/zero pointers, and C code, aside from a few documented blind spots (see [The memory checker](Reference.md#the-memory-checker)).
 
 `-memory` warns about:
 - memory that is never freed

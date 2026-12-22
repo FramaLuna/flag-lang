@@ -1,5 +1,5 @@
 @trust
-use bits
+use bitset
 
 ANY = -1
 NONE = -1
@@ -85,7 +85,7 @@ type Span:
     yes: u32
     no: u32
 
-type Set = Bits[16]
+type Set = BitSet[1024]
 
 type enum Reach:
     ByLive, ByMust, ByAny, FromGlobals, FromValue
@@ -764,6 +764,8 @@ func check_memory():
                 places[o.a.temp] = pointee(places[o.b.temp]) # a value has the type of the variable it goes to, like a parameter
                 if contains(mem.fns[g].params, o.a.temp) and mem.fns[g].variables[o.b.temp]:
                     mem.fns[g].names[o.a.temp] = mem.fns[g].names[o.b.temp]
+            if o.code == Store and mem.fns[g].names[o.b.temp].len == 0: # a view made from a variable goes by its name
+                mem.fns[g].names[o.b.temp] = mem.fns[g].names[o.a.temp]
             heir := o.to
             from := o.a.temp
             if o.code == Blit:
@@ -1315,7 +1317,7 @@ func visit(block: i64):
             access(from, false, o.size)
             access(to, true, o.size)
             if mem.speak:
-                copied(from, mem.fn.places[o.a.temp], mem.fn.names[o.a.temp])
+                copied(from, mem.fn.places[o.a.temp], mem.fn.names[o.a.temp], i64(o.size))
             if not mem.fn.variables[o.b.temp]:
                 mem.fn.names[o.b.temp] = mem.fn.names[o.a.temp]
             elif mem.fn.names[o.a.temp].len == 0 and comp.types[mem.fn.places[o.b.temp]].kind == Fat:
@@ -1518,7 +1520,7 @@ func visit(block: i64):
                                 text += "; change the parameter type to *" + comp.types[t].name
                                 warn(view(text), o.pos, "", 0, mem.fns[g].strict)
                             elif found.type != VOID:
-                                copied(target_of(given), t, mem.fn.names[given.temp])
+                                copied(target_of(given), t, mem.fn.names[given.temp], comp.types[t].size)
                     for x in relevant and outer:
                         b := mem.binds[x]
                         ob := obj_of(g, x)
@@ -1701,7 +1703,7 @@ func visit(block: i64):
                 if not mem.fn.objs[h].pool and mem.fn.objs[h].born > o.from and mem.fn.objs[h].born < o.upto:
                     released[h] = true
             if mem.speak:
-                outlived(released, o.pos, "its with scratch() releases it here")
+                outlived(released, o.pos, "'with scratch()' releases it here")
             for h in released:
                 condemn(h, true, false)
             vanish(released)
@@ -1841,7 +1843,7 @@ func visit(block: i64):
                 from = target_of(mem.args[o.first + 1])
                 shape = o.shape
                 if mem.speak:
-                    copied(from, mem.fn.places[mem.args[o.first + 1].temp], mem.fn.names[mem.args[o.first + 1].temp])
+                    copied(from, mem.fn.places[mem.args[o.first + 1].temp], mem.fn.names[mem.args[o.first + 1].temp], EXACT)
             size := mem.args[o.first + 2]
             nothing: Target
             constant := size.temp == 0 and size.data == 0 and size.n >= 0
@@ -1876,6 +1878,20 @@ func visit(block: i64):
                 for x in mem.fn.outer:
                     if mem.fn.objs[x].depth > 0 and gone[mem.fn.objs[x].parent]:
                         gone[x] = true
+            inside := reach(Target{live = gone}, FromValue)
+            grew := not empty(gone)
+            while grew: # what the same call made and only what is gone points to
+                grew = false
+                for h in inside - gone:
+                    kept := true
+                    for g in gone and mem.fn.heaps:
+                        kept = kept and mem.fn.keys[g] >> 24 != mem.fn.keys[h] >> 24
+                    for id in mem.refs[h]:
+                        owner := i64(mem.fn.cells[id].owner)
+                        kept = kept or mem.ticked[id] == mem.tick and cell_value(id).live[h] and (owner >= SLOTS or not gone[owner])
+                    if not kept:
+                        gone[h] = true
+                        grew = true
             vanish(gone)
         case Ended:
             pointed := false
@@ -1974,7 +1990,11 @@ func visit(block: i64):
             n := mem.fn.objs.len
             while n > 0 and mem.fn.walks: # a return inside a walk: its elements go back to what they stand for, the inner walks first
                 n -= 1
-                if focus[n] and (mem.marks.live[n] or mem.marks.killed[n]) and (mem.fn.keys[n] and 0xff) != ROUND:
+                if focus[n] and (mem.fn.keys[n] and 0xff) == ROUND:
+                    if o.a.temp != 0:
+                        mem.temps[o.a.temp] = homed(mem.temps[o.a.temp], n)
+                    home(n)
+                elif focus[n] and (mem.marks.live[n] or mem.marks.killed[n]):
                     back(n)
             given := target_of(o.a)
             wipe(RETURNED)
@@ -2853,7 +2873,7 @@ func object(key: u64, x: Obj) -> i64:
     if found is u32:
         return found
     if mem.fn.keys.len == SLOTS:
-        mem.fn.stuck = "it has more than " + SLOTS + " blocks of memory to follow"
+        mem.fn.stuck = "it has more than " + SLOTS + " memory blocks to track"
         return OUTSIDE
     n := mem.fn.objs.len
     y := x
@@ -2989,36 +3009,45 @@ func visited(walk: u64):
         if (key and 0xff) == FOCUS and key >> 24 == walk and (mem.marks.live[f] or mem.marks.killed[f]):
             absorb(f, bit(visits(walk, mem.fn.objs[f].parent)), true)
     for r in focus:
-        if (mem.fn.keys[r] and 0xff) == ROUND and mem.fn.keys[r] >> 24 == walk and mem.marks.live[r] and mem.fn.objs[r].parent != NONE: # the element in place goes back to where it is
-            mem.marks.live[r] = false
-            element := placed(mem.fn.objs[r])
-            k := mem.fn.heads[r]
-            while k != 0:
-                c := mem.fn.cells[k - 1]
-                if mem.ticked[k - 1] == mem.tick and c.member == 0:
-                    back := cell_value(k - 1)
-                    back.must = Set{} # what it held is in an element already, not one more time
-                    back.dead = back.dead - (mem.fn.focus - mem.marks.freed) # freed through another element, like one that pop took: this one stays
-                    stash(plus(element, c.off, 0, 0), back)
-                drop(i64(k) - 1)
-                k = c.next
-            for id in mem.refs[r]: # a variable that points to the element in place now points to where it is
-                if mem.ticked[id] != mem.tick or mem.fn.cells[id].owner < SLOTS:
-                    continue
-                was := cell_value(id)
-                if was.live[r] or was.dead[r]:
-                    at := plus(element, was.off, was.stride, was.count)
-                    if was.dead[r]:
-                        at.dead = at.dead or at.live
-                    rest := was
-                    rest.live = was.live - bit(r)
-                    rest.dead = was.dead - bit(r)
-                    rest.must = was.must - bit(r)
-                    live := alive(mem.marks)
-                    home := unite(rest, at, live, live)
-                    home.must = Set{}
-                    refer(id, at.live or at.dead)
-                    rewrite(i64(id), home)
+        if (mem.fn.keys[r] and 0xff) == ROUND and mem.fn.keys[r] >> 24 == walk:
+            home(r)
+
+# the element in place r goes back to where it is
+func home(r: i64):
+    if not mem.marks.live[r] or mem.fn.objs[r].parent == NONE:
+        return
+    mem.marks.live[r] = false
+    element := placed(mem.fn.objs[r])
+    k := mem.fn.heads[r]
+    while k != 0:
+        c := mem.fn.cells[k - 1]
+        if mem.ticked[k - 1] == mem.tick and c.member == 0:
+            back := cell_value(k - 1)
+            back.must = Set{} # what it held is in an element already, not one more time
+            back.dead = back.dead - (mem.fn.focus - mem.marks.freed) # freed through another element, like one that pop took: this one stays
+            stash(plus(element, c.off, 0, 0), back)
+        drop(i64(k) - 1)
+        k = c.next
+    for id in mem.refs[r]: # a variable that points to the element in place now points to where it is
+        if mem.ticked[id] == mem.tick and mem.fn.cells[id].owner >= SLOTS:
+            was := cell_value(id)
+            now := homed(was, r)
+            refer(id, (now.live or now.dead) - (was.live or was.dead))
+            rewrite(i64(id), now)
+
+# v, that may point to the element in place r, as what points to where it is
+func homed(v: Target, r: i64) -> Target:
+    if not (v.live[r] or v.dead[r]):
+        return v
+    at := plus(placed(mem.fn.objs[r]), v.off, v.stride, v.count)
+    if v.dead[r]:
+        at.dead = at.dead or at.live
+    v.live[r] = false
+    v.dead[r] = false
+    live := alive(mem.marks)
+    out := unite(v, at, live, live)
+    out.must = Set{}
+    return out
 
 # the element r of a walk goes back to the blocks of its line, which stay freed when they were, before the walk or in it
 func back(r: i64):
@@ -3395,28 +3424,29 @@ func transfer(to: Target, from: Target, size: i64, shape: u32):
                 settle(cell_at(into, spot.off, spot.stride, spot.count, c.member), cell_value(h - 1), into >= SLOTS or not mem.fn.many[into])
         h = c.next
 
-func copied(from: Target, t: i64, name: &strview):
+# size bytes at from, which starts with a value of type t or with only part of it, go somewhere else
+func copied(from: Target, t: i64, name: &strview, size: i64):
     found := lockable(from, t, false)
-    if found.type == VOID:
+    if found.type == VOID or found.n + comp.types[found.type].size > size:
         return
     kind := text(comp.types[found.type].decl)
     text: &str = heap("")
     text += "copying "
     if found.name.len > 0 and name.len > 0:
-        text += "the " + kind + " " + found.name + " in " + name + ","
+        text += "the " + kind + " " + found.name + " in " + name
     elif found.name.len > 0:
-        text += "the " + kind + " " + found.name + " in this value,"
+        text += "the " + kind + " " + found.name + " in this value"
     elif name.len > 0:
         text += name + ", " + kind_of(found.type)
     else:
         text += kind_of(found.type)
     switch kind:
     case "Arena":
-        text += " that may have given memory: the copy gives out the same blocks"
+        text += ": it may already have allocated memory, and the copy would hand out the same blocks"
     case "Lock":
-        text += " that may have been taken: the copy is another lock"
+        text += ": it may already be in use, and the copy is a separate lock"
     case:
-        text += " that may be in use: the copy is another channel"
+        text += ": it may already be in use, and the copy is a separate channel"
     text += "; pass or store a pointer instead"
     warn(view(text), mem.ops[mem.here].pos, "", 0, false)
 
@@ -3441,6 +3471,7 @@ func lockable(from: Target, t: i64, any: bool) -> Item:
                 if found.name.len > 0:
                     path += "." + found.name
                 found.name = view(path)
+                found.n += item.n
                 return found
     elif ty.kind == Array and ty.count > 0:
         return lockable(plus(from, 0, i32(comp.types[ty.elem].size), u32(ty.count)), ty.elem, any)
@@ -3531,7 +3562,7 @@ func binding(x: i64) -> Target:
             stamper := mem.ids["$flag.stamp"]
             if declared(comp.types[t].decl) == "inherited":
                 if mem.speak:
-                    copied(out, t, text(comp.types[t].decl))
+                    copied(out, t, text(comp.types[t].decl), comp.types[t].size)
                 transfer(Target{live = bit(c), must = bit(c)}, out, comp.types[t].size, layout(t, false))
             elif stamper is i64: # the others start with what $flag.stamp writes when the thread enters
                 sum := mem.fns[stamper].sum
@@ -3560,6 +3591,8 @@ func binding(x: i64) -> Target:
                     next.slot = more.slot
                 out = unite(out, more, live, live)
             out.must = must
+    mem.binds[x] = out # what it has when its arena is itself, as in an element too wide to tell its fields apart
+    mem.bound = mem.bound or bit(x)
     if ob.kind == Entry and ob.depth <= HOPS and mem.fns[g].sum.marks.made[x]:
         name: &strview
         if ob.depth == 1 and ob.root > 0 and ob.root <= o.count:
@@ -3573,8 +3606,7 @@ func binding(x: i64) -> Target:
         if h != NONE:
             mem.fn.objs[h].strict = mem.fn.objs[h].strict or mem.fns[g].strict
         out.live = objects(out.live)
-    mem.binds[x] = out
-    mem.bound = mem.bound or bit(x)
+        mem.binds[x] = out
     return out
 
 # what pop or remove gives back: the block, no longer the element of a walk that visited it
@@ -3633,9 +3665,9 @@ func escape(v: Target, pos: i64, returned: bool):
     shown := mem.fn.shown
     text: &str = heap("")
     if name.len > 0:
-        text += "stack pointer to " + name + " cannot escape " + shown + " because " + name + " lives on its stack"
+        text += "dangling pointer: stack pointer to " + name + " cannot escape " + shown + " because " + name + " lives on its stack"
     else:
-        text += "pointer into the stack of " + shown + " cannot escape " + shown
+        text += "dangling pointer: pointer to stack memory cannot escape " + shown + "; it becomes invalid when " + shown + " returns"
     warn(view(text), pos, "", 0, false)
 
 # temporaries that a thread may still use after this releases them
@@ -3650,9 +3682,9 @@ func outlived(released: Set, at: i64, note: &strview):
             text: &str = heap("")
             text += "thread may still use this temporary after "
             if at != 0:
-                text += "its with scratch() releases it: wait for the thread inside it, or give it a &str"
+                text += "its 'with scratch()' releases it; wait() for the thread inside the block or pass an owned &str"
             else:
-                text += "the with scratch() of a caller releases it: give the thread a &str"
+                text += "a caller's 'with scratch()' releases it; pass the thread an owned &str"
             warn(view(text), mem.fn.objs[h].pos, note, at, false)
     for h in released:
         if mem.fn.objs[h].sent != 0 and at != 0:

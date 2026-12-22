@@ -19,7 +19,7 @@ LIBCLANG = "/usr/lib/llvm-14/lib/libclang.so.1"
 
 RESERVED = set("""if elif else while for in reverse switch case break continue return assert defer with pass
 and or xor not is as try trust parallel iferror ifnull true false null inf nan ptr print eprint hash
-i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool bytes cstr wstr never str stdin stdout stderr""".split())
+i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool byte bytes cstr wstr never str stdin stdout stderr""".split())
 
 LIBC = re.compile(r"/(stdint|stddef|stdarg|stdbool|inttypes|sys/types|crtdefs|corecrt|_mingw|vadefs|limits|wchar|stdio|time|bits/[^/]*|uchar|signal|setjmp|ctype|string|stdlib|locale|types)\.h$|/lib/clang/|/bits/|/sys/_|/_types/|/machine/|/i386/|/arm/|/_bounds\.h$")
 
@@ -113,11 +113,11 @@ typedef struct _SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
                 (r"/vulkan/vulkan_win32\.h$", "vulkan-1", "@windows()", None),
                 (r"/vulkan/vulkan_metal\.h$", "vulkan", "@macos()", None),
             ],
-            external={"Display": "bytes", "Window": "u64", "VisualID": "u64", "xcb_connection_t": "bytes",
-                      "xcb_window_t": "u32", "xcb_visualid_t": "u32", "wl_display": "bytes", "wl_surface": "bytes",
-                      "HINSTANCE": "*bytes", "HWND": "*bytes", "HANDLE": "*bytes", "HMONITOR": "*bytes",
-                      "DWORD": "u32", "LPCWSTR": "wstr", "SECURITY_ATTRIBUTES": "bytes", "_SECURITY_ATTRIBUTES": "bytes",
-                      "CAMetalLayer": "bytes"},
+            external={"Display": "byte", "Window": "u64", "VisualID": "u64", "xcb_connection_t": "byte",
+                      "xcb_window_t": "u32", "xcb_visualid_t": "u32", "wl_display": "byte", "wl_surface": "byte",
+                      "HINSTANCE": "*byte", "HWND": "*byte", "HANDLE": "*byte", "HMONITOR": "*byte",
+                      "DWORD": "u32", "LPCWSTR": "wstr", "SECURITY_ATTRIBUTES": "byte", "_SECURITY_ATTRIBUTES": "byte",
+                      "CAMetalLayer": "byte"},
             exported=vulkan_exported(os.path.join(vulkan, "registry", "vk.xml")) if vulkan else set(),
         ),
         "win32": dict(
@@ -311,14 +311,14 @@ class Generator:
         if canon.kind in (K.FUNCTIONPROTO, K.FUNCTIONNOPROTO):
             return self.function_type(canon)
         if canon.kind == K.VOID:
-            return "*bytes"
+            return "*byte"
         if canon.kind in (K.CHAR_S, K.CHAR_U) and not self.is_named(pointee, ("BYTE", "UCHAR", "UINT8", "uint8_t")):
             return "cstr"
         if self.windows and self.is_named(pointee, ("wchar_t", "WCHAR", "OLECHAR")):
             return "wstr"
         inner = self.flag_type(pointee)
         if inner == "void":
-            return "*bytes"
+            return "*byte"
         return "*" + inner
 
     def is_named(self, t, names):
@@ -336,14 +336,14 @@ class Generator:
     def function_type(self, fn):
         K = self.ci.TypeKind
         if fn.kind == K.FUNCTIONNOPROTO:
-            return "*bytes"
+            return "*byte"
         if fn.is_function_variadic():
-            return "*bytes"
+            return "*byte"
         try:
             params = [self.flag_type(a) for a in fn.argument_types()]
             result = self.flag_type(fn.get_result())
         except Unsupported:
-            return "*bytes"
+            return "*byte"
         text = "extern func(" + ", ".join(params) + ")"
         if result != "void":
             text += " -> " + result

@@ -2,7 +2,6 @@
 func lex(file: i64) -> Fail?:
     code := comp.files[file].code
     base := comp.files[file].start
-    bytes := items(code)
     opens: &list[i64] = heap([])
     defer free(opens)
     scopes: &list[i64] = heap([])
@@ -25,13 +24,13 @@ func lex(file: i64) -> Fail?:
             newline = false
             start := at
             column := 0
-            while at < code.len and (bytes[at] == ' ' or bytes[at] == '\t'):
-                if bytes[at] == '\t':
+            while at < code.len and (code[at] == ' ' or code[at] == '\t'):
+                if code[at] == '\t':
                     column += 8 - column % 8
                 else:
                     column += 1
                 at += 1
-            if opens.len == 0 and at < code.len and bytes[at] != '\n' and bytes[at] != '\r' and bytes[at] != '#':
+            if opens.len == 0 and at < code.len and code[at] != '\n' and code[at] != '\r' and code[at] != '#':
                 width = at - start
                 while width < widths[-1] and column < columns[-1]:
                     widths.len -= 1
@@ -48,7 +47,7 @@ func lex(file: i64) -> Fail?:
                 append(comp.tokens, Token{Line, code[start:at], base + at, line})
         if at >= code.len:
             break
-        b := bytes[at]
+        b := code[at]
         start := at
         if b == '\n':
             newline = true
@@ -58,28 +57,28 @@ func lex(file: i64) -> Fail?:
             at += 1
         elif b == '\r':
             at += 1
-            if at >= code.len or bytes[at] != '\n':
+            if at >= code.len or code[at] != '\n':
                 return fail("stray \\r not followed by \\n; line endings must be \\n or \\r\\n", base + start)
         elif b == '#':
-            while at < code.len and bytes[at] != '\n':
+            while at < code.len and code[at] != '\n':
                 at += 1
         elif is_letter(b):
-            while at < code.len and (is_letter(bytes[at]) or is_digit(bytes[at])):
+            while at < code.len and (is_letter(code[at]) or is_digit(code[at])):
                 at += 1
             append(comp.tokens, Token{Name, code[start:at], base + start, line})
         elif b == '@' or b == '$':
             at += 1
-            if b == '$' and at < code.len and bytes[at] == '$':
+            if b == '$' and at < code.len and code[at] == '$':
                 at += 1
-            if at >= code.len or not is_letter(bytes[at]):
+            if at >= code.len or not is_letter(code[at]):
                 return fail("'" + code[start:at] + "' must be followed by a name", base + start)
-            while at < code.len and (is_letter(bytes[at]) or is_digit(bytes[at])):
+            while at < code.len and (is_letter(code[at]) or is_digit(code[at])):
                 at += 1
             rest := at
-            while rest < code.len and (bytes[rest] == ' ' or bytes[rest] == '\t' or bytes[rest] == '\r'):
+            while rest < code.len and (code[rest] == ' ' or code[rest] == '\t' or code[rest] == '\r'):
                 rest += 1
             marker := code[start:at] == "@trust" or code[start:at] == "@check"
-            if marker and (opens.len > 0 or rest < code.len and bytes[rest] != '\n' and bytes[rest] != '#'):
+            if marker and (opens.len > 0 or rest < code.len and code[rest] != '\n' and code[rest] != '#'):
                 what: &strview = " must appear at the end of a line or on its own line"
                 if opens.len > 0:
                     what = " applies to whole lines and cannot appear inside brackets"
@@ -98,12 +97,12 @@ func lex(file: i64) -> Fail?:
                 append(comp.tokens, Token{Generic, code[start:at], base + start, line})
         elif is_digit(b):
             kind: TokenKind = Int
-            if b == '0' and at + 1 < code.len and (bytes[at + 1] == 'x' or bytes[at + 1] == 'b'):
-                hex := bytes[at + 1] == 'x'
+            if b == '0' and at + 1 < code.len and (code[at + 1] == 'x' or code[at + 1] == 'b'):
+                hex := code[at + 1] == 'x'
                 at += 2
-                while at < code.len and (is_letter(bytes[at]) or is_digit(bytes[at])):
-                    c := bytes[at]
-                    if c == '_' and at > start + 2 and bytes[at - 1] != '_' and at + 1 < code.len and (is_letter(bytes[at + 1]) or is_digit(bytes[at + 1])):
+                while at < code.len and (is_letter(code[at]) or is_digit(code[at])):
+                    c := code[at]
+                    if c == '_' and at > start + 2 and code[at - 1] != '_' and at + 1 < code.len and (is_letter(code[at + 1]) or is_digit(code[at + 1])):
                         at += 1
                         continue
                     if hex and not is_hex(c):
@@ -115,46 +114,46 @@ func lex(file: i64) -> Fail?:
                     return fail("'" + code[start:at] + "' must be followed by digits", base + start)
             else:
                 exponent := false
-                element := start > 1 and bytes[start - 1] == '.' and bytes[start - 2] != '.' # t.0.1 reads element 1 of element 0
+                element := start > 1 and code[start - 1] == '.' and code[start - 2] != '.' # t.0.1 reads element 1 of element 0
                 while at < code.len:
-                    c := bytes[at]
-                    if is_digit(c) or c == '_' and is_digit(bytes[at - 1]) and at + 1 < code.len and is_digit(bytes[at + 1]):
+                    c := code[at]
+                    if is_digit(c) or c == '_' and is_digit(code[at - 1]) and at + 1 < code.len and is_digit(code[at + 1]):
                         at += 1
                     elif c == '.' and element:
                         break
-                    elif c == '.' and kind == Int and at + 1 < code.len and is_digit(bytes[at + 1]):
+                    elif c == '.' and kind == Int and at + 1 < code.len and is_digit(code[at + 1]):
                         kind = Float
                         at += 1
                     elif (c == 'e' or c == 'E') and not exponent:
                         exponent = true
                         kind = Float
                         at += 1
-                        if at < code.len and (bytes[at] == '+' or bytes[at] == '-'):
+                        if at < code.len and (code[at] == '+' or code[at] == '-'):
                             at += 1
-                        if at >= code.len or not is_digit(bytes[at]):
+                        if at >= code.len or not is_digit(code[at]):
                             return fail("missing digits in exponent of " + code[start:at], base + at)
-                    elif is_letter(c) or c == '.' and at + 1 < code.len and is_digit(bytes[at + 1]):
+                    elif is_letter(c) or c == '.' and at + 1 < code.len and is_digit(code[at + 1]):
                         return fail("invalid character '" + code[at:at + 1] + "' in number literal " + code[start:at + 1], base + at)
                     else:
                         break
             append(comp.tokens, Token{kind, code[start:at], base + start, line})
         elif b == '\'':
             at += 1
-            if at < code.len and bytes[at] == '\\':
+            if at < code.len and code[at] == '\\':
                 at = try escape_end(code, at, base)
-            if at + 1 < code.len and bytes[at] < ' ' and bytes[at + 1] == '\'':
+            if at + 1 < code.len and code[at] < ' ' and code[at + 1] == '\'':
                 return fail("raw control byte " + printable(code, at) + " is not allowed in a character literal; write it as an escape: '" + printable(code, at) + "'", base + start)
-            if at + 1 >= code.len or bytes[at] < ' ' or bytes[at] > '~' or bytes[at + 1] != '\'':
+            if at + 1 >= code.len or code[at] < ' ' or code[at] > '~' or code[at + 1] != '\'':
                 return fail("character literal must contain exactly one ASCII character or escape, like 'a'", base + start)
             at += 2
             append(comp.tokens, Token{Int, code[start:at], base + start, line})
         elif b == '"':
             first := line
             at += 1
-            while at < code.len and bytes[at] != '"':
-                if bytes[at] == '\n':
+            while at < code.len and code[at] != '"':
+                if code[at] == '\n':
                     line += 1
-                elif bytes[at] == '\\':
+                elif code[at] == '\\':
                     at = try escape_end(code, at, base)
                 at += 1
             if at >= code.len:
@@ -162,7 +161,7 @@ func lex(file: i64) -> Fail?:
             at += 1
             append(comp.tokens, Token{Str, code[start:at], base + start, first})
         elif b == '[' and comp.tokens[-1].text == "operator" and (starts_with(code[start:], "[](") or starts_with(code[start:], "[]=(") or starts_with(code[start:], "[:](")):
-            while bytes[at] != '(':
+            while code[at] != '(':
                 at += 1
             append(comp.tokens, Token{Symbol, code[start:at], base + start, line})
         else:
@@ -172,7 +171,7 @@ func lex(file: i64) -> Fail?:
             switch pair:
             case "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "->", ":=", "..", ".*", "<<", ">>", "||":
                 at += 2
-                if pair == ".." and at < code.len and bytes[at] == '=':
+                if pair == ".." and at < code.len and code[at] == '=':
                     at += 1
             case "&&":
                 return fail("'&&' is not an operator; use 'and'", base + start)
@@ -193,7 +192,7 @@ func lex(file: i64) -> Fail?:
                     return fail("unmatched closing '" + code[start:at] + "'", base + start)
                 opener := opens[-1]
                 opens.len -= 1
-                if b == ')' and bytes[opener] != '(' or b == ']' and bytes[opener] != '[' or b == '}' and bytes[opener] != '{':
+                if b == ')' and code[opener] != '(' or b == ']' and code[opener] != '[' or b == '}' and code[opener] != '{':
                     return fail("mismatched closing '" + code[start:at] + "'; expected to close '" + code[opener:opener + 1] + "'", base + start)
     if opens.len > 0:
         return fail("unclosed bracket; reached end of file before closing it", base + opens[-1])
@@ -205,33 +204,32 @@ func lex(file: i64) -> Fail?:
         comp.trusted[k].to = base + code.len
     return null
 
-func is_letter(b: u8) -> bool:
+func is_letter(b: byte) -> bool:
     return b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
 
-func is_digit(b: u8) -> bool:
+func is_digit(b: byte) -> bool:
     return b >= '0' and b <= '9'
 
-func is_hex(b: u8) -> bool:
+func is_hex(b: byte) -> bool:
     return is_digit(b) or b >= 'a' and b <= 'f' or b >= 'A' and b <= 'F'
 
 func escape_end(code: &strview, slash: i64, base: i64) -> i64|Fail:
-    bytes := items(code)
     last := slash + 1
     if last >= code.len:
         return slash
-    b := bytes[last]
+    b := code[last]
     if b == '\n' or b == '\r':
         return fail("'\\' cannot continue a line; text literals preserve line breaks directly", base + slash)
     if b == 'x':
         last += 2
-        if last >= code.len or not is_hex(bytes[last - 1]) or not is_hex(bytes[last]):
+        if last >= code.len or not is_hex(code[last - 1]) or not is_hex(code[last]):
             return fail("\\x escape requires two hexadecimal digits, like \\x41", base + slash)
     elif not (b == 'n' or b == 't' or b == 'r' or b == '0' or b == 'e' or b == '\\' or b == '"' or b == '\''):
         return fail("unknown escape sequence '\\" + printable(code, last) + "'; valid escapes are \\n, \\t, \\r, \\0, \\e, \\\\, \\\", \\', and \\xNN", base + slash)
     return last
 
 func printable(code: &strview, at: i64) -> &strview:
-    b := items(code)[at]
+    b := code[at]
     if b >= ' ' and b <= '~':
         return code[at:at + 1]
     for c in code[at:]:
@@ -247,5 +245,4 @@ func printable(code: &strview, at: i64) -> &strview:
         return "\\0"
     case '\e':
         return "\\e"
-    digits: &strview = "0123456789abcdef"
-    return "\\x" + digits[b >> 4:(b >> 4) + 1] + digits[b and 15:(b and 15) + 1]
+    return "\\" + ("" + hex(b, 2))[1:]

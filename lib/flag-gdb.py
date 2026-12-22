@@ -42,7 +42,7 @@ def printer(value):
     name = value.type.strip_typedefs().tag or ""
     if name in ("&str", "&strview"):
         return Text(value)
-    if name.startswith(("&list[", "&listview[")):
+    if name.startswith(("&list[", "&listslice[", "&listview[")):
         return Items(value)
 
 

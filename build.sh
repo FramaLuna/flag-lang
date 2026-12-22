@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-version=0.7.0
+version=0.8.0
 cc=${CC:-cc}
 mkdir -p build/embed
 case $(uname -m) in aarch64|arm64) machine=arm64 ;; riscv64) machine=riscv64 ;; *) machine=x86_64 ;; esac
@@ -103,7 +103,7 @@ if [ "${1:-}" = cross ]; then
             tests/*)
                 files=tests/$name.flg
                 [ -d "tests/$name" ] && files=tests/$name
-                [ -f "tests/$name.args" ] && flags=$(cat "tests/$name.args")
+                [ -f "tests/$name.args" ] && flags=$(head -n 1 "tests/$name.args")
                 [ -f "tests/$name.env" ] && continue
                 ;;
             esac

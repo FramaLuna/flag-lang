@@ -1,0 +1,51 @@
+use sound
+
+PCM = "\x01\0"
+FLOAT = "\x03\0"
+SUBFORMAT = "\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+
+func main():
+    show("8 bits", PCM, 1, 8, "\x00\x01\x40\x80\xc0\xff")
+    show("16 bits", PCM, 2, 16, "\x00\x80\x01\x80\xff\xff\x00\x00\x01\x00\xff\x7f")
+    show("24 bits", PCM, 1, 24, "\x00\x00\x80\xff\xff\xff\x01\x00\x00\xff\xff\x7f")
+    show("20 bits in 3 bytes", PCM, 1, 20, "\x00\x00\x80\xf0\xff\x7f")
+    show("32 bits", PCM, 1, 32, "\x00\x00\x00\x80\x01\x00\x00\x00\xff\xff\xff\x7f")
+    show("32 bit float", FLOAT, 2, 32, "\x00\x00\x80\x3f\x00\x00\x00\xbf\xcd\xcc\xcc\x3d\x00\x00\x00\x40")
+    show("64 bit float", FLOAT, 1, 64, "\x9a\x99\x99\x99\x99\x99\xb9\x3f\x00\x00\x00\x00\x00\x00\xe0\xbf")
+    show("A-law", "\x06\0", 1, 8, "\x55\xd5\x2a\xaa\x00\x80\x7f\xff")
+    show("mu-law", "\x07\0", 1, 8, "\x00\x80\x7f\xff\x0f\x8f\x3c\xc3")
+    show("extensible", "\xfe\xff", 1, 24, "\x00\x00\x40\x00\x00\xc0", extra = "\x16\0\x18\0\x04\0\0\0\x01\0" + SUBFORMAT)
+    show("a frame cut", PCM, 2, 16, "\x00\x40\x00\xc0\x00\x40")
+    show("other chunks", PCM, 1, 16, "\x00\x40", before = "LIST\x03\0\0\0abc\0")
+    streamed := wav(PCM, 1, 16, "\x00\x40\x00\xc0", "", "")
+    defer free(streamed)
+    for k in 0..4:
+        streamed[streamed.len - 8 + k] = 0xff
+    print_sound("a length not known", streamed)
+
+func wav(format: &strview, channels: i64, bits: i64, body: &strview, extra: &strview, before: &strview) -> &str:
+    stride := channels * ((bits + 7) / 8)
+    out: &str = heap("RIFF\0\0\0\0WAVEfmt ")
+    out += word(16 + extra.len) + format + "" + word(channels)[0:2] + word(8000) + word(8000 * stride) + word(stride)[0:2] + word(bits)[0:2]
+    out += extra + before + "data" + word(body.len) + body
+    return out
+
+func word(n: i64) -> &strview:
+    out: &str = heap("")
+    defer free(out)
+    for k in 0..4:
+        add_byte(out, byte(n >> 8 * k))
+    return tmp(out)
+
+func show(name: &strview, format: &strview, channels: i64, bits: i64, body: &strview, extra: &strview = "", before: &strview = ""):
+    data := wav(format, channels, bits, body, extra, before)
+    defer free(data)
+    print_sound(name, data)
+
+func print_sound(name: &strview, data: &bytesview):
+    s := decode_wav(data)
+    if s is SoundError:
+        print(name, ": ", s)
+        return
+    defer free(s)
+    print(name, ": ", s.channels, " at ", s.rate, " Hz ", s.samples)
