@@ -459,7 +459,7 @@ When passing a call argument, a value converts implicitly only in these cases:
 
 1. Identical type.
 2. **Lossless integer widening**: to a larger integer of the same sign, or from unsigned to a larger signed type (`u32` -> `i64`).
-3. **Owner to slice or view**: `&str` -> `&strview`, `&list[T]` -> `&listslice[T]` or `&listview[T]`.
+3. **Owner to slice or view**: `&str` -> `&strview`, `&list[T]` -> `&listslice[T]` or `&listview[T]`. A fat pointer of your own converts only through an `operator =` (item 11), whatever its fields are.
 4. **Array pointer to slice or view**: `*array[T, N]` -> `&listslice[T]` or `&listview[T]` (or `&strview` when `T` is `byte`), keeping the pointer and setting `len = N`. Owners (`&list`) never accept `*array` implicitly (see [Fat pointers](#fat-pointers)).
 5. **Empty array literal `[]`**: converts to an empty view or to any zero-initialized `array[T, N]` (`a: array[i64, 3] = []` is `[0, 0, 0]`). Standalone `[]` and `{}` have no type (`x := []` is an error). A generic parameter `$T` may bind to `emptyarray`, but no composite type other than a pointer may be built from it: `cannot construct a type from emptyarray; an empty literal needs an explicit type first`.
 6. **Empty owners of `never`**: `&list[never]` and `&map[never, never]` (returned by `heap([])`, `heap({})`, `arena(a, [])`, `arena(a, {})`) convert to any `&list[T]` or `&map[K, V]`. Standalone they have no type (`x := heap([])` fails with `cannot infer type of x from an empty literal; specify its type explicitly: x: &list[i32]`), and they do not bind a generic `$T`.
@@ -893,9 +893,10 @@ Integer indexing and `for` iteration on arrays, lists, slices, views, and text c
 
 Expressions evaluate strictly **left to right**: binary operands (even across precedence, as in `a - b * c`), container before index, callee before arguments, map literal keys and values, user-defined binary operators, call arguments in written order (named or positional) followed by defaults in declaration order, and struct/array literal fields and elements in written order.
 
-There are two exceptions:
+There are three exceptions:
 1. **Assignments** evaluate the right-hand side before resolving the left-hand target.
 2. **`a if c else b`** evaluates `c` first, then only the chosen branch.
+3. **`x[i]` and `x[a:b]`** read the address and the length of a variable `x` after `i`, `a`, and `b`, so an index that grows the list indexes the grown one.
 
 Each subexpression reads its storage in turn. If a later call modifies the same variable, the earlier read already captured the prior value (loaded for numbers, copied for aggregates when followed by a call): with `x = 1` and `bump` adding `10` through a pointer and returning `11`, `x + bump(ptr(x))` is `1 + 11`, `pick(x, bump(ptr(x)))` passes `1` and `11`, and `[x, bump(ptr(x))]` is `[1, 11]`.
 
@@ -954,6 +955,7 @@ values[i:i + 4] = v * k + 1.0
 
 - Both loads and stores check slice length at runtime and panic on mismatch: `flag: simd with 4 lanes requires a slice of length 4, got 5`.
 - Lane and slice element types must match (`cannot store simd[f32, 4] into a slice of i32; lane and element types must match`), and no non-`simd` value may be assigned to a slice (`slices are views and cannot be assigned directly (except from a matching simd); assign elements individually`).
+- A view or a constant is not written this way either: `cannot store simd[f32, 4] into &listview[f32] because it is read-only; take a &listslice to change its elements`.
 - Unchecked transfers can cast an element pointer: `chunk := ptr(values[i]) as *simd[f32, 4]`, `chunk.* = chunk.* * k`.
 
 ### Operators on lanes
@@ -1010,7 +1012,7 @@ On `x86_64` (SSE up to SSE4.2 / `x86-64-v2`), `arm64` (NEON), and WebAssembly (S
 
 ### Everything else
 
-`for x in value` calls `operator for(value)` once (or `operator reverse(value)` with `reverse`), stores the iterator state, and calls `operator next(ptr(state))` each iteration until it returns the built-in void type `IterationEnd` (allowing elements to be `null` or any union). For lists, slices, views, and text those operators are in `core`, and take the address and the length once, before the loop. Over an array the compiler generates the loop.
+`for x in value` calls `operator for(value)` once (or `operator reverse(value)` with `reverse`), stores the iterator state, and calls `operator next(ptr(state))` each iteration until it returns the built-in void type `IterationEnd` (allowing elements to be `null` or any union). An element cannot be `IterationEnd` itself: `list cannot hold i64|IterationEnd because IterationEnd only says that a 'for' ended; use null or an empty type of yours`. For lists, slices, views, and text those operators are in `core`, and take the address and the length once, before the loop. Over an array the compiler generates the loop.
 
 `for i, x in ...` adds a read-only `i64` counter:
 

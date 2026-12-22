@@ -1616,6 +1616,8 @@ func skip_copies():
                 off := 0
                 _ = alias(base, first + shift, size, i.arg[1], 1, ptr(off))
                 stale := changes(from >> 32, from and 0xffff_ffff, i.arg[0], off, size)
+                if k < fn.blocks[b].ins.len and fn.blocks[b].ins[k].op == Oblit: # it writes some of what it has yet to read, when its sides overlap
+                    stale = stale or changes(b, k, i.arg[0], off, size)
                 for s in copying.crossed:
                     for j in s.from..s.to:
                         stale = stale or changes(s.block, j, i.arg[0], off, size)
@@ -2112,7 +2114,8 @@ func zero_after_branch(bif: i64, s0: i64, snon0: i64, r: Ref, cls: i64):
             if fn.phis[u.at].to != EMPTY:
                 k = i64(fn.phis[u.at].cls)
         case ByExit:
-            k = Int32
+            j := fn.blocks[fn.order[u.block]].exit.type
+            k = Int64 if j == Jreturni64 or j == Jreturnaggregate else Int32
         # an i64 temp can be compared as an i32, the use must not read its high bits
         if (k == Unknown or k == cls) and only_through(bif, s0, snon0, fn.order[u.block]):
             replace_use(u, r, ZERO)

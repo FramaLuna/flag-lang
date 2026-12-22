@@ -1221,26 +1221,27 @@ func type_expr() -> Fail?:
             if peek("["):
                 comp.pos += 1
                 while true:
-                    counts := here().kind == Int # arithmetic outside the brackets of a type is a count
+                    counts := here().kind == Int or here().kind == Builtin or here().text == "not" # an operation outside the brackets of a type is a count
                     i := comp.pos
                     depth := 0
                     inner := 0
                     while comp.tokens[i].kind != Line and (depth > 0 or comp.tokens[i].text != "," and comp.tokens[i].text != "]"):
                         switch comp.tokens[i].text:
                         case "(", "[":
+                            counts = counts or inner == 0 and comp.tokens[i].text == "(" and i > comp.pos and comp.tokens[i - 1].kind == Name
                             depth += 1
                             inner += i64(comp.tokens[i].text == "[")
                         case ")", "]":
                             depth -= 1
                             inner -= i64(comp.tokens[i].text == "]")
-                        case "+", "-", "/", "%", "<<", ">>":
+                        case "+", "-", "/", "%", "<<", ">>", "and", "or", "xor":
                             counts = counts or inner == 0
                         case "*":
                             k := comp.tokens[i - 1].kind
                             counts = counts or inner == 0 and (k == Int or k == Name or k == Generic or comp.tokens[i - 1].text == ")")
                         i += 1
                     if counts:
-                        try expr(8)
+                        try expr(1)
                     else:
                         try type_expr()
                     if not peek(","):

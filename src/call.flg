@@ -357,17 +357,20 @@ func returned(name: &strview, args: &listview[Value], at: i64) -> i64|Fail:
     close_frame(saved)
     return ret
 
-# whether the overload of name that takes args gives the place of an element: a pointer that its result says, not a $T that is one
-func in_place(name: &strview, args: &listview[Value], at: i64) -> bool|Fail:
+# whether the overload of name that takes args gives the place of an element, given: a pointer that its result says, not a $T that is one
+func in_place(name: &strview, args: &listview[Value], given: i64, at: i64) -> bool|Fail:
+    if comp.types[given].kind != Ptr:
+        return false
     names: &list[&strview] = heap([])
     best := try choose(name, "", args, names, at)
     if best == 0:
         return false
     f := comp.syms[best].node
-    c := kid(f, params(f))
-    if comp.nodes[c].kind == TUnion:
-        c += 1
-    return comp.nodes[c].kind == TUnary and text(c) == "*"
+    result := kid(f, params(f))
+    for c in result..node_end(result):
+        if comp.nodes[c].kind == TUnary and text(c) == "*":
+            return true
+    return false
 
 # the turns of the arguments start at comp.turns[turns], to read them in their turn
 func call(name: &strview, module: &strview, args: &list[Value], names: &list[&strview], turns: i64, at: i64, threaded: bool) -> Value|Fail:
@@ -1520,10 +1523,13 @@ func expand(n: i64, alias: i64, given: i64) -> i64:
     comp.nodes[made].size = comp.nodes.len - made
     return made
 
+# whether from starts with the fields of to: an owner of core and its slice or view, or two of the same type
 func prefix(from: i64, to: i64) -> bool:
     a := comp.types[from]
     b := comp.types[to]
-    if a.kind != Fat or b.kind != Fat or from == to or b.count > a.count or b.count == a.count and a.decl != b.decl or type_params(a.decl) != type_params(b.decl):
+    if a.kind != Fat or b.kind != Fat or from == to or type_params(a.decl) != type_params(b.decl):
+        return false
+    if a.decl != b.decl and (b.count >= a.count or file_of(comp.tokens[comp.nodes[a.decl].tok].at) != 0):
         return false
     for i in 0..type_params(a.decl):
         if comp.items[a.args + i].type != NEVER and (comp.items[a.args + i].type != comp.items[b.args + i].type or comp.items[a.args + i].n != comp.items[b.args + i].n):
@@ -1541,20 +1547,28 @@ func passes(from: i64, to: i64) -> bool:
     defer comp.passing = false
     return offers("=", ptr([Value{type = to, mem = true, place = true}, Value{type = from}]), comp.at) iferror false
 
-# the union that an operator = makes of v, which holds t and else only errors or null, or VOID
-func hoped(v: Value, t: i64, at: i64) -> i64|Fail:
+# the union that an operator = makes of v, which holds t and else only errors or null, or VOID: one with what handler removes, if any has it
+func hoped(v: Value, t: i64, handler: &strview, at: i64) -> i64|Fail:
+    found := VOID
     s := first_sym("=") if t != VOID and comp.types[v.type].kind != Union else 0
     while s != 0:
-        to := kid(comp.syms[s].node, 0) + 1
-        if callable(s, "", ptr([v]), at) and not generic(to):
-            given := try resolve(to)
-            known := given != t and within(t, given)
-            for m in members(given):
-                known = known and (m == NULL or comp.types[m].error or contains(members(t), m))
-            if known and try offers("=", ptr([Value{type = given, mem = true, place = true}, v]), at):
-                return given
+        f := comp.syms[s].node
+        given := VOID
+        saved := open_frame()
+        if callable(s, "", ptr([v]), at) and try match(kid(f, 1) + 1, v) >= 0 and unbound(kid(f, 0) + 1) == 0:
+            given = try resolve(kid(f, 0) + 1)
+        close_frame(saved)
+        known := given != t and within(t, given)
+        handled := false
+        for m in members(given):
+            known = known and (m == NULL or comp.types[m].error or contains(members(t), m))
+            handled = handled or m == NULL and handler == "ifnull" or comp.types[m].error and handler != "ifnull"
+        if known and (found == VOID or handled) and try offers("=", ptr([Value{type = given, mem = true, place = true}, v]), at):
+            found = given
+            if handled:
+                return found
         s = comp.syms[s].next
-    return VOID
+    return found
 
 func arg_fits(n: i64, t: i64, value: i64) -> bool|Fail:
     if t != VOID:
@@ -1756,7 +1770,7 @@ func convert(v: Value, to: i64, dest: Arg, at: i64) -> Value|Fail:
             whole := comp.items[target.args + i].type
             if part != whole and comp.types[whole].kind == Union and comp.types[whole].decl != 0 and within(part, whole):
                 return fail("cannot assign " + from.name + " to " + target.name + "; type arguments do not widen implicitly (for a literal of variants, type the first element: [" + text(comp.types[whole].decl) + "(" + comp.types[members(part)[0]].name + "), ...])", at)
-    given := try hoped(v, to, at)
+    given := try hoped(v, to, "", at)
     if given != VOID:
         ways := "'trust' or 'ifnull'" if contains(members(given), NULL) else "'try', 'trust' or 'iferror'"
         return fail("cannot assign " + from.name + " to " + target.name + " because it converts to " + comp.types[given].name + "; handle that with " + ways, at)

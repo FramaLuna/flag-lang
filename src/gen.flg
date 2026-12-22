@@ -168,6 +168,12 @@ func gen_program(check: bool, testing: bool) -> Fail?:
         f := held.node
         name := text(f)
         if comp.nodes[f].kind == Func and params(f) > 0 and (name == "[]" or name == "for" or name == "reverse" or name == "wait"):
+            taken := kid(f, 0) + 1
+            while comp.nodes[taken].kind == TUnary:
+                taken += 1
+            own := try find_type(text(taken), comp.nodes[taken].module, at_of(taken)) if comp.nodes[taken].kind == TName else 0
+            if own != 0 and comp.nodes[comp.syms[own].node].kind == Struct and file_of(at_of(comp.syms[own].node)) != 0:
+                continue
             saved := open_frame()
             for i in kid(f, 0)..kid(f, params(f)):
                 t := comp.tokens[comp.nodes[i].tok]
@@ -1693,7 +1699,6 @@ func iterate(n: i64) -> Fail?:
             store(t, Value{type = t, at = op(Int64, Oadd, load(Value{type = t, at = count, mem = true}).at, int_arg(1))}, count)
         args.len = 0
         append(args, Value{type = pointer(walker.type), at = slot})
-        inside := try in_place("operator next", args, tok.at) # the variable is the element, where it is
         got := try invoke("operator next", args, tok.at)
         rest: &list[i64] = heap([])
         for m in members(got.type):
@@ -1702,6 +1707,7 @@ func iterate(n: i64) -> Fail?:
         if comp.types[got.type].kind != Union or rest.len == members(got.type).len:
             return fail("'operator next' on " + comp.types[walker.type].name + " must return a union with IterationEnd, got " + comp.types[got.type].name, tok.at)
         item := try union_of(rest, Union, tok.at)
+        inside := try in_place("operator next", args, item, tok.at) # the variable is the element, where it is
         branch(op(Int32, Oeqi32, tag(got), tag_of(ITERATIONEND)), l_exit, l_body)
         open_block(l_body)
         place := payload(got.at, item)
@@ -2445,7 +2451,7 @@ func operation(n: i64, want: i64) -> Value|Fail:
             if not try offers("not", operand, tok.at):
                 return fail("'not' requires bool, an integer, a simd mask/integer, or a type with 'operator not', got " + t.name, tok.at)
             return invoke("not", operand, tok.at)
-        given := try hoped(v, want, tok.at)
+        given := try hoped(v, want, o, tok.at)
         if given != VOID:
             v = try convert(v, given, Arg{}, tok.at)
         if comp.types[v.type].kind != Union:
@@ -2536,7 +2542,7 @@ func operation(n: i64, want: i64) -> Value|Fail:
             append(chain, c)
             c += 1
         v := try value(c, want)
-        given := try hoped(v, want, at_of(c))
+        given := try hoped(v, want, text(chain[-1]), at_of(c))
         if given != VOID:
             v = try convert(v, given, Arg{}, at_of(c))
         for k in reverse chain:
@@ -3038,6 +3044,8 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
             v = ahead(try value(node_end(n), VOID), first, middle)
         if comp.types[v.type].kind != Simd or not sequence(slice.type):
             return fail("slices are views and cannot be assigned directly (except from a matching simd); assign elements individually", tok.at)
+        if starts_with(comp.types[slice.type].name, "&listview["):
+            return fail("cannot store " + comp.types[v.type].name + " into " + comp.types[slice.type].name + " because it is read-only; take a &listslice to change its elements", tok.at)
         lanes := comp.types[v.type]
         if lanes.elem != element(slice.type):
             return fail("cannot store " + lanes.name + " into a slice of " + comp.types[element(slice.type)].name + "; lane and element types must match", tok.at)
@@ -3135,6 +3143,7 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
             high := kid(n, 2)
             ends := [index, none]
             if comp.nodes[high].kind != Block:
+                ends[0] = load(index)
                 ends[1] = try value(high, VOID)
             whole := index.lit and index.n == 0 and (comp.nodes[high].kind == Block or comp.nodes[high].kind == Field and text(high) == "len" and code_of(high + 1) == code_of(kid(n, 0)) or array and ends[1].lit and not ends[1].neg and ends[1].n == u64(comp.types[t].count))
             if whole and (array or owner(t)):
@@ -3175,7 +3184,7 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
             index = Value{type = I64, at = op(Int64, Oadd, load(Value{type = field.type, at = offset(addr, field.n), mem = true}).at, index.at)}
         append(args, index)
         read := try returned("[]", args, tok.at)
-        inside := try in_place("[]", args, tok.at)
+        inside := try in_place("[]", args, read, tok.at)
         under := comp.target
         while under < n and (comp.nodes[under].kind == Field or comp.nodes[under].kind == Index):
             under += 1
