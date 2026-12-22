@@ -89,11 +89,7 @@ priv type Face:
     ascent: f64
     descent: f64
     gap: f64
-    pages: &list[i32] = heap([]) # textures of the atlas, the last one filling
     glyphs: &map[u32, Placed] = heap({})
-    shelf_x: i32
-    shelf_y: i32
-    shelf_height: i32
 
 # a glyph in the atlas
 priv type Placed:
@@ -120,6 +116,7 @@ priv type State:
     target: i32 # the texture drawn into, or -1 for the screen
     target_width: i32
     target_height: i32
+    fresh: bool # the frame has drawn nothing, so it has not started on the GPU
     drawing: bool
     passing: bool
     clearing: bool # the pass on the screen that opens next clears to clear_color
@@ -127,6 +124,10 @@ priv type State:
     clips: &list[Clip] = heap([])
     camera: Camera?
     fonts: &list[Face] = heap([])
+    pages: &list[i32] = heap([]) # textures of the atlas, the last one filling, shelf after shelf
+    shelf_x: i32
+    shelf_y: i32
+    shelf_height: i32
     defaults: &list[(f64, i32)] = heap([]) # the size of each default font and its slot
     keys: &list[Key] = heap([])
     pressed: &list[Key] = heap([])
@@ -173,12 +174,12 @@ func close_gpu_screen(s: GpuScreen):
         finish(st)
     for f in st.fonts:
         fonts.free(f.font)
-        free(f.pages)
         free(f.glyphs)
     gpu_close(ptr(st.gpu))
     free(st.vertices)
     free(st.clips)
     free(st.fonts)
+    free(st.pages)
     free(st.defaults)
     free(st.keys)
     free(st.pressed)
@@ -192,10 +193,11 @@ func close_gpu_screen(s: GpuScreen):
     free(st.used)
     free(st)
 
-# shows the frame drawn, reads what happened, and starts the next one; false once the window is closed
+# shows the frame drawn, reads what happened, and starts the next one; false once the window is closed. With wait it
+# sleeps until something happens, and after a frame that drew nothing the window keeps what it showed
 func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
     st := s.state
-    if st.drawing:
+    if st.drawing or not wait and begin(st):
         finish(st)
     if limit > 0.0:
         st.due += 1.0 / limit
@@ -232,12 +234,12 @@ func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
         if e == null:
             break
         take(st, e)
+    st.fresh = not st.closed
     if st.closed:
         return false
     now := clock()
     st.delta = now - st.last
     st.last = now
-    st.drawing = gpu_begin(ptr(st.gpu))
     st.passing = false
     st.target = -1
     st.target_width = st.width
@@ -299,6 +301,13 @@ priv func take(st: *State, e: Event):
             clear(st.buttons)
     case Woken:
         pass
+
+# starts the frame on the GPU, the first time it draws; false while the window shows nothing, minimized
+priv func begin(st: *State) -> bool:
+    if st.fresh:
+        st.fresh = false
+        st.drawing = gpu_begin(ptr(st.gpu))
+    return st.drawing
 
 priv func finish(st: *State):
     settle(st)
@@ -399,9 +408,9 @@ func distance(p: Point, r: Rect) -> f64:
 
 # ---------- the batch ----------
 
-# gets the vertices ready for a texture; false while the window shows nothing, minimized
+# gets the vertices ready for a texture; false when there is nothing to draw on
 priv func batch(st: *State, texture: i32) -> bool:
-    if not st.drawing:
+    if not begin(st):
         return false
     if texture != st.texture:
         flush(st)
@@ -454,8 +463,9 @@ priv func corner(st: *State, x: f64, y: f64, u: f64, v: f64, color: u32):
     px, py := placed(st, x, y)
     append(st.vertices, Vertex{px, py, f32(u), f32(v), color, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0})
 
-# a rounded rectangle centered at x, y, turned by angle (radians); the quad around it leaves room for the soft edge
-priv func shape(st: *State, x: f64, y: f64, half_width: f64, half_height: f64, angle: f64, radius: f64, border: f64, soft: f64, color: Color):
+# a rounded rectangle centered at x, y, turned by angle (radians); the quad around it leaves room for the soft edge, and
+# its corners after the last color share it
+priv func shape(st: *State, x: f64, y: f64, half_width: f64, half_height: f64, angle: f64, radius: f64, border: f64, soft: f64, colors: &listview[Color]):
     if not batch(st, st.white):
         return
     zoom := 0.5 / half_pixel(st) # the shader measures in pixels of the target
@@ -464,17 +474,17 @@ priv func shape(st: *State, x: f64, y: f64, half_width: f64, half_height: f64, a
     h := half_height + pad
     ax := cos(angle)
     ay := sin(angle)
-    c := packed(color)
     r := f32(min(radius, min(half_width, half_height)) * zoom)
-    for corner in [{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}]:
+    for corner in [{-1.0, -1.0, 0}, {1.0, -1.0, 1}, {1.0, 1.0, 2}, {-1.0, -1.0, 0}, {1.0, 1.0, 2}, {-1.0, 1.0, 3}]:
         lx := corner.0 * w
         ly := corner.1 * h
         px, py := placed(st, x + lx * ax - ly * ay, y + lx * ay + ly * ax)
+        c := packed(colors[min(corner.2, colors.len - 1)])
         append(st.vertices, Vertex{px, py, 0.0, 0.0, c, f32(lx * zoom), f32(ly * zoom), f32(half_width * zoom), f32(half_height * zoom), r, f32(border * zoom), f32(soft * zoom)})
 
 func clear(s: GpuScreen, color: Color):
     st := s.state
-    if st.drawing and not st.passing and st.target < 0:
+    if begin(st) and not st.passing and st.target < 0:
         st.clearing = true
         st.clear_color = color
         return
@@ -487,7 +497,7 @@ func clear(s: GpuScreen, color: Color):
 func fill_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, color: Color, rotation: f64 = 0.0, around: Point? = null):
     angle := rotation * PI / 180.0
     cx, cy := turned(x + width / 2.0, y + height / 2.0, angle, around)
-    shape(s.state, cx, cy, width / 2.0, height / 2.0, angle, 0.0, 0.0, 0.0, color)
+    shape(s.state, cx, cy, width / 2.0, height / 2.0, angle, 0.0, 0.0, 0.0, ptr([color]))
 
 # where the center of a rectangle goes as it turns
 priv func turned(x: f64, y: f64, angle: f64, around: Point?) -> (f64, f64):
@@ -499,30 +509,30 @@ priv func turned(x: f64, y: f64, angle: f64, around: Point?) -> (f64, f64):
 
 # a frame of that thickness inside the rectangle
 func stroke_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, thickness: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, 0.0, thickness, 0.0, color)
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, 0.0, thickness, 0.0, ptr([color]))
 
 func fill_round_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, 0.0, color)
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, 0.0, ptr([color]))
 
 func stroke_round_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, thickness: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, thickness, 0.0, color)
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, thickness, 0.0, ptr([color]))
 
 # the blurred shadow of a rounded rectangle; blur is how far it fades, in pixels
 func shadow(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, blur: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, blur, color)
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, blur, ptr([color]))
 
 func fill_circle(s: GpuScreen, x: f64, y: f64, radius: f64, color: Color):
-    shape(s.state, x, y, radius, radius, 0.0, radius, 0.0, 0.0, color)
+    shape(s.state, x, y, radius, radius, 0.0, radius, 0.0, 0.0, ptr([color]))
 
 func stroke_circle(s: GpuScreen, x: f64, y: f64, radius: f64, thickness: f64, color: Color):
-    shape(s.state, x, y, radius, radius, 0.0, radius, thickness, 0.0, color)
+    shape(s.state, x, y, radius, radius, 0.0, radius, thickness, 0.0, ptr([color]))
 
 # a line with round ends
 func line(s: GpuScreen, x1: f64, y1: f64, x2: f64, y2: f64, thickness: f64, color: Color):
     dx := x2 - x1
     dy := y2 - y1
     half := thickness / 2.0
-    shape(s.state, (x1 + x2) / 2.0, (y1 + y2) / 2.0, sqrt(dx * dx + dy * dy) / 2.0 + half, half, atan2(dy, dx), half, 0.0, 0.0, color)
+    shape(s.state, (x1 + x2) / 2.0, (y1 + y2) / 2.0, sqrt(dx * dx + dy * dy) / 2.0 + half, half, atan2(dy, dx), half, 0.0, 0.0, ptr([color]))
 
 func fill_triangle(s: GpuScreen, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, color: Color):
     polygon(s.state, ptr([Point{x1, y1}, Point{x2, y2}, Point{x3, y3}]), ptr([color]))
@@ -534,6 +544,9 @@ func fill_polygon(s: GpuScreen, points: &listview[Point], color: Color):
 # a rectangle whose color goes from each corner to the others
 func gradient_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color):
     polygon(s.state, ptr([Point{x, y}, Point{x + width, y}, Point{x + width, y + height}, Point{x, y + height}]), ptr([top_left, top_right, bottom_right, bottom_left]))
+
+func gradient_round_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color):
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, 0.0, ptr([top_left, top_right, bottom_right, bottom_left]))
 
 # half a pixel of the target, seen through the camera
 priv func half_pixel(st: *State) -> f64:
@@ -839,16 +852,16 @@ priv func glyph(st: *State, f: *Face, code: u32) -> Placed:
     g := render_glyph(f.font, index, f.scale, ptr(coverage))
     if max(g.width, g.height) >= PAGE: # it would not fit, so it only moves the pen
         g = fonts.Glyph{advance = g.advance}
-    if f.shelf_x + g.width + 1 > PAGE: # the next shelf, under this one
-        f.shelf_x = 0
-        f.shelf_y += f.shelf_height + 1
-        f.shelf_height = 0
-    if f.pages.len == 0 or f.shelf_y + g.height + 1 > PAGE:
-        append(f.pages, gpu_texture(ptr(st.gpu), PAGE, PAGE, 0 as *u8, [], false, true))
-        f.shelf_x = 0
-        f.shelf_y = 0
-        f.shelf_height = 0
-    placed := Placed{f.pages[-1], f.shelf_x, f.shelf_y, g.width, g.height, g.left, g.top, f64(g.advance), index}
+    if st.shelf_x + g.width + 1 > PAGE: # the next shelf, under this one
+        st.shelf_x = 0
+        st.shelf_y += st.shelf_height + 1
+        st.shelf_height = 0
+    if st.pages.len == 0 or st.shelf_y + g.height + 1 > PAGE:
+        append(st.pages, gpu_texture(ptr(st.gpu), PAGE, PAGE, 0 as *u8, [], false, true))
+        st.shelf_x = 0
+        st.shelf_y = 0
+        st.shelf_height = 0
+    placed := Placed{st.pages[-1], st.shelf_x, st.shelf_y, g.width, g.height, g.left, g.top, f64(g.advance), index}
     if g.width > 0 and g.height > 0:
         pixels: &list[u8] = heap([])
         defer free(pixels)
@@ -860,8 +873,8 @@ priv func glyph(st: *State, f: *Face, code: u32) -> Placed:
         if st.texture == placed.page:
             flush(st)
         gpu_update(ptr(st.gpu), placed.page, placed.x, placed.y, g.width, g.height, ptr(pixels[0]), [])
-    f.shelf_x += g.width + 1
-    f.shelf_height = max(f.shelf_height, g.height)
+    st.shelf_x += g.width + 1
+    st.shelf_height = max(st.shelf_height, g.height)
     f.glyphs[code] = placed
     return placed
 
@@ -887,6 +900,9 @@ func draw_text(s: GpuScreen, font: GpuFont, text: &strview, x: f64, y: f64, colo
         if g.width > 0 and batch(st, g.page):
             left := pen + f64(g.left)
             top := base - f64(g.top)
+            if st.camera == null: # letters are sharp on whole pixels
+                left = round(left)
+                top = round(top)
             u0 := f64(g.x) / f64(PAGE)
             v0 := f64(g.y) / f64(PAGE)
             u1 := f64(g.x + g.width) / f64(PAGE)
@@ -932,7 +948,7 @@ func new_target(s: GpuScreen, width: i32, height: i32) -> Target:
 # draws into the target until end_target; it starts cleared to transparent
 func begin_target(s: GpuScreen, target: Target):
     st := s.state
-    if not st.drawing:
+    if not begin(st):
         return
     end_pass(st)
     gpu_pass(ptr(st.gpu), target.texture.slot, true, TRANSPARENT)
@@ -966,7 +982,7 @@ func read_screen(s: GpuScreen) -> img.Image:
     st := s.state
     width := i32(st.gpu.width)
     height := i32(st.gpu.height)
-    if st.drawing:
+    if begin(st):
         settle(st)
         gpu_sync(ptr(st.gpu))
     pixels := read(st, -1, width, height)

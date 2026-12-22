@@ -133,7 +133,7 @@ typedef struct _SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
                 (r"/winuser\.h$", "user32", "@windows()", None),
                 (r"/wingdi\.h$", "gdi32", "@windows()", None),
                 (r"/" + kernel32, "kernel32", "@windows()", None),
-                (r"/winbase\.h$", "kernel32", "@windows()", r"^(Global|Local)[A-Z]\w*$|^MulDiv$|^GMEM_\w+$"),
+                (r"/winbase\.h$", "kernel32", "@windows()", r"^(Global|Local)[A-Z]\w*$|^MulDiv$|^GMEM_\w+$|Fiber|FIBER_START"),
                 (r"/winerror\.h$", "kernel32", "@windows()", r"^(S_OK|S_FALSE|E_[A-Z_]+|ERROR_SUCCESS|ERROR_INVALID_\w+|ERROR_ACCESS_DENIED|ERROR_CLASS_\w+)$"),
                 (r"/minwindef\.h$", "kernel32", "@windows()", r"^(TRUE|FALSE|MAX_PATH)$"),
                 (r"/shellscalingapi\.h$", "shcore", "@windows()", None),

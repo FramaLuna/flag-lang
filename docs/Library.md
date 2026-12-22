@@ -1343,7 +1343,7 @@ Positions and sizes are `f64` pixels from the top-left corner. On Linux, `gpudra
 
 - `open_gpu_screen(w: Window) -> GpuScreen|DrawError`: sets up the GPU for drawing on a window opened with `open_window`. Opening the window first shows its color at once while `open_gpu_screen` connects to the GPU, which can take a few hundred milliseconds.
 - `close_gpu_screen(s: GpuScreen)`: frees what the GPU screen created and leaves the window open. Close the GPU screen before closing the window; a window may take another after one closes.
-- `frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool`: presents the frame drawn since the last call, reads the window's pending events, and starts the next frame; returns `false` once the user closes the window. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting. A `limit` above `0.0` caps frames per second: `frame` sleeps until the next frame is due, without catching up after late frames. At `0.0` or less, the display sets the pace. While a GPU screen is open, read events through `events(s)` and the input functions instead of `poll` or `wait`.
+- `frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool`: presents the frame drawn since the last call, reads the window's pending events, and starts the next frame; returns `false` once the user closes the window. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting. When nothing was drawn since the last call, `wait = true` presents nothing and the window keeps what it showed, while `wait = false` presents a black frame. A `limit` above `0.0` caps frames per second: `frame` sleeps until the next frame is due, without catching up after late frames. At `0.0` or less, the display sets the pace. While a GPU screen is open, read events through `events(s)` and the input functions instead of `poll` or `wait`.
 - `frame_time(s: GpuScreen) -> f64`: seconds elapsed since the previous frame.
 - `size(s: GpuScreen) -> (i32, i32)` and `scale(s: GpuScreen) -> f64`: window drawing area and display scale (see [window](#window)).
 - `read_screen(s: GpuScreen) -> Image`: reads the window pixels drawn so far in the current frame (**yours**), matching `read_target` for the same drawing with opaque alpha. Returns black when no frame is active (before the first frame or while the window is minimized). Waits for the GPU, so use it to save or inspect a frame, not every frame.
@@ -1403,6 +1403,7 @@ type Point:
 ```
 
 - `gradient_rect(s, x, y, width, height, top_left, top_right, bottom_right, bottom_left)`: rectangle interpolating colors across its four corners.
+- `gradient_round_rect(s, x, y, width, height, radius, top_left, top_right, bottom_right, bottom_left)`: the same with rounded corners.
 - `fill_arc(s, x, y, inner, outer, start, end, color)`: piece of a ring from `start` to `end` degrees clockwise from the right; `inner = 0.0` draws a slice.
 
 #### Textures
@@ -1453,7 +1454,7 @@ func main():
 
 - `default_font(s: GpuScreen, size: f64) -> GpuFont`: returns the bundled DejaVu Sans font (`gpudraw` includes it). `size` is in pixels, from the top of the tallest letter to the bottom of the lowest.
 - `load_font(s: GpuScreen, path: &strview, size: f64) -> GpuFont|DrawError` and `font_from_bytes(s: GpuScreen, data: &bytesview, size: f64) -> GpuFont|DrawError`: loads a TrueType or OpenType font (see [font](#font)). Glyphs 1024 pixels or larger on either side are not drawn.
-- `draw_text(s, font, text, x, y, color)`: draws text with the top-left corner of the first line at `x`, `y`; newlines start new lines.
+- `draw_text(s, font, text, x, y, color)`: draws text with the top-left corner of the first line at `x`, `y`; newlines start new lines. Without a camera, each letter lands on whole pixels, so text stays sharp at any `x` and `y`.
 - `measure_text(s: GpuScreen, font: GpuFont, text: &strview) -> (f64, f64)`: returns the width of the widest line and the total height of all lines.
 - `line_height(s: GpuScreen, font: GpuFont) -> f64`: returns the height from one line to the next.
 
@@ -1523,7 +1524,7 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 
 #### Events
 
-- `poll(w: Window) -> Event?`: returns the next pending event without blocking, or `null` when none is waiting. Call it in a loop each frame until it returns `null`.
+- `poll(w: Window) -> Event?`: returns the next pending event without blocking, or `null` when none is waiting. Call it in a loop each frame until it returns `null`. While the user moves or resizes the window, the program keeps running on Linux and Windows; on macOS, `poll` and `wait` return only when the button is released.
 - `wait(w: Window) -> Event`: blocks until the next event arrives and returns it. Use this in programs that redraw only when something happens.
 - `wait_for(w: Window, seconds: f64) -> Event?`: like `wait`, but returns `null` when no event arrives in that time.
 - `wake(w: Window)`: may be called from any thread to wake a thread waiting in `wait` or `wait_for` with a `Woken` event. The window must stay open while other threads may call `wake`.
@@ -1537,13 +1538,13 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 | `Focus` | `on: bool` | The window gained or lost keyboard focus. |
 | `KeyDown` | `key: Key`, `repeat: bool`, `mods: Mods` | A key was pressed. `repeat` is `true` for key repeats while the key is held. |
 | `KeyUp` | `key: Key`, `mods: Mods` | A key was released. |
-| `Typed` | `code: u32` | A character was typed (its Unicode code point, after keyboard layout and dead-key processing). Use this for text input; use `KeyDown` for actions. |
+| `Typed` | `code: u32` | A character was typed (its Unicode code point, after keyboard layout and dead-key processing). Keys pressed with Control, or with Alt on Linux and Windows, send no `Typed`. Use this for text input; use `KeyDown` for actions. |
 | `MouseMoved` | `x: f64`, `y: f64` | The pointer moved, in pixels from the top-left corner of the drawing area. One final event arrives when the pointer leaves the drawing area, with its exit coordinates. |
 | `MouseDown`, `MouseUp` | `button: Button`, `x: f64`, `y: f64`, `mods: Mods` | A mouse button was pressed or released. |
 | `Scrolled` | `x: f64`, `y: f64` | The mouse wheel or trackpad scrolled. One wheel notch is `1.0`; positive `y` scrolls up and positive `x` scrolls left. |
-| `Woken` | | Sent by `wake`. |
+| `Woken` | | Sent by `wake`. On Linux it also arrives when the window must be drawn again, as when it appears or another window stops covering it. |
 
-`Mods` reports which modifier keys were held: `shift`, `control`, `alt`, and `super` (Windows or Command), all `bool`.
+`Mods` reports which modifier keys were held: `shift`, `control`, `alt`, and `super` (Windows or Command), all `bool`. The AltGr key arrives as `KeyRightAlt` and sets neither `control` nor `alt` on Windows, so typing with it does not trigger shortcuts.
 
 `Key` identifies keys by physical position on a US keyboard regardless of layout (the key right of Tab is `KeyQ` on a French layout too). Its variants are `KeyA` to `KeyZ`, `Key0` to `Key9`, `KeyF1` to `KeyF12`, `KeySpace`, `KeyApostrophe`, `KeyComma`, `KeyMinus`, `KeyPeriod`, `KeySlash`, `KeySemicolon`, `KeyEqual`, `KeyLeftBracket`, `KeyBackslash`, `KeyRightBracket`, `KeyGrave`, `KeyEscape`, `KeyEnter`, `KeyTab`, `KeyBackspace`, `KeyInsert`, `KeyDelete`, `KeyCapsLock`, `KeyMenu`, `KeyArrowRight`, `KeyArrowLeft`, `KeyArrowDown`, `KeyArrowUp`, `KeyPageUp`, `KeyPageDown`, `KeyHome`, `KeyEnd`, `KeyLeftShift`, `KeyLeftControl`, `KeyLeftAlt`, `KeyLeftSuper`, `KeyRightShift`, `KeyRightControl`, `KeyRightAlt`, `KeyRightSuper`, and `KeyUnknown` for any other key.
 
@@ -1558,7 +1559,7 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 - `set_size(w: Window, width: i32, height: i32)`: resizes the drawing area, in pixels.
 - `set_min_size(w: Window, width: i32, height: i32)`: sets the minimum drawing area size in pixels, enforced for both user resizing and `set_size`. If the window is already smaller, it keeps its current size until the next resize. Does nothing when `resizable = false`.
 - `minimize(w: Window)`, `maximize(w: Window)`, `restore(w: Window)`, `minimized(w: Window) -> bool`, and `maximized(w: Window) -> bool`: minimizes, maximizes, restores (undoing minimize or maximize), or reports whether the window is minimized or maximized. On Linux these are requests to the window manager and take effect later, when its events are read by `poll` or `wait`; `Resized` arrives when the drawing area changes.
-- `drag(w: Window)`: call on a `MouseDown` of the left button (for example over the program's own bar) to move the window with the pointer until the button is released. The system takes the release, so `drag` itself delivers a `MouseUp` event. On Windows it returns only when the button is released.
+- `drag(w: Window)`: call on a `MouseDown` of the left button (for example over the program's own bar) to move the window with the pointer until the button is released. The system takes the release, so `drag` itself delivers a `MouseUp` event.
 - `set_fullscreen(w: Window, on: bool)`: enters or exits fullscreen mode.
 - `hovered(w: Window) -> bool`: returns `true` when the pointer is over an uncovered part of the drawing area. Returns `false` on Linux while the window manager moves or resizes the window.
 - `set_cursor(w: Window, shape: CursorShape)`: sets the pointer cursor over the window. `CursorShape` is `CursorArrow|CursorText|CursorHand|CursorCrosshair|CursorResizeH|CursorResizeV|CursorResizeAll|CursorNotAllowed|CursorHidden`.

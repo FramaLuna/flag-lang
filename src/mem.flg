@@ -1988,13 +1988,16 @@ func visit(block: i64):
         case Leave:
             focus := mem.fn.focus
             n := mem.fn.objs.len
-            while n > 0 and mem.fn.walks: # a return inside a walk: its elements go back to what they stand for, the inner walks first
+            while n > 0 and mem.fn.walks: # a return inside a walk: its elements go back where they are, the inner walks first
                 n -= 1
                 if focus[n] and (mem.fn.keys[n] and 0xff) == ROUND:
                     if o.a.temp != 0:
                         mem.temps[o.a.temp] = homed(mem.temps[o.a.temp], n)
                     home(n)
-                elif focus[n] and (mem.marks.live[n] or mem.marks.killed[n]):
+            n = mem.fn.objs.len
+            while n > 0 and mem.fn.walks: # and only then what they hold to the blocks it stands for
+                n -= 1
+                if focus[n] and (mem.fn.keys[n] and 0xff) != ROUND and (mem.marks.live[n] or mem.marks.killed[n]):
                     back(n)
             given := target_of(o.a)
             wipe(RETURNED)
@@ -3023,9 +3026,10 @@ func home(r: i64):
         c := mem.fn.cells[k - 1]
         if mem.ticked[k - 1] == mem.tick and c.member == 0:
             back := cell_value(k - 1)
-            back.must = Set{} # what it held is in an element already, not one more time
+            at := plus(element, c.off, 0, 0)
+            back.must = back.must - mem.fn.focus - fetch(at).live # what it held is in an element already, not one more time
             back.dead = back.dead - (mem.fn.focus - mem.marks.freed) # freed through another element, like one that pop took: this one stays
-            stash(plus(element, c.off, 0, 0), back)
+            stash(at, back)
         drop(i64(k) - 1)
         k = c.next
     for id in mem.refs[r]: # a variable that points to the element in place now points to where it is

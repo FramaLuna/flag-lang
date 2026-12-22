@@ -91,9 +91,11 @@ type Event = Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|Mouse
 # the key at each position of the keyboard: Linux numbers them like the scancodes of Windows, up to F12
 priv KEYS: array[Key, 89] = [KeyUnknown, KeyEscape, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0, KeyMinus, KeyEqual, KeyBackspace, KeyTab, KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI, KeyO, KeyP, KeyLeftBracket, KeyRightBracket, KeyEnter, KeyLeftControl, KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL, KeySemicolon, KeyApostrophe, KeyGrave, KeyLeftShift, KeyBackslash, KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM, KeyComma, KeyPeriod, KeySlash, KeyRightShift, KeyUnknown, KeyLeftAlt, KeySpace, KeyCapsLock, KeyF1, KeyF2, KeyF3, KeyF4, KeyF5, KeyF6, KeyF7, KeyF8, KeyF9, KeyF10, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF11, KeyF12]
 
-# the next event that is waiting, or null when there is none
+# the next event that is waiting, or null when there is none; it looks for more only after that null, so a loop until null
+# ends even when they never stop coming
 func poll(w: Window) -> Event?:
-    pump(w.state, 0.0)
+    if w.state.events.len == 0:
+        pump(w.state, 0.0)
     return taken(w.state)
 
 func wait(w: Window) -> Event:
@@ -289,7 +291,7 @@ where @linux():
             return WindowError{"cannot open window; no X server at DISPLAY"}
         screen := xlib.XDefaultScreen(display)
         given: XSetWindowAttributes
-        given.event_mask = KeyPressMask or KeyReleaseMask or ButtonPressMask or ButtonReleaseMask or PointerMotionMask or EnterWindowMask or LeaveWindowMask or StructureNotifyMask or FocusChangeMask or PropertyChangeMask
+        given.event_mask = KeyPressMask or KeyReleaseMask or ButtonPressMask or ButtonReleaseMask or PointerMotionMask or EnterWindowMask or LeaveWindowMask or ExposureMask or StructureNotifyMask or FocusChangeMask or PropertyChangeMask
         shade := XColor{red = u16(color.r) * 257, green = u16(color.g) * 257, blue = u16(color.b) * 257}
         _ = xlib.XAllocColor(display, xlib.XDefaultColormap(display, screen), ptr(shade))
         given.background_pixel = shade.pixel
@@ -362,7 +364,7 @@ where @linux():
                 code := k.keycode and 255
                 append(s.events, KeyDown{key_of(k.keycode), s.down[code], mods_of(k.state)})
                 s.down[code] = true
-                if s.ic as u64 != 0:
+                if s.ic as u64 != 0 and (k.state and (ControlMask or Mod1Mask)) == 0: # with Control or Alt a key is a shortcut, not text
                     text: array[u8, 64]
                     status: i32
                     n := s.xlib.Xutf8LookupString(s.ic, ptr(k), ptr(text[0]) as cstr, 63, 0 as *KeySym, ptr(status))
@@ -417,6 +419,9 @@ where @linux():
                 if not on: # the releases go to another window
                     s.down = {}
                 append(s.events, Focus{on})
+            case Expose:
+                if XExposeEvent(e).count == 0: # the last part of what another window covered
+                    append(s.events, Woken)
             case ClientMessage:
                 c := XClientMessageEvent(e)
                 if c.message_type == s.waking:
@@ -745,6 +750,7 @@ where @windows():
         min_height: i32
         brush: HBRUSH
         high: u32 # the first half of a character that UTF-16 writes in two
+        alt_gr: bool # held, and Windows says it is Control and Alt
         fullscreen: bool
         style: LONG_PTR
         placement: RECT
@@ -754,6 +760,14 @@ where @windows():
     type Native:
         hwnd: HWND
         instance: HINSTANCE
+
+    # Windows keeps the thread while the user moves or resizes a window, so its messages run in a fiber that goes back to
+    # the program in the middle of that
+    priv context messages:
+        program: LPVOID
+        fiber: LPVOID
+        running: bool
+        limit: f64
 
     # what Windows calls each part
     priv BORDERS: array[i64, 9] = [HTTOPLEFT, HTTOP, HTTOPRIGHT, HTLEFT, HTCLIENT, HTRIGHT, HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT]
@@ -791,12 +805,23 @@ where @windows():
         free(w.state)
 
     priv func pump(s: *State, limit: f64):
-        message: MSG
-        if limit > 0.0:
-            _ = MsgWaitForMultipleObjectsEx(0, 0 as *HANDLE, u32(min(limit, 1.0e6) * 1000.0) + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        while PeekMessageW(ptr(message), 0 as HWND, 0, 0, PM_REMOVE) != 0:
-            _ = TranslateMessage(message)
-            _ = DispatchMessageW(message)
+        if messages.fiber as u64 == 0:
+            messages.program = ConvertThreadToFiber(0 as LPVOID)
+            messages.fiber = CreateFiber(0, flag_messages, 0 as LPVOID)
+        messages.limit = limit
+        messages.running = true
+        SwitchToFiber(messages.fiber)
+        messages.running = false
+
+    export func flag_messages(unused: LPVOID):
+        while true:
+            if messages.limit > 0.0:
+                _ = MsgWaitForMultipleObjectsEx(0, 0 as *HANDLE, u32(min(messages.limit, 1.0e6) * 1000.0) + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            message: MSG
+            while PeekMessageW(ptr(message), 0 as HWND, 0, 0, PM_REMOVE) != 0:
+                _ = TranslateMessage(message)
+                _ = DispatchMessageW(message)
+            SwitchToFiber(messages.program)
 
     export func flag_window_proc(hwnd: HWND, message: UINT, w: WPARAM, l: LPARAM) -> LRESULT:
         found := GetWindowLongPtrW(hwnd, GWLP_USERDATA)
@@ -814,12 +839,32 @@ where @windows():
             s.width = low
             s.height = high
             append(s.events, Resized{low, high})
+            if messages.running: # the program draws this size before the window shows it
+                SwitchToFiber(messages.program)
+        case WM_ENTERSIZEMOVE, WM_ENTERMENULOOP:
+            _ = SetTimer(hwnd, 1, USER_TIMER_MINIMUM, 0 as TIMERPROC)
+        case WM_EXITSIZEMOVE, WM_EXITMENULOOP:
+            _ = KillTimer(hwnd, 1)
+        case WM_TIMER:
+            if messages.running:
+                SwitchToFiber(messages.program)
+            return 0
+        case WM_SYSCOMMAND:
+            if (w and 0xfff0) == SC_KEYMENU and l != ' ': # Alt alone would look for the menu bar, which is not there
+                return 0
         case WM_SETFOCUS, WM_KILLFOCUS:
+            s.alt_gr = false
             append(s.events, Focus{message == WM_SETFOCUS})
-        case WM_KEYDOWN, WM_SYSKEYDOWN:
-            append(s.events, KeyDown{key_of(l), ((l >> 30) and 1) != 0, mods()})
-        case WM_KEYUP, WM_SYSKEYUP:
-            append(s.events, KeyUp{key_of(l), mods()})
+        case WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP:
+            down := message == WM_KEYDOWN or message == WM_SYSKEYDOWN
+            key := key_of(l)
+            if key == KeyLeftControl and before_alt_gr():
+                s.alt_gr = down
+                return 0
+            if down:
+                append(s.events, KeyDown{key, ((l >> 30) and 1) != 0, mods(s)})
+            else:
+                append(s.events, KeyUp{key, mods(s)})
         case WM_CHAR:
             unit := u32(w and 0xffff)
             if unit >= 0xd800 and unit < 0xdc00:
@@ -840,10 +885,10 @@ where @windows():
             append(s.events, MouseMoved{f64(at.x), f64(at.y)})
         case WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN:
             _ = SetCapture(hwnd)
-            append(s.events, MouseDown{button_of(message), f64(signed(low)), f64(signed(high)), mods()})
+            append(s.events, MouseDown{button_of(message), f64(signed(low)), f64(signed(high)), mods(s)})
         case WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP:
             _ = ReleaseCapture()
-            append(s.events, MouseUp{button_of(message), f64(signed(low)), f64(signed(high)), mods()})
+            append(s.events, MouseUp{button_of(message), f64(signed(low)), f64(signed(high)), mods(s)})
         case WM_MOUSEWHEEL:
             append(s.events, Scrolled{0.0, f64(signed(i32((w >> 16) and 0xffff))) / 120.0})
         case WM_MOUSEHWHEEL:
@@ -902,8 +947,17 @@ where @windows():
             return MouseMiddle
         return MouseRight
 
-    priv func mods() -> Mods:
-        return Mods{GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_MENU) < 0, GetKeyState(VK_LWIN) < 0 or GetKeyState(VK_RWIN) < 0}
+    priv func mods(s: *State) -> Mods:
+        control := GetKeyState(VK_LCONTROL) < 0 and not s.alt_gr or GetKeyState(VK_RCONTROL) < 0
+        alt := GetKeyState(VK_LMENU) < 0 or GetKeyState(VK_RMENU) < 0 and not s.alt_gr
+        return Mods{GetKeyState(VK_SHIFT) < 0, control, alt, GetKeyState(VK_LWIN) < 0 or GetKeyState(VK_RWIN) < 0}
+
+    # whether a message of the left Control comes from AltGr, which sends one right before its own as the right Alt
+    priv func before_alt_gr() -> bool:
+        next: MSG
+        if PeekMessageW(ptr(next), 0 as HWND, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) == 0:
+            return false
+        return next.wParam == VK_MENU and key_of(next.lParam) == KeyRightAlt and next.time == u32(GetMessageTime())
 
     priv func key_of(l: LPARAM) -> Key:
         code := (l >> 16) and 0xff
@@ -997,9 +1051,9 @@ where @windows():
         at: POINT
         _ = GetCursorPos(ptr(at))
         _ = ReleaseCapture()
-        _ = SendMessageW(w.state.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, (i64(at.y) << 16) or (i64(at.x) and 0xffff)) # until the button is released
+        _ = PostMessageW(w.state.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, (i64(at.y) << 16) or (i64(at.x) and 0xffff))
         at = pointer(w.state.hwnd)
-        append(w.state.events, MouseUp{MouseLeft, f64(at.x), f64(at.y), mods()}) # Windows took the real one
+        append(w.state.events, MouseUp{MouseLeft, f64(at.x), f64(at.y), mods(w.state)}) # Windows takes the real one
 
     func position(w: Window) -> (i32, i32):
         at := POINT{0, 0}
