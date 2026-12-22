@@ -1,0 +1,96 @@
+use os
+use window
+use x11
+
+func main() where not @linux(): # only X11 tells what the window manager is asked, and takes events made by the program
+    pass
+
+func send(w: window.Window, e: XEvent) where @linux():
+    n := native(w)
+    _ = n.xlib.XSendEvent(n.display, n.window, False, 0, ptr(e))
+    _ = n.xlib.XFlush(n.display)
+
+# until the window says so, or a while
+func becomes(w: window.Window, want: bool, get: func(window.Window) -> bool) -> bool where @linux():
+    for turn in 0..60:
+        if get(w) == want:
+            return true
+        _ = wait_for(w, 0.02)
+    return false
+
+# the least size that the window asks for, and the most
+func expect(w: window.Window, width: i32, height: i32, most_width: i32, most_height: i32, what: &strview) where @linux():
+    n := native(w)
+    hints: XSizeHints
+    given: i64
+    _ = XGetWMNormalHints(n.display, n.window, ptr(hints), ptr(given))
+    if (hints.flags and PMaxSize) == 0:
+        hints.max_width = 0
+        hints.max_height = 0
+    if hints.min_width != width or hints.min_height != height or hints.max_width != most_width or hints.max_height != most_height:
+        print(what, " asks for ", hints.min_width, " by ", hints.min_height, " to ", hints.max_width, " by ", hints.max_height)
+
+func main() where @linux() and @riscv64(): # the cross compiler has no libX11
+    pass
+
+func main() where @linux() and not @riscv64():
+    w := open_window("Flag test", 320, 240)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    expect(w, 1, 1, 0, 0, "a window that resizes")
+    set_min_size(w, 200, 150)
+    expect(w, 200, 150, 0, 0, "a window of at least 200 by 150")
+    set_size(w, 100, 300)
+    width, height := size(w)
+    for turn in 0..60:
+        _ = wait_for(w, 0.02)
+        width, height = size(w)
+        if width == 200 and height == 300:
+            break
+    if width != 200 or height != 300:
+        print("100 by 300 made it ", width, " by ", height)
+    if minimized(w):
+        print("it opened minimized")
+    n := native(w)
+    state := n.xlib.XInternAtom(n.display, "_NET_WM_STATE", False)
+    gone := n.xlib.XInternAtom(n.display, "_NET_WM_STATE_HIDDEN", False)
+    _ = n.xlib.XChangeProperty(n.display, n.window, state, XA_ATOM, 32, PropModeReplace, ptr(gone) as *u8, 1)
+    if not becomes(w, true, minimized):
+        print("what the window manager says did not minimize it")
+    _ = n.xlib.XChangeProperty(n.display, n.window, state, XA_ATOM, 32, PropModeReplace, ptr(gone) as *u8, 0)
+    if not becomes(w, false, minimized):
+        print("it stayed minimized")
+    send(w, XCrossingEvent{type = EnterNotify, display = n.display, window = n.window, x = 30, y = 20})
+    if not becomes(w, true, hovered):
+        print("the pointer did not come over it")
+    send(w, XCrossingEvent{type = LeaveNotify, display = n.display, window = n.window, x = 400, y = 20})
+    last_x := 0.0
+    for turn in 0..60:
+        e := wait_for(w, 0.02)
+        if e is MouseMoved:
+            last_x = e.x
+        if last_x == 400.0:
+            break
+    if hovered(w) or last_x != 400.0:
+        print("the pointer did not leave it")
+    fixed := open_window("Flag test", 320, 240, resizable = false)
+    if fixed is WindowError:
+        return
+    defer close(fixed)
+    expect(fixed, 320, 240, 320, 240, "a window of fixed size")
+    set_min_size(fixed, 100, 100)
+    set_size(fixed, 300, 200)
+    expect(fixed, 300, 200, 300, 200, "a window of another fixed size")
+    set_fullscreen(fixed, true)
+    expect(fixed, 300, 200, 0, 0, "on its way to fullscreen it")
+    other := native(fixed)
+    full := other.xlib.XInternAtom(other.display, "_NET_WM_STATE_FULLSCREEN", False)
+    for count in [1, 0]: # the window manager covers the screen, and stops
+        _ = other.xlib.XChangeProperty(other.display, other.window, state, XA_ATOM, 32, PropModeReplace, ptr(full) as *u8, i32(count))
+        for turn in 0..10:
+            _ = wait_for(fixed, 0.02)
+    expect(fixed, 300, 200, 300, 200, "a window that the user takes back from fullscreen")
+    set_fullscreen(fixed, true)
+    set_fullscreen(fixed, false)
+    expect(fixed, 300, 200, 300, 200, "back from fullscreen it")

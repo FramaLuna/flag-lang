@@ -1,0 +1,120 @@
+use gpudraw
+use window
+
+# a pattern of two colors that takes turns at each pixel
+func checkers(width: i32, height: i32, a: Color, b: Color) -> &list[u8]:
+    pixels: &list[u8] = heap([])
+    for k in 0..i64(width) * i64(height):
+        c := a if (k % i64(width) + k / i64(width)) % 2 == 0 else b
+        append(pixels, [c.r, c.g, c.b, c.a][:])
+    return pixels
+
+func pattern(s: GpuScreen, a: Color, b: Color, smooth: bool = true) -> Texture:
+    pixels := checkers(192, 192, a, b)
+    defer free(pixels)
+    return texture_from_pixels(s, 192, 192, pixels[:], smooth)
+
+func repaint(s: GpuScreen, texture: Texture, a: Color, b: Color):
+    pixels := checkers(192, 192, a, b)
+    defer free(pixels)
+    update_texture(s, texture, pixels[:])
+
+# what the texture shows in 24 by 24 pixels
+func shrunk(s: GpuScreen, t: Target, texture: Texture, shift: f64 = 0.0) -> &list[u8]:
+    _ = frame(s)
+    begin_target(s, t)
+    draw_texture_part(s, texture, Rect{0.0, 0.0, f64(texture.width), f64(texture.height)}, Rect{shift, 0.0, 24.0, 24.0}, 0.0, WHITE)
+    end_target(s)
+    return read_target(s, t).pixels
+
+func expect(pixels: &list[u8], red: i64, green: i64, blue: i64, alpha: i64, what: &strview):
+    defer free(pixels)
+    for y in 2..22:
+        for x in 2..22:
+            k := (y * 24 + x) * 4
+            for part, wanted in [red, green, blue, alpha]:
+                if abs(i64(pixels[k + part]) - wanted) > 3:
+                    print(what, ": pixel ", x, ", ", y, " is ", pixels[k:k + 4], " instead of ", [red, green, blue, alpha])
+                    return
+
+func main():
+    w := open_window("mipmap test", 160, 120)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    s := open_gpu_screen(w)
+    if s is DrawError: # no GPU on this machine
+        return
+    defer close_gpu_screen(s)
+    if not frame(s):
+        return
+    t := new_target(s, 24, 24)
+    for size in [{192, 192}, {190, 301}, {97, 255}, {333, 41}]:
+        pixels := checkers(i32(size.0), i32(size.1), WHITE, BLACK)
+        fine := texture_from_pixels(s, i32(size.0), i32(size.1), pixels[:])
+        for shift in [0.0, 0.3, 0.71]:
+            expect(shrunk(s, t, fine, shift), 127, 127, 127, 255, "a fine pattern of " + size.0 + " by " + size.1)
+        free_texture(s, fine)
+        free(pixels)
+    fine := pattern(s, RED, BLACK)
+    expect(shrunk(s, t, fine), 115, 21, 28, 255, "a pattern")
+    repaint(s, fine, BLUE, BLACK)
+    expect(shrunk(s, t, fine), 0, 61, 121, 255, "an updated pattern")
+    _ = frame(s)
+    begin_target(s, t)
+    draw_texture(s, fine, 0.0, 0.0, WHITE)
+    repaint(s, fine, GREEN, BLACK) # while the frame draws the one before
+    draw_texture_part(s, fine, Rect{0.0, 0.0, 192.0, 192.0}, Rect{0.0, 0.0, 24.0, 24.0}, 0.0, WHITE)
+    end_target(s)
+    expect(read_target(s, t).pixels, 0, 100, 40, 255, "a pattern updated in the middle of a frame")
+    seen := pattern(s, RED, TRANSPARENT)
+    expect(shrunk(s, t, seen), 115, 21, 28, 128, "a pattern half seen") # blended once over nothing
+    set_smooth(s, seen, false)
+    sharp := shrunk(s, t, seen)
+    for k in 0..24 * 24:
+        a := sharp[k * 4 + 3]
+        assert a == 0 or a == 255, "a sharp texture blends its pixels"
+    free(sharp)
+    repaint(s, seen, BLUE, BLACK) # no mipmaps while it is sharp
+    set_smooth(s, seen, true)
+    expect(shrunk(s, t, seen), 0, 61, 121, 255, "a pattern made smooth again")
+    pixel := pattern(s, WHITE, BLACK, smooth = false)
+    _ = frame(s)
+    begin_target(s, t)
+    draw_texture_part(s, pixel, Rect{0.0, 0.0, 1.0, 1.0}, Rect{0.0, 0.0, 24.0, 12.0}, 0.0, WHITE)
+    set_smooth(s, pixel, true) # what was drawn before keeps its pixels
+    draw_texture_part(s, pixel, Rect{0.0, 0.0, 192.0, 192.0}, Rect{0.0, 12.0, 24.0, 12.0}, 0.0, WHITE)
+    end_target(s)
+    both := read_target(s, t).pixels
+    for k in 0..24 * 24:
+        c := i64(both[k * 4])
+        assert c == 255 or k >= 24 * 12 and abs(c - 127) <= 3, "a texture made smooth in the middle of a frame"
+    free(both)
+    edges: &list[u8] = heap([]) # the two sides of an image of odd size stay alike
+    for k in 0..49 * 49:
+        x := k % 49
+        c := WHITE if x == 0 or x == 48 else BLACK
+        append(edges, [c.r, c.g, c.b, c.a][:])
+    frame_of := texture_from_pixels(s, 49, 49, edges[:])
+    free(edges)
+    image := shrunk(s, t, frame_of)
+    for k in 0..12:
+        left := i64(image[(12 * 24 + k) * 4])
+        right := i64(image[(12 * 24 + 23 - k) * 4])
+        if abs(left - right) > 2:
+            print("the sides of a small image are ", left, " and ", right, " at ", k)
+    free(image)
+    small := new_target(s, 2, 1) # drawn larger, with its pixels sharp
+    _ = frame(s)
+    begin_target(s, small)
+    fill_rect(s, 0.0, 0.0, 1.0, 1.0, RED)
+    fill_rect(s, 1.0, 0.0, 1.0, 1.0, BLUE)
+    end_target(s)
+    set_smooth(s, small.texture, false)
+    begin_target(s, t)
+    draw_texture_part(s, small.texture, Rect{0.0, 0.0, 2.0, 1.0}, Rect{0.0, 0.0, 24.0, 24.0}, 0.0, WHITE)
+    end_target(s)
+    halves := read_target(s, t).pixels
+    for k in 0..24 * 24:
+        assert halves[k * 4] == (RED.r if k % 24 < 12 else BLUE.r)
+    free(halves)

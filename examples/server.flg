@@ -1,23 +1,29 @@
 use net
 
 func main() -> i32:
-    server := listen(8080, "127.0.0.1") # this machine alone
+    server := open_tcp_server("127.0.0.1", 8080) # this machine alone
     if server is NetError:
         eprint(server)
         return 1
     print("serving on http://127.0.0.1:8080, ctrl+c stops it")
     visits := 0
     while true:
-        client := accept(server) iferror continue
+        client := wait_conn(server) iferror continue
         with client:
-            timeout(client, 5.0)
-            with scratch():
-                request := read_line(client)
-                header := request
-                while header is &strview and header.len > 0:
-                    header = read_line(client) # the headers end with an empty line
-                if request is &strview:
-                    visits += 1
-                    print(visits, " ", client.peer, " ", request)
-                    body := "hello from flag, you are visit number " + visits + "\n"
-                    write(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + body.len + "\r\nConnection: close\r\n\r\n" + body)
+            set_timeout(client, 5.0)
+            request: &str = heap("")
+            defer free(request)
+            end: i64|null = null
+            while end is null and request.len < 65536: # the headers end with an empty line, and can come in many pieces
+                with scratch():
+                    data := receive(client) iferror null
+                    if data is null:
+                        break
+                    request += view(data)
+                    end = find(request, "\r\n\r\n")
+            if end is null:
+                continue
+            visits += 1
+            print(visits, " ", client.peer, " ", request[:find(request, "\r\n") ifnull 0])
+            body := "hello from flag, you are visit number " + visits + "\n"
+            _ = send(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + body.len + "\r\nConnection: close\r\n\r\n" + body)

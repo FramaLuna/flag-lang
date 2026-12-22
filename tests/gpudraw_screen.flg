@@ -1,0 +1,80 @@
+use gpudraw
+use window
+
+func scene(s: GpuScreen, color: Color):
+    fill_rect(s, 8.0, 8.0, 40.0, 30.0, color)
+    fill_circle(s, 90.0, 60.0, 25.0, Color{0, 121, 241, 128})
+    draw_text(s, default_font(s, 24.0), "Flag", 20.0, 70.0, WHITE)
+
+func same(a: &listview[u8], b: &listview[u8], what: &strview):
+    if a.len != b.len:
+        print(what, ": ", a.len, " bytes instead of ", b.len)
+        return
+    for k, byte in a:
+        if byte != b[k]:
+            print(what, ": pixel ", k / 4, " has ", byte, " instead of ", b[k])
+            return
+
+func main():
+    w := open_window("screen test", 160, 120)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    s := open_gpu_screen(w)
+    if s is DrawError: # no GPU on this machine
+        return
+    defer close_gpu_screen(s)
+    before := read_screen(s)
+    for k in 0..before.pixels.len / 4:
+        assert before.pixels[k * 4] == 0 and before.pixels[k * 4 + 3] == 255, "no frame was drawn yet"
+    free(before.pixels)
+    drawing := false
+    for turn in 0..50: # the first frames of a window may show nothing
+        drawing = frame(s)
+        clear(s, GREEN)
+        first := read_screen(s)
+        drawing = first.pixels.len > 4 and first.pixels[1] == GREEN.g
+        free(first.pixels)
+        if drawing:
+            break
+    if not drawing:
+        print("a frame with only a clear does not read as its color")
+        return
+    width, height := size(s)
+    t := new_target(s, width, height)
+    for turn in 0..3: # each image of the window
+        _ = frame(s)
+        clear(s, GRAY)
+        scene(s, RED)
+        image := read_screen(s)
+        assert image.width == width and image.height == height
+        begin_target(s, t)
+        clear(s, GRAY)
+        scene(s, RED)
+        between := read_screen(s) # the target is open, and the screen has what it had
+        end_target(s)
+        same(image.pixels[:], between.pixels[:], "the screen read inside a target")
+        drawn := read_target(s, t)
+        same(image.pixels[:], drawn.pixels[:], "the screen against a target")
+        scene(s, YELLOW) # the frame goes on
+        more := read_screen(s)
+        begin_target(s, t)
+        clear(s, GRAY)
+        scene(s, RED)
+        scene(s, YELLOW)
+        whole := read_target(s, t)
+        end_target(s) # with nothing drawn after it was read
+        same(more.pixels[:], whole.pixels[:], "the screen after it was read")
+        free(image.pixels)
+        free(between.pixels)
+        free(drawn.pixels)
+        free(more.pixels)
+        free(whole.pixels)
+    for turn in 0..3: # a frame that draws nothing shows nothing, and the next one draws as always
+        wake(w)
+        _ = frame(s, wait = true)
+    clear(s, BLUE)
+    after := read_screen(s)
+    if after.pixels[2] != BLUE.b:
+        print("the frame after one that drew nothing has ", after.pixels[2], " of blue")
+    free(after.pixels)

@@ -10,20 +10,19 @@ BLOCK_DIE = 6
 GLOBAL_DIE = 7
 BASE_DIE = 8
 POINTER_DIE = 9
-ADDRESS_DIE = 10
-STRUCT_DIE = 11
-MEMBER_DIE = 12
-ARRAY_DIE = 13
-COUNT_DIE = 14
-ENUM_DIE = 15
-ENUMERATOR_DIE = 16
-UNION_DIE = 17
-VARIANTS_DIE = 18
-VARIANT_DIE = 19
-FUNCTION_TYPE_DIE = 20
-PROCEDURE_TYPE_DIE = 21
-ARGUMENT_DIE = 22
-TYPEDEF_DIE = 23
+STRUCT_DIE = 10
+MEMBER_DIE = 11
+ARRAY_DIE = 12
+COUNT_DIE = 13
+ENUM_DIE = 14
+ENUMERATOR_DIE = 15
+UNION_DIE = 16
+VARIANTS_DIE = 17
+VARIANT_DIE = 18
+FUNCTION_TYPE_DIE = 19
+PROCEDURE_TYPE_DIE = 20
+ARGUMENT_DIE = 21
+TYPEDEF_DIE = 22
 LEAF = 32 # added to the code of a kind with children, it is the same kind without them
 
 # DWARF 4 for the procs, at the end of the assembly: the assembler resolves the offsets of the slots and the marks
@@ -40,7 +39,6 @@ func dwarf() -> &str:
     abbreviation(out, ptr([GLOBAL_DIE, 0x34, 0, 0x03, 0x08, 0x49, 0x10, 0x02, 0x18, 0, 0])) # name, type, location
     abbreviation(out, ptr([BASE_DIE, 0x24, 0, 0x03, 0x08, 0x3e, 0x0b, 0x0b, 0x0b, 0, 0])) # name, encoding, byte_size
     abbreviation(out, ptr([POINTER_DIE, 0x0f, 0, 0x0b, 0x0b, 0x49, 0x10, 0, 0])) # byte_size, type
-    abbreviation(out, ptr([ADDRESS_DIE, 0x0f, 0, 0x0b, 0x0b, 0, 0]))
     abbreviation(out, ptr([STRUCT_DIE, 0x13, 1, 0x03, 0x08, 0x0b, 0x0f, 0, 0])) # name, byte_size
     abbreviation(out, ptr([MEMBER_DIE, 0x0d, 0, 0x03, 0x08, 0x49, 0x10, 0x38, 0x0f, 0, 0])) # name, type, data_member_location
     abbreviation(out, ptr([ARRAY_DIE, 0x01, 1, 0x49, 0x10, 0, 0])) # type
@@ -116,8 +114,8 @@ func dwarf() -> &str:
                         encoding = 0x02
                     elif ty.kind == Int:
                         encoding = 0x05
-                    elif t == U8:
-                        encoding = 0x08 # unsigned char, so the text behind a *u8 shows
+                    elif t == BYTE:
+                        encoding = 0x08 # unsigned char, so the text behind a *byte shows
                     elif ty.kind == Uint:
                         encoding = 0x07
                     out += "\t.byte " + encoding + "\n\t.byte " + ty.size + "\n"
@@ -127,16 +125,12 @@ func dwarf() -> &str:
                     uleb(out, 8)
                     uleb(out, MEMBER_DIE)
                     asciz(out, "block")
-                    out += reference(local + "type" + pointer(BYTES))
+                    out += reference(local + "type" + pointer(BYTE))
                     uleb(out, 0)
                     out += "\t.byte 0\n"
                 case Ptr:
-                    if ty.elem == BYTES:
-                        uleb(out, ADDRESS_DIE)
-                        out += "\t.byte 8\n"
-                    else:
-                        uleb(out, POINTER_DIE)
-                        out += "\t.byte 8\n" + reference(local + "type" + ty.elem)
+                    uleb(out, POINTER_DIE)
+                    out += "\t.byte 8\n" + reference(local + "type" + ty.elem)
                 case Func:
                     uleb(out, POINTER_DIE)
                     out += "\t.byte 8\n" + reference(here + ".signature")
@@ -315,7 +309,7 @@ func scope_dies(out: *&str, f: Proc, scope: i64, used: &list[bool], file: i64):
 func needs(t: i64, needed: *&list[bool]):
     while needed.len <= t:
         append(needed, false) # data_pointer can make a type
-    if t == VOID or t == BYTES or needed[t]:
+    if t == VOID or needed[t]:
         return
     needed[t] = true
     ty := comp.types[t]
@@ -326,14 +320,14 @@ func needs(t: i64, needed: *&list[bool]):
     if ty.kind == Fat:
         needs(data_pointer(t), needed)
     if ty.kind == Thread:
-        needs(pointer(BYTES), needed)
+        needs(pointer(BYTE), needed)
     if ty.kind == Func or ty.kind == Struct or ty.kind == Fat or ty.kind == Union or ty.kind == Untagged:
         for i in 0..ty.count:
             needs(comp.items[ty.first + i].type, needed)
 
 func data_pointer(fat: i64) -> i64:
     if element(fat) == VOID:
-        return pointer(BYTES)
+        return pointer(BYTE)
     return pointer(element(fat))
 
 func context(t: i64) -> bool:
@@ -375,9 +369,9 @@ func abbreviation(out: *&str, values: &listview[i64]):
 func uleb(out: *&str, n: i64):
     out.* += "\t.uleb128 " + n + "\n"
 
-func asciz(out: *&str, s: &strview):
+func asciz(out: *&str, s: &bytesview):
     out.* += "\t.asciz \""
-    for b in items(s):
+    for b in s:
         if b < ' ' or b > '~' or b == '"' or b == '\\':
             out.* += "\\" + i64(b >> 6) + i64(b >> 3 and 7) + i64(b and 7) # octal
         else:

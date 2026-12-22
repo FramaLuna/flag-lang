@@ -1,0 +1,43 @@
+use "font_cff.files/otf"
+use font
+
+FONT = @embed("../lib/dejavu_sans.ttf")
+
+func show(title: &strview, f: Font, glyph: i32, scale: f32):
+    bitmap: &list[u8] = heap([])
+    defer free(bitmap)
+    print(title, ": ", render_glyph(f, glyph, scale, bitmap), " ", bitmap.len)
+
+func main():
+    f := decode_font(FONT)
+    if f is FontError:
+        print(f)
+        return
+    defer free(f)
+    l := glyph_of(f, 'l') # 1556 units tall
+    show("4096 rows", f, l, 4096.0 / 1556.0)
+    show("4097 rows", f, l, 4097.0 / 1556.0)
+    show("no size", f, l, 0.0)
+    show("a size upside down", f, l, -0.01)
+    calls: &str = heap("") # each subroutine calls the next one ten times
+    defer free(calls)
+    for k in 0..9:
+        for n in 0..10:
+            calls += "" + (k + 1 - 107) + " callsubr "
+        calls += "return\n"
+    idle: &str = heap(calls + "return")
+    defer free(idle)
+    busy: &str = heap(calls[:])
+    defer free(busy)
+    for k in 0..24:
+        busy += "20 -20 "
+    busy += "hlineto return"
+    for subrs in [idle[:], busy[:]]:
+        data := otf("endchar\n100 hmoveto 300 700 -300 hlineto -107 callsubr endchar", "", "", subrs)
+        defer free(data)
+        g := decode_font(data)
+        if g is FontError:
+            print(g)
+            return
+        defer free(g)
+        show("endless", g, 1, 0.01)

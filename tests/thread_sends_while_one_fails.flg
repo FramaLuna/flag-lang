@@ -1,21 +1,20 @@
 use net
 use os
 
-func flood(s: Socket):
+func flood(s: TcpConn):
     chunk: &str = heap("")
     defer free(chunk)
     for i in 0..1000:
         chunk += "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     while true:
-        write(s, chunk)
-        if flush(s) is NetError:
+        if send(s, chunk) is NetError:
             return
 
 func main() -> i32:
     if args().len > 1:
-        server := trust listen(0)
-        quiet := trust connect("127.0.0.1", port(server))
-        flooded := trust accept(server)
+        server := trust open_tcp_server("0.0.0.0", 0)
+        quiet := trust connect_tcp("127.0.0.1", local_port(server))
+        flooded := trust wait_conn(server)
         parallel flood(flooded)
         sleep(0.2)
         print("waiting to be written")
@@ -27,7 +26,7 @@ func main() -> i32:
         return 0
     for how in ["crash", "panic"]:
         program: &list[&strview] = heap([])
-        append(program, executable())
+        append(program, program_path())
         append(program, how)
         print((run(program) iferror 0) != 0)
         free(program)

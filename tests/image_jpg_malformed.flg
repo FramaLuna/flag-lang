@@ -1,0 +1,62 @@
+use image
+
+PLAIN = @embed("image_jpg_images/420.jpg")
+RESTART = @embed("image_jpg_images/restart.jpg")
+
+func main():
+    show("empty", "")
+    show("text", "not a jpg at all")
+    show("only the signature", PLAIN[:2])
+    show("cut inside a segment", PLAIN[:30])
+    show("cut inside the image data", PLAIN[:PLAIN.len - 40])
+    show("cut before EOI", PLAIN[:PLAIN.len - 2])
+    show("arithmetic", @embed("image_jpg_images/arithmetic.jpg"))
+    show("twelve_bits", @embed("image_jpg_images/twelve_bits.jpg"))
+    frame := find(view(PLAIN), "\xff\xc0") ifnull panic("no frame")
+    show("no width", changed(PLAIN, frame + 8, "\0"))
+    show("too large", changed(PLAIN, frame + 5, "\xff\xff\xff\xff"))
+    show("two components", changed(PLAIN, frame + 9, "\x02"))
+    show("samples of a component", changed(PLAIN, frame + 11, "\x05"))
+    show("no quantization table", changed(PLAIN, frame + 12, "\x03"))
+    codes := find(view(PLAIN), "\xff\xc4") ifnull panic("no codes")
+    show("too many short codes", changed(PLAIN, codes + 5, "\x03"))
+    show("no codes", changed(PLAIN, codes + 1, "\xfe"))
+    scan := find(view(PLAIN), "\xff\xda") ifnull panic("no scan")
+    show("unknown component", changed(PLAIN, scan + 5, "\x07"))
+    show("scan of a component twice", changed(PLAIN, scan + 7, "\x01"))
+    show("no scan", changed(PLAIN, scan + 1, "\xfe"))
+    show("no frame", changed(PLAIN, frame + 1, "\xfe"))
+    restart := find(view(RESTART), "\xff\xd1") ifnull panic("no restart")
+    show("restarts out of order", changed(RESTART, restart + 1, "\xd3"))
+    zeros: &str = heap("")
+    defer free(zeros)
+    for k in 0..8000:
+        add_byte(zeros, 0)
+    scans := heap("\xff\xd8\xff\xdb\0\x43") # of 2000x2000 pixels of one color
+    defer free(scans)
+    for k in 0..65:
+        add_byte(scans, byte(k > 0))
+    scans += "\xff\xc2\0\x0b\x08\x07\xd0\x07\xd0\x01\x01\x11\0"
+    scans += "\xff\xc4\0\x14\0\x01" + zeros[:16]
+    scans += "\xff\xc4\0\x14\x10\x01" + zeros[:15] + "\xe0"
+    scans += "\xff\xda\0\x08\x01\x01\0\0\0\0" + zeros
+    for k in 1..=20:
+        if k == 16:
+            show("few scans", scans + "\xff\xd9")
+        scans += "\xff\xda\0\x08\x01\x01\0"
+        add_byte(scans, byte(k))
+        add_byte(scans, byte(k))
+        scans += zeros[:9]
+    show("too many scans", scans + "\xff\xd9")
+
+func changed(file: &bytesview, at: i64, part: &strview) -> &strview:
+    text := view(file)
+    return text[:at] + part + text[at + part.len:]
+
+func show(name: &strview, file: &bytesview):
+    picture := decode_jpg(file)
+    if picture is ImageError:
+        print(name, ": ", picture)
+        return
+    print(name, ": decoded")
+    free(picture)

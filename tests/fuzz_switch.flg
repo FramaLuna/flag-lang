@@ -171,11 +171,9 @@ func main():
         expected += h
         expected += "\n"
     code += "\nfunc main():\n    h: i64 = 0\n" + calls
-    path := dir_of(args()[0]) + "fuzz_switch_case.flg"
+    path := file_dir(args()[0]) + "fuzz_switch_case.flg"
     if write_file(path, code) is FsError:
         panic("cannot write " + path)
-    said: &str = heap("")
-    defer free(said)
     command: &list[&strview] = heap([])
     defer free(command)
     append(command, env("FLAGC") ifnull "build/flagc")
@@ -184,9 +182,9 @@ func main():
     for debug in [false, true]:
         if debug:
             append(command, "-debug")
-        said.len = 0
-        status := output(command, said)
-        if status is FsError or status != 0 or said != expected:
+        status, said := trust run_with_output(command)
+        defer free(said)
+        if status != 0 or said != expected:
             print(path, " printed with ", command[3:], ":")
             print(said)
             print("instead of:")

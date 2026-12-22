@@ -25,13 +25,13 @@ context wasm:
     elements: &map[&strview, i64] = heap({}) # the place in the table of each function that the code takes as a value
     functions: &map[&strview, i64] = heap({}) # the index of each function the code names, the thunk of an import that has one
     typed: &list[i64] = heap([]) # the type of each function: the imports, the procs, the builtins and the thunks
-    gives: &list[u8] = heap([]) # of each type, the type of what it gives back, or 0
+    gives: &list[byte] = heap([]) # of each type, the type of what it gives back, or 0
     located: &list[i64] = heap([]) # of each symbol of asm, where its data is or the place of its function in the table
     called: &list[i64] = heap([]) # of each symbol of asm, the index of its function
     indirect: bool # some code calls a function value
     stack: i64 # where the shadow stack ends, below where it starts
     heap_base: i64
-    locals: &list[u8] = heap([]) # the type of each local of the function, its parameters first
+    locals: &list[byte] = heap([]) # the type of each local of the function, its parameters first
     temps: &list[i64] = heap([]) # the local of each temp, or -1
     offsets: &list[i64] = heap([]) # where each temp that is a slot is in the frame, or -1
     frame: i64 # the bytes of the slots in the shadow stack
@@ -79,7 +79,7 @@ func assemble() -> &str|Fail:
         for piece in comp.pieces[d.first:d.first + d.count]:
             if piece.kind == Address:
                 try uses(piece.text, true, externs)
-    files: &map[&strview, &str] = heap({}) # the bytes of each file of @embed
+    files: &map[&strview, &bytes] = heap({}) # the bytes of each file of @embed
     defer free(files)
     defer for e in files:
         free(e.value)
@@ -126,19 +126,19 @@ func assemble() -> &str|Fail:
         put_name(imports, text(e)[1:text(e).len - 1])
         put_name(imports, name[1:])
         add_byte(imports, 0)
-        kinds: &list[u8] = heap([])
+        kinds: &list[byte] = heap([])
         defer free(kinds)
         gives := try foreign(imported, kinds)
-        host: &list[u8] = heap(kinds[:])
+        host: &list[byte] = heap(kinds[:])
         defer free(host)
         takes := hosted(imported, host, gives)
         for inst in comp.insts: # another declaration of the function takes and gives the same
             g := inst.node
             if inst.name == name and g != f and g != 0 and body(g) == 0:
-                others: &list[u8] = heap([])
+                others: &list[byte] = heap([])
                 defer free(others)
                 given := try foreign(inst, others)
-                hosts: &list[u8] = heap(others[:])
+                hosts: &list[byte] = heap(others[:])
                 defer free(hosts)
                 if signature(others, given) != signature(kinds, gives) or signature(hosts, hosted(inst, hosts, given)) != signature(host, takes):
                     _ = fail(text(max(f, g)) + " is declared with different types than before; a WebAssembly module can only import one host function per name, so declare it with the same types", at_of(max(f, g)))
@@ -160,11 +160,11 @@ func assemble() -> &str|Fail:
     for k, p in comp.procs:
         f := wasm.imports.len + k
         put(wasm.functions, p.name, f)
-        kinds: &list[u8] = heap([])
+        kinds: &list[byte] = heap([])
         defer free(kinds)
         for given in comp.passes[p.params:p.params + p.count]:
             append(kinds, passed(given.cls))
-        gives: u8 = 0
+        gives: byte = 0
         if p.cls >= AGG:
             append(kinds, 0x7e) # where the aggregate it gives back goes
         elif p.cls != Nothing:
@@ -172,7 +172,7 @@ func assemble() -> &str|Fail:
         append(wasm.typed, signature(kinds, gives))
         if not exported(p):
             continue
-        host: &list[u8] = heap(kinds[:])
+        host: &list[byte] = heap(kinds[:])
         defer free(host)
         takes := hosted(comp.insts[p.inst], host, gives)
         name := p.name
@@ -442,7 +442,7 @@ func assemble() -> &str|Fail:
             case Text:
                 bytes += piece.text
             case File:
-                bytes += trust files[piece.text]
+                bytes += view(trust files[piece.text])
     segments += segment(data, base, bytes)
     module: &str = heap("\0asm\x01\0\0\0")
     put_section(module, 1, types)
@@ -540,17 +540,17 @@ func builtin(name: &strview, code: *&str) -> i64:
         for k in 0..3:
             fetch(code, k)
         code.* += "\xfc\x0a\x00\x00\x20\x00"
-        return signature(ptr([u8(0x7e), 0x7e, 0x7e]), 0x7e)
+        return signature(ptr([byte(0x7e), 0x7e, 0x7e]), 0x7e)
     case "$memset": # memory.fill
         fetch(code, 0)
         code.* += "\x20\x01"
         fetch(code, 2)
         code.* += "\xfc\x0b\x00\x20\x00"
-        return signature(ptr([u8(0x7e), 0x7f, 0x7e]), 0x7e)
+        return signature(ptr([byte(0x7e), 0x7f, 0x7e]), 0x7e)
     case "$sqrt", "$floor", "$ceil", "$trunc":
         code.* += "\x20\x00"
         add_byte(code, rounding(name))
-        return signature(ptr([u8(0x7c)]), 0x7c)
+        return signature(ptr([byte(0x7c)]), 0x7c)
     case "$flag_heap_base":
         add_byte(code, 0x42)
         sleb(code, wasm.heap_base)
@@ -571,14 +571,14 @@ func builtin(name: &strview, code: *&str) -> i64:
         code.* += "\x40\x00"
         if not wasm.wide:
             add_byte(code, 0xac) # i64.extend_i32_s
-        return signature(ptr([u8(0x7e)]), 0x7e)
+        return signature(ptr([byte(0x7e)]), 0x7e)
     case "$flag_frame": # with no frames to read, the chain of a panic stays empty
         code.* += "\x42\x00"
         return signature([], 0x7e)
     return -1
 
 # the instruction of f64 that a function of C named name is, or 0
-func rounding(name: &strview) -> u8:
+func rounding(name: &strview) -> byte:
     switch name:
     case "$sqrt":
         return 0x9f
@@ -598,12 +598,12 @@ func fetch(code: *&str, k: i64):
         add_byte(code, 0xa7) # i32.wrap_i64
 
 # the index of the type of a function that takes params and gives result, or nothing when it is 0
-func signature(params: &listview[u8], result: u8) -> i64:
+func signature(params: &listview[byte], result: byte) -> i64:
     key: &str = heap("\x60")
     leb(key, u64(params.len))
     for p in params:
         add_byte(key, p)
-    add_byte(key, u8(result != 0))
+    add_byte(key, byte(result != 0))
     if result != 0:
         add_byte(key, result)
     found := wasm.type_ids[view(key)]
@@ -616,7 +616,7 @@ func signature(params: &listview[u8], result: u8) -> i64:
     return wasm.types.len - 1
 
 # the value type of a class of fn, where an aggregate goes by its address and an i8 or an i16 as an i32
-func valtype(k: i64) -> u8:
+func valtype(k: i64) -> byte:
     switch k:
     case Int64, Aggregate:
         return 0x7e
@@ -629,13 +629,13 @@ func valtype(k: i64) -> u8:
     return 0x7f
 
 # the value type that a value of the class c of comp passes as
-func passed(c: i64) -> u8:
+func passed(c: i64) -> byte:
     k, _ := class_of(c)
     return valtype(k)
 
 # the types of the function of an extern block that inst is, as the code calls it: what it takes into kinds, and what
 # it gives, or 0
-func foreign(inst: Inst, kinds: *&list[u8]) -> u8|Fail:
+func foreign(inst: Inst, kinds: *&list[byte]) -> byte|Fail:
     for c, taken in comp.items[inst.params:inst.params + params(inst.node)]:
         append(kinds, passed(try passing(taken.type, true, at_of(kid(inst.node, c)))))
     if inst.ret == VOID or inst.ret == NEVER:
@@ -644,7 +644,7 @@ func foreign(inst: Inst, kinds: *&list[u8]) -> u8|Fail:
 
 # the types a host gives and gets for the function inst, whose types in the code are kinds and gives: on wasm32 a
 # pointer is an i32, as the memory of a host is
-func hosted(inst: Inst, kinds: *&list[u8], gives: u8) -> u8:
+func hosted(inst: Inst, kinds: *&list[byte], gives: byte) -> byte:
     if wasm.wide:
         return gives
     k := 0
@@ -660,7 +660,7 @@ func hosted(inst: Inst, kinds: *&list[u8], gives: u8) -> u8:
 
 # the code of a function that takes kinds and gives gives by calling target, which wants wants and gives back back: a
 # pointer of the code is an i32 for a host of wasm32
-func thunk(target: i64, kinds: &listview[u8], gives: u8, wants: &listview[u8], back: u8) -> &str:
+func thunk(target: i64, kinds: &listview[byte], gives: byte, wants: &listview[byte], back: byte) -> &str:
     code: &str = heap("")
     for k, kind in kinds:
         add_byte(code, 0x20) # local.get
@@ -672,7 +672,7 @@ func thunk(target: i64, kinds: &listview[u8], gives: u8, wants: &listview[u8], b
     return code
 
 # a value of the type from as the type to: the low half of an i64, or an i32 extended with zeros
-func retype(code: *&str, from: u8, to: u8):
+func retype(code: *&str, from: byte, to: byte):
     if from == 0x7e and to == 0x7f:
         add_byte(code, 0xa7) # i32.wrap_i64
     elif from == 0x7f and to == 0x7e:
@@ -779,7 +779,7 @@ func enclose(x: i64, count: i64):
             first := k # its arguments go on the stack in order
             while first > 0 and is_arg(fn.blocks[b].ins[first - 1].op):
                 first -= 1
-            kinds: &list[u8] = heap([])
+            kinds: &list[byte] = heap([])
             for given in fn.blocks[b].ins[first:k]:
                 if given.op == Oargaggregate:
                     push(given.arg[1], Int64)
@@ -791,7 +791,7 @@ func enclose(x: i64, count: i64):
                 pad := fn.temps[i.to].result_slot
                 push(i.to if pad == EMPTY or wasm.offsets[pad] < 0 else pad, Int64)
                 append(kinds, 0x7e)
-            gives: u8 = 0
+            gives: byte = 0
             if ref_kind(a) == RefConstant and fn.constants[ref_value(a)].type == Addressed:
                 f := wasm.called[fn.constants[ref_value(a)].symbol]
                 g := f - wasm.imports.len - comp.procs.len
@@ -821,15 +821,15 @@ func enclose(x: i64, count: i64):
                 for r in i.arg:
                     push(r, kc)
                     push(r, kc)
-                    add_byte(out, FLOAT_COMPARES[Eqf if cmp == INT_CONDITIONS + Orderedf else Nef] + u8(6 * i64(kc == Float64)))
+                    add_byte(out, FLOAT_COMPARES[Eqf if cmp == INT_CONDITIONS + Orderedf else Nef] + byte(6 * i64(kc == Float64)))
                 add_byte(out, 0x71 if cmp == INT_CONDITIONS + Orderedf else 0x72) # and, or
             else:
                 push(a, kc)
                 push(i.arg[1], kc)
                 if cmp < INT_CONDITIONS:
-                    add_byte(out, INTEGER_COMPARES[cmp] + u8(11 * i64(kc == Int64)))
+                    add_byte(out, INTEGER_COMPARES[cmp] + byte(11 * i64(kc == Int64)))
                 else:
-                    add_byte(out, FLOAT_COMPARES[cmp - INT_CONDITIONS] + u8(6 * i64(kc == Float64)))
+                    add_byte(out, FLOAT_COMPARES[cmp - INT_CONDITIONS] + byte(6 * i64(kc == Float64)))
             if c == Int64:
                 add_byte(out, 0xad) # i64.extend_i32_u
         elif o >= Ovshli16 and o <= Ovsari32: # wasm counts a shift modulo the bits of a lane, where Flag shifts them all out
@@ -865,14 +865,14 @@ func enclose(x: i64, count: i64):
                 simd([0x1b, 0x1d, 0x1f, 0x21][c])
             else:
                 simd([0x15, 0x16, 0x18, 0x19, 0x1b, 0x1b][o - Ovgeti8])
-            add_byte(out, u8(ref_signed(i.arg[1])))
+            add_byte(out, byte(ref_signed(i.arg[1])))
             if c == Int64 and o != Ovget:
                 add_byte(out, 0xac if (o - Ovgeti8) % 2 == 0 else 0xad) # i64.extend_i32_s or _u
         elif o >= Ovseti8 and o <= Ovsetf64:
             push(a, Vector)
             push(i.arg[1], arg_class(i, 1))
             simd([0x17, 0x1a, 0x1c, 0x1e, 0x20, 0x22][o - Ovseti8])
-            add_byte(out, u8(lane))
+            add_byte(out, byte(lane))
         else:
             switch o:
             case Ocopy:
@@ -912,13 +912,13 @@ func enclose(x: i64, count: i64):
             case Of32toi, Of32tou, Of64toi, Of64tou: # saturating, where the native targets leave what each processor gives
                 push(a, arg_class(i, 0))
                 add_byte(out, 0xfc)
-                add_byte(out, u8(2 * i64(o >= Of64toi) + i64(o == Of32tou or o == Of64tou) + 4 * c))
+                add_byte(out, byte(2 * i64(o >= Of64toi) + i64(o == Of32tou or o == Of64tou) + 4 * c))
             case Oi32tof, Ou32tof, Oi64tof, Ou64tof:
                 push(a, arg_class(i, 0))
-                add_byte(out, u8(0xb2 + i64(o == Ou32tof or o == Ou64tof) + 2 * i64(o >= Oi64tof) + 5 * i64(c == Float64)))
+                add_byte(out, byte(0xb2 + i64(o == Ou32tof or o == Ou64tof) + 2 * i64(o >= Oi64tof) + 5 * i64(c == Float64)))
             case Ocast: # the bits, as the other kind
                 push(a, arg_class(i, 0))
-                add_byte(out, u8([0xbc, 0xbd, 0xbe, 0xbf][c]))
+                add_byte(out, byte([0xbc, 0xbd, 0xbe, 0xbf][c]))
             case Oselect:
                 push(a, c)
                 push(i.arg[1], c)
@@ -1079,7 +1079,7 @@ func br(what: i64):
     leb(wasm.out, u64(wasm.nest.len - 1 - k))
 
 # the opcode of each instruction from Oadd to Oshl, of the classes w, l, s and d
-ARITHMETIC: array[u8, 56] = [
+ARITHMETIC: array[byte, 56] = [
     0x6a, 0x7c, 0x92, 0xa0, # add
     0x6b, 0x7d, 0x93, 0xa1, # sub
     0, 0, 0x8c, 0x9a, # neg, of floats
@@ -1096,10 +1096,10 @@ ARITHMETIC: array[u8, 56] = [
     0x74, 0x86, 0, 0] # shl
 
 # the i32 comparison of each one of fn from Cieq to Ciult, and i64 is 11 more
-INTEGER_COMPARES: array[u8, 10] = [0x46, 0x47, 0x4e, 0x4a, 0x4c, 0x48, 0x4f, 0x4b, 0x4d, 0x49]
+INTEGER_COMPARES: array[byte, 10] = [0x46, 0x47, 0x4e, 0x4a, 0x4c, 0x48, 0x4f, 0x4b, 0x4d, 0x49]
 
 # the f32 comparison of each one of fn from Cfeq to Cfne, and f64 is 6 more
-FLOAT_COMPARES: array[u8, 6] = [0x5b, 0x60, 0x5e, 0x5f, 0x5d, 0x5c]
+FLOAT_COMPARES: array[byte, 6] = [0x5b, 0x60, 0x5e, 0x5f, 0x5d, 0x5c]
 
 # the simd opcode of each instruction from Ovaddb to Ovitos
 VECTOR: array[u8, 56] = [
@@ -1122,10 +1122,10 @@ func load(o: i64, c: i64, offset: i64):
         simd(0x00)
         aligned(16, offset)
     elif o == Oload or o == Oatomicload:
-        add_byte(wasm.out, u8([0x28, 0x29, 0x2a, 0x2b][c]))
+        add_byte(wasm.out, byte([0x28, 0x29, 0x2a, 0x2b][c]))
         aligned(4 << wide(c), offset)
     else:
-        add_byte(wasm.out, u8([0x2c, 0x30, 0x2d, 0x31, 0x2e, 0x32, 0x2f, 0x33, 0x28, 0x34, 0x28, 0x35][2 * (o - Oloadi8) + c]))
+        add_byte(wasm.out, byte([0x2c, 0x30, 0x2d, 0x31, 0x2e, 0x32, 0x2f, 0x33, 0x28, 0x34, 0x28, 0x35][2 * (o - Oloadi8) + c]))
         aligned(1 << ((o - Oloadi8) / 2), offset)
 
 # a store of the instruction o, of the value on the stack to the address under it plus offset
@@ -1134,7 +1134,7 @@ func store(o: i64, offset: i64):
         simd(0x0b)
         aligned(16, offset)
     else:
-        add_byte(wasm.out, u8([0x3a, 0x3b, 0x36, 0x37, 0x38, 0x39][o - Ostorei8]))
+        add_byte(wasm.out, byte([0x3a, 0x3b, 0x36, 0x37, 0x38, 0x39][o - Ostorei8]))
         aligned([1, 2, 4, 8, 4, 8][o - Ostorei8], offset)
 
 # a ref as a value of the class k: an i32 from an i64 is its low half, as the backend reads it, and an i64 from an i32,
@@ -1230,7 +1230,7 @@ func i64_const(n: i64):
     sleb(wasm.out, n)
 
 # local.get, local.set or local.tee of the local k
-func local_op(code: u8, k: i64):
+func local_op(code: byte, k: i64):
     add_byte(wasm.out, code)
     leb(wasm.out, u64(k))
 
@@ -1239,16 +1239,16 @@ func aligned(size: i64, offset: i64):
     align := 0
     while 1 << align < size:
         align += 1
-    add_byte(wasm.out, u8(align))
+    add_byte(wasm.out, byte(align))
     leb(wasm.out, u64(offset))
 
 # a segment of the data at base, without the zeros at its ends that memory starts with, and 1 when it has a byte that is not zero
 func segment(out: *&str, base: i64, bytes: &strview) -> i64:
     first := 0
     last := bytes.len
-    while first < last and items(bytes)[first] == 0:
+    while first < last and bytes[first] == 0:
         first += 1
-    while last > first and items(bytes)[last - 1] == 0:
+    while last > first and bytes[last - 1] == 0:
         last -= 1
     if first == last:
         return 0
@@ -1259,7 +1259,7 @@ func segment(out: *&str, base: i64, bytes: &strview) -> i64:
     out.* += bytes[first:last]
     return 1
 
-func put_section(out: *&str, id: u8, content: &strview):
+func put_section(out: *&str, id: byte, content: &strview):
     add_byte(out, id)
     leb(out, u64(content.len))
     out.* += content
@@ -1271,17 +1271,17 @@ func put_name(out: *&str, name: &strview):
 # n in the size bytes that hold it, the low one first
 func little(out: *&str, n: i64, size: i64):
     for k in 0..size:
-        add_byte(out, u8(n >> (8 * k) and 0xff))
+        add_byte(out, byte(n >> (8 * k) and 0xff))
 
 # LEB128: seven bits in each byte, the low ones first, and the top bit says that more follow
 func leb(out: *&str, n: u64):
     while n >= 0x80:
-        add_byte(out, u8(n and 0x7f or 0x80))
+        add_byte(out, byte(n and 0x7f or 0x80))
         n = n >> 7
-    add_byte(out, u8(n))
+    add_byte(out, byte(n))
 
 func sleb(out: *&str, n: i64):
     while n < -64 or n >= 64:
-        add_byte(out, u8(n and 0x7f or 0x80))
+        add_byte(out, byte(n and 0x7f or 0x80))
         n = n >> 7
-    add_byte(out, u8(n and 0x7f))
+    add_byte(out, byte(n and 0x7f))

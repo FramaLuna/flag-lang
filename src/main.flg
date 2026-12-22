@@ -15,7 +15,7 @@ type Token:
 
 type Source:
     path: &str
-    code: &str
+    code: &strview
     start: i64
     module: &strview
     library: bool
@@ -58,7 +58,7 @@ type Sym:
     shape: u64 # of the parameters and the where of a function
 
 type enum TypeKind:
-    Void, Bool, Int, Uint, Float, Ptr, Func, Bytes, Struct, Fat, Union, Untagged, Array, Simd, Thread, Given, Atomic
+    Void, Bool, Int, Uint, Float, Ptr, Func, Struct, Fat, Union, Untagged, Array, Simd, Thread, Given, Atomic
 
 type Type:
     kind: TypeKind
@@ -120,13 +120,14 @@ type Ins:
     number: bool
     copy: bool
     ghost: bool
+    still: bool # a call that changes nothing its caller can read
     member: u32
 
 type Pass:
     cls: i64
     arg: Arg
     number: bool
-    value: i64 # of a parameter, the struct or array that the function takes by value, else VOID
+    value: i64 # what goes by value in the memory that arg points to, a struct or an array for a parameter, else VOID
 
 type enum PieceKind:
     Zeros, Number, Address, Text, File
@@ -177,6 +178,7 @@ type Proc:
     inst: i64
     export: bool
     recursive: bool
+    still: bool # it changes nothing its callers can read
 
 type Local:
     name: &strview
@@ -237,6 +239,7 @@ context comp:
     insts: &list[Inst] = heap([])
     inst_ids: &map[&strview, i64] = heap({})
     inst_binds: &list[Item] = heap([])
+    passing: bool # it looks for the operator = that takes an argument to its parameter
     chosen: &map[&strview, i64] = heap({})
     resolving: &list[i64] = heap([])
     spelled: i64
@@ -298,10 +301,10 @@ context comp:
     warn: &strview = "warning: "
 
 extern "c":
-    func realpath(path: cstr, into: *u8) -> cstr
+    func realpath(path: cstr, into: *byte) -> cstr
     func _wfullpath(into: wstr, path: wstr, size: i64) -> wstr
     func getpid() -> i32
-    func flag_embedded(index: i64, name: *cstr, size: *i64) -> *bytes
+    func flag_embedded(index: i64, name: *cstr, size: *i64) -> *byte
     func flag_version() -> cstr
     func flag_stamp() -> cstr
     func flag_target() -> cstr
@@ -379,12 +382,12 @@ func main() -> i32:
             print("flag ", view(flag_version()))
             return 0
         elif a == "-docs":
-            folder: &str = heap(dir_of(executable()))
+            folder: &str = heap(file_dir(program_path()))
             folder += "../docs"
-            if not exists(join_path(folder, "Reference.md")): # a docs folder beside bin that lacks it is someone else's
+            if not path_exists(join_path(folder, "Reference.md")): # a docs folder beside bin that lacks it is someone else's
                 library := cached_library()
                 folder = join_path(library, "docs")
-                if not exists(join_path(library, "core.flg")) or make_dir(view(folder)) is FsError or not unpack(view(folder), true):
+                if not path_exists(join_path(library, "core.flg")) or make_dir(view(folder)) is FsError or not unpack(view(folder), true):
                     eprint(comp.err, "failed to unpack documentation into ", folder)
                     return 1
             print(real_path(view(folder)))
@@ -404,7 +407,7 @@ func main() -> i32:
                 line += " " + b
             eprint(comp.err, "'--' passes arguments to 'run' or test filters to 'test', so it requires 'run' or 'test' first: ", line)
             return 2
-        elif starts_with(a, "-") or exists(a):
+        elif starts_with(a, "-") or path_exists(a):
             line: &str = heap("flagc")
             moved := false
             for j in 1..arguments.len:
@@ -480,7 +483,7 @@ func main() -> i32:
         for e in texts:
             if ends_with(e.key, ".flg") and starts_with(e.key, root) and e.key.len > root.len + 1:
                 inner := e.key[root.len:]
-                if items(inner)[0] == '/' or items(inner)[0] == '\\':
+                if inner[0] == '/' or inner[0] == '\\':
                     append(found, join_path(input, inner))
         if found.len == 0:
             eprint(comp.err, "directory ", input, " contains no .flg files")
@@ -504,10 +507,10 @@ func main() -> i32:
         output += "/flag-run-" + getpid() + suffix
     elif output.len == 0:
         output = "a" + suffix
-    builtin: &strview = "void null bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bytes cstr wstr emptyarray emptyfixmap IterationEnd never bool8 bool16 bool32 bool64"
+    builtin: &strview = "void null bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 byte cstr wstr emptyarray emptyfixmap IterationEnd never bool8 bool16 bool32 bool64"
     start := 0
     for k in 0..=builtin.len:
-        if k == builtin.len or items(builtin)[k] == ' ':
+        if k == builtin.len or builtin[k] == ' ':
             id := comp.types.len
             t := Type{kind = Void, name = builtin[start:k], align = 1}
             if id == BOOL:
@@ -522,12 +525,13 @@ func main() -> i32:
             elif id >= F32 and id <= F64:
                 t.kind = Float
                 t.size = 4 * (id - F32 + 1)
-            elif id == BYTES:
-                t.kind = Bytes
+            elif id == BYTE:
+                t.kind = Uint
+                t.size = 1
             elif id == CSTR or id == WSTR:
                 t.kind = Ptr
                 t.size = 8
-                t.elem = U8 + id - CSTR # u8 or u16
+                t.elem = BYTE if id == CSTR else U16
             elif id >= BOOL8:
                 t.kind = Bool
                 t.size = 1 << (id - BOOL8)
@@ -538,14 +542,14 @@ func main() -> i32:
     nothing: Sym
     append(comp.syms, nothing)
     finish(begin(Void, 0)) # node 0 is no node, as symbol 0 is no symbol
-    comp.library = dir_of(executable())
+    comp.library = file_dir(program_path())
     comp.library += "../lib/"
     here := current_dir() + "/"
     if starts_with(view(comp.library), here):
         comp.library = comp.library[here.len:]
-    if not exists(join_path(comp.library, "core.flg")):
+    if not path_exists(join_path(comp.library, "core.flg")):
         comp.library = cached_library()
-        if not exists(join_path(comp.library, "core.flg")):
+        if not path_exists(join_path(comp.library, "core.flg")):
             eprint(comp.err, "failed to unpack standard library into ", comp.library)
             return 1
     core: &str = heap(join_path(comp.library, "core.flg"))
@@ -564,7 +568,7 @@ func main() -> i32:
         if u.path.len == 0:
             continue
         if not is_dir(u.path):
-            if exists(join_path(comp.library, u.module + ".flg")):
+            if path_exists(join_path(comp.library, u.module + ".flg")):
                 _ = fail("directory " + u.path + " not found; standard library module " + u.module + " is imported without quotes: use " + u.module, u.at)
             else:
                 _ = fail("directory " + u.path + " not found; relative 'use' paths are resolved from this file's directory", u.at)
@@ -584,7 +588,7 @@ func main() -> i32:
                 if ends_with(name, ".flg"):
                     append(found, join_path(u.path, name))
         for e in texts:
-            unsaved := join_path(u.path, base_name(e.key))
+            unsaved := join_path(u.path, file_name(e.key))
             if ends_with(unsaved, ".flg") and real_path(unsaved) == e.key:
                 append(found, unsaved)
         if found.len == 0:
@@ -608,7 +612,7 @@ func main() -> i32:
             continue
         known := false
         path: &str = heap(join_path(comp.library, written(u.module) + ".flg"))
-        fresh := exists(view(path))
+        fresh := path_exists(view(path))
         for f in comp.files:
             known = known or f.module == u.module
             fresh = fresh and not (f.library and f.path == path)
@@ -617,7 +621,8 @@ func main() -> i32:
                 return 1
             known = comp.files[-1].module == u.module
         if not known:
-            _ = fail("module " + u.module + " not found in project files or standard library (" + u.module + ".flg)", u.at)
+            moved: &strview = "; it has been renamed to bitset" if u.module == "bits" else ""
+            _ = fail("module " + u.module + " not found in project files or standard library (" + u.module + ".flg)" + moved, u.at)
             return 1
     if query is &strview:
         parts := split(query, ":")
@@ -641,11 +646,11 @@ func main() -> i32:
         first := 0
         row := 1
         while row < line and first < code.len:
-            if items(code)[first] == '\n':
+            if code[first] == '\n':
                 row += 1
             first += 1
         last := first
-        while last < code.len and items(code)[last] != '\n':
+        while last < code.len and code[last] != '\n':
             last += 1
         if row < line:
             eprint(comp.err, "-at ", query, " is past end of file (last line is ", row, ")")
@@ -660,6 +665,7 @@ func main() -> i32:
                 comp.asked = t + 1
     failed := gen_program(check, testing) is Fail
     if memory and not failed:
+        embed(false)
         check_memory()
     if comp.asked != 0:
         for s in comp.syms:
@@ -720,8 +726,8 @@ func main() -> i32:
             append(folders, rest[k + 1])
     append(folders, comp.library)
     for f in comp.files:
-        if not f.library and is_dir(dir_of(view(f.path))): # a file of the overlay may sit in a folder not made yet
-            append(folders, dir_of(view(f.path)))
+        if not f.library and is_dir(file_dir(view(f.path))): # a file of the overlay may sit in a folder not made yet
+            append(folders, file_dir(view(f.path)))
     for f in folders:
         append(link, "-L" + f)
     for l in comp.libs:
@@ -734,7 +740,7 @@ func main() -> i32:
         else:
             path := ""
             for f in folders:
-                if path.len == 0 and exists(join_path(f, l)):
+                if path.len == 0 and path_exists(join_path(f, l)):
                     path = join_path(f, l)
             if path.len == 0:
                 eprint(comp.err, "library file ", l, " not found in search directories: ", join(folders, ", "))
@@ -748,7 +754,7 @@ func main() -> i32:
         append(link, r)
     if not ran(link, linking):
         return 1
-    if apart and exists(view(output)) and not ran(ptr(["dsymutil", view(output)]), ", -debug on macOS keeps the DWARF in " + output + ".dSYM with dsymutil"):
+    if apart and path_exists(view(output)) and not ran(ptr(["dsymutil", view(output)]), "; -debug on macOS uses dsymutil to store debug info in " + output + ".dSYM"):
         return 1
     if not keep:
         _ = remove_file(view(asm_file))
@@ -822,16 +828,20 @@ func main() -> i32:
     return code
 
 # each test reads the end of its input and writes to a pipe, the output and the errors in the order it wrote them
-func run_tests(queue: *Channel[i64, 64], commands: &listview[&list[&strview]], codes: &listview[i32|FsError], said: &listview[&str]):
+func run_tests(queue: *Channel[i64, 64], commands: &listview[&list[&strview]], codes: &listslice[i32|FsError], said: &listslice[&str]):
     for j in queue:
-        p := start(commands[j])
+        p := spawn(commands[j])
         if p is FsError:
             codes[j] = p
             continue
         close(p.input)
-        got := 1
-        while got > 0:
-            got = read(p.output, ptr(said[j]), 65536) iferror 0
+        ended := false
+        while not ended:
+            with scratch():
+                part := read_bytes(p.output, 65536) iferror null
+                ended = part is null
+                if part is &bytesview:
+                    said[j] += view(part)
         close(p.output)
         codes[j] = wait(p)
 
@@ -850,7 +860,7 @@ func cached_library() -> &str:
         root += "/.cache"
     folder: &str = heap(join_path(root, "flag/"))
     folder += view(flag_stamp()) + "/"
-    if not exists(join_path(folder, "core.flg")):
+    if not path_exists(join_path(folder, "core.flg")):
         part: &str = heap(folder[:-1])
         part += ".part" + getpid()
         _ = make_dir(view(part))
@@ -872,11 +882,11 @@ func unpack(folder: &strview, docs: bool) -> bool:
     data := flag_embedded(k, ptr(name), ptr(size))
     while data as u64 != 0:
         if starts_with(view(name), "docs/") == docs:
-            path: &str = heap(join_path(folder, base_name(view(name))))
-            if not exists(view(path)):
+            path: &str = heap(join_path(folder, file_name(view(name))))
+            if not path_exists(view(path)):
                 part: &str = heap(path)
                 part += ".part" + getpid()
-                file: &strview
+                file: &bytesview
                 file = data
                 file.len = size
                 whole = write_file(view(part), file) is null and rename_file(view(part), view(path)) is null and whole
@@ -893,18 +903,18 @@ func ran(command: &listview[&strview], why: &strview) -> bool:
     return code == 0
 
 func real_path(path: &strview) -> &strview where not @windows():
-    found := realpath(cstr(path), 0 as *u8)
+    found := realpath(cstr(path), 0 as *byte)
     if found as u64 != 0:
         return view(found)
-    folder := dir_of(path)
+    folder := file_dir(path)
     if folder == "./":
-        here := realpath(".", 0 as *u8)
+        here := realpath(".", 0 as *byte)
         if here as u64 == 0:
             return path
         return heap(join_path(view(here), path))
     if folder == "/" or folder == path:
         return path
-    return heap(join_path(real_path(folder[:-1]), base_name(path)))
+    return heap(join_path(real_path(folder[:-1]), file_name(path)))
 
 func real_path(path: &strview) -> &strview where @windows():
     found := _wfullpath(0 as wstr, wstr(path), 0)
@@ -922,20 +932,19 @@ func load(path: &strview, loaded: *&map[&strview, i64], texts: &map[&strview, &s
     try add_file(heap(path), read_source(path, texts), false)
     return comp.files.len - 1
 
-func read_source(path: &strview, texts: &map[&strview, &strview]) -> &str|FsError:
+func read_source(path: &strview, texts: &map[&strview, &strview]) -> &strview|FsError:
     code := texts[real_path(path)] ifnull view(try read_file(path))
-    if starts_with(code, "\xef\xbb\xbf"):
-        code = code[3:]
-    return heap(code)
+    return code[3:] if starts_with(code, "\xef\xbb\xbf") else code
 
-func add_file(path: &str, code: &str|FsError, library: bool) -> Fail?:
-    if code is &str:
+func add_file(path: &str, code: &strview|FsError, library: bool) -> Fail?:
+    if code is &strview:
         start := 0
         if comp.files.len > 0:
             last := comp.files[-1]
             start = last.start + last.code.len + 1
         own: &str = heap("")
-        for b in items(base_name(view(path))):
+        name: &bytesview = file_name(view(path))
+        for b in name:
             if is_letter(b) or is_digit(b) or b == '.':
                 add_byte(own, b)
             else:
@@ -967,14 +976,13 @@ func show(at: i64):
         show(blamed)
         eprint(comp.note, "failed here inside library generic ", text(comp.insts[comp.inst].node), " with ", made(comp.inst))
     f := comp.files[file_of(at)]
-    bytes := items(f.code)
     local := at - f.start
     first := line_start(at) - f.start
     line: &str = heap("")
     pad: &str = heap("")
     i := first
-    while i < f.code.len and bytes[i] != '\n':
-        b := bytes[i]
+    while i < f.code.len and f.code[i] != '\n':
+        b := f.code[i]
         if b < ' ' and b != '\t':
             b = ' '
         add_byte(line, b)
@@ -1017,13 +1025,13 @@ func line_of(at: i64) -> i64:
         line = comp.tokens[low].line
         from = comp.tokens[low].at
     for i in from..at:
-        if items(f.code)[i - f.start] == '\n':
+        if f.code[i - f.start] == '\n':
             line += 1
     return line
 
 func line_start(at: i64) -> i64:
     f := comp.files[file_of(at)]
-    while at > f.start and items(f.code)[at - f.start - 1] != '\n':
+    while at > f.start and f.code[at - f.start - 1] != '\n':
         at -= 1
     return at
 

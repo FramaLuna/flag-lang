@@ -1,0 +1,63 @@
+use gpudraw
+use window
+
+func main():
+    w := open_window("turned test", 160, 120)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    s := open_gpu_screen(w)
+    if s is DrawError: # no GPU on this machine
+        return
+    defer close_gpu_screen(s)
+    if not frame(s):
+        return
+    t := new_target(s, 64, 64)
+    both: array[u8, 8] = [RED.r, RED.g, RED.b, 255, BLUE.r, BLUE.g, BLUE.b, 255]
+    sides := texture_from_pixels(s, 2, 1, both[:], false)
+    whole := Rect{0.0, 0.0, 2.0, 1.0}
+    plain := texture_from_pixels(s, 1, 1, both[:4], false)
+    last: &list[u8] = heap([])
+    for turn in 0..12: # each even turn draws what the odd one after it must repeat
+        _ = frame(s)
+        begin_target(s, t)
+        switch turn:
+        case 0:
+            fill_rect(s, 20.0, 10.0, 30.0, 12.0, RED, rotation = 90.0)
+        case 1:
+            fill_rect(s, 29.0, 1.0, 12.0, 30.0, RED)
+        case 2:
+            fill_rect(s, 20.0, 10.0, 30.0, 12.0, RED, rotation = 90.0, around = Point{20.0, 10.0})
+        case 3:
+            fill_rect(s, 8.0, 10.0, 12.0, 30.0, RED)
+        case 4:
+            fill_rect(s, 20.0, 10.0, 30.0, 12.0, RED, around = Point{0.0, 0.0})
+        case 5:
+            fill_rect(s, 20.0, 10.0, 30.0, 12.0, RED)
+        case 6:
+            draw_texture_part(s, sides, whole, Rect{20.0, 20.0, 20.0, 10.0}, 180.0, WHITE, around = Point{20.0, 20.0})
+        case 7:
+            fill_rect(s, 10.0, 10.0, 10.0, 10.0, RED)
+            fill_rect(s, 0.0, 10.0, 10.0, 10.0, BLUE)
+        case 8:
+            draw_texture_part(s, sides, whole, Rect{20.0, 20.0, 20.0, 10.0}, 25.0, WHITE)
+        case 9:
+            draw_texture_part(s, sides, whole, Rect{20.0, 20.0, 20.0, 10.0}, 25.0, WHITE, around = Point{30.0, 25.0})
+        case 10: # the halves leave no line between them
+            draw_texture_part(s, plain, Rect{0.0, 0.0, 1.0, 1.0}, Rect{10.0, 20.0, 20.0, 20.0}, 35.0, WHITE, around = Point{10.0, 20.0})
+            draw_texture_part(s, plain, Rect{0.0, 0.0, 1.0, 1.0}, Rect{30.0, 20.0, 20.0, 20.0}, 35.0, WHITE, around = Point{10.0, 20.0})
+        case 11:
+            draw_texture_part(s, plain, Rect{0.0, 0.0, 1.0, 1.0}, Rect{10.0, 20.0, 40.0, 20.0}, 35.0, WHITE, around = Point{10.0, 20.0})
+        case:
+            pass
+        end_target(s)
+        image := read_target(s, t).pixels
+        if turn % 2 == 1:
+            for k in 0..64 * 64: # the color of a pixel that hardly shows is rounded
+                for part in 0..4:
+                    if abs(i64(image[k * 4 + part]) - i64(last[k * 4 + part])) > 2:
+                        print("turn ", turn, ": pixel ", k % 64, ", ", k / 64, " is ", last[k * 4:k * 4 + 4], " instead of ", image[k * 4:k * 4 + 4])
+                        break 2
+        free(last)
+        last = image
+    free(last)

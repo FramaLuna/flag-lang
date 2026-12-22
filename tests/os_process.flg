@@ -22,7 +22,7 @@ func child() -> i32:
 func me(what: &strview, more: &listview[&strview]) -> &listview[&strview]:
     program: &list[&strview] = heap([])
     defer free(program)
-    me := executable()
+    me := program_path()
     if ends_with(me, ".exe"):
         me = me[:-4] # on Windows a name without an extension is a .exe
     append(program, me)
@@ -34,7 +34,7 @@ func main() -> i32:
     if args().len > 1:
         return child()
     nothing: &list[&strview] = heap([])
-    echo := start(me("echo", nothing))
+    echo := spawn(me("echo", nothing))
     if echo is FsError:
         print(echo)
         return 1
@@ -46,15 +46,15 @@ func main() -> i32:
     print(read_line(echo.output), " ", read_line(echo.output))
     close(echo.output)
     print(wait(echo), " ", echo.id)
-    three := start(me("exit", nothing)) iferror Process{}
+    three := spawn(me("exit", nothing)) iferror Process{}
     while not done(three):
         sleep(0.001)
     print(wait(three))
     write(three.input, "nobody reads this") # an error, not a signal that ends this program
-    print(flush(three.input) is FsError)
+    print(flush_file(three.input) is FsError)
     close(three.input)
     close(three.output)
-    quoted := start(me("args", ptr(["a b", "", "c\"d", "e\\", "\\\"f"]))) iferror Process{}
+    quoted := spawn(me("args", ptr(["a b", "", "c\"d", "e\\", "\\\"f"]))) iferror Process{}
     close(quoted.input)
     while true:
         line := read_line(quoted.output)
@@ -63,13 +63,13 @@ func main() -> i32:
         print(line)
     close(quoted.output)
     print(wait(quoted))
-    slow := start(me("sleep", nothing)) iferror Process{}
+    slow := spawn(me("sleep", nothing)) iferror Process{}
     began := clock()
     kill(slow)
     print(wait(slow), " ", clock() - began < 10.0)
     close(slow.input)
     close(slow.output)
-    print(start(nothing))
-    missing := start(ptr(["flag-surely-not-a-program"]))
+    print(spawn(nothing))
+    missing := spawn(ptr(["flag-surely-not-a-program"]))
     print(missing)
     return 0

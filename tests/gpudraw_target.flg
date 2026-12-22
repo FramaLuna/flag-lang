@@ -1,28 +1,28 @@
 use gpudraw
-use png
+use image
 use window
 
-func at(image: Image, x: i32, y: i32) -> Color:
-    k := (i64(y) * i64(image.width) + i64(x)) * 4
-    return Color{image.pixels[k], image.pixels[k + 1], image.pixels[k + 2], image.pixels[k + 3]}
+func at(picture: Image, x: i32, y: i32) -> Color:
+    k := (i64(y) * i64(picture.width) + i64(x)) * 4
+    return Color{picture.pixels[k], picture.pixels[k + 1], picture.pixels[k + 2], picture.pixels[k + 3]}
 
-func expect(image: Image, x: i32, y: i32, wanted: Color, what: &strview):
-    got := at(image, x, y)
+func expect(picture: Image, x: i32, y: i32, wanted: Color, what: &strview):
+    got := at(picture, x, y)
     if got != wanted:
         print(what, ": ", got, " instead of ", wanted)
 
 func main():
-    w := open("draw test", 160, 120)
+    w := open_window("draw test", 160, 120)
     if w is WindowError: # no display on this machine
         return
     defer close(w)
-    before := open_screen(w)
+    before := open_gpu_screen(w)
     if before is DrawError: # no GPU on this machine
         return
     if frame(before):
         clear(before, RED)
-    close_screen(before)
-    s := open_screen(w)
+    close_gpu_screen(before)
+    s := open_gpu_screen(w)
     if s is DrawError:
         print("the window takes no second screen: ", s.reason)
         return
@@ -40,19 +40,19 @@ func main():
         end_target(s)
         clear(s, GRAY)
         draw_texture(s, shapes.texture, 10.0, 10.0, WHITE)
-    image := read_target(s, shapes)
-    expect(image, 32, 10, RED, "the rectangle")
-    expect(image, 32, 48, BLUE, "the middle of the circle")
-    expect(image, 0, 40, WHITE, "the border")
-    expect(image, 10, 60, TRANSPARENT, "outside the shapes")
-    copy := decode_png(encode_png(image))
-    if copy is PngError:
+    picture := read_target(s, shapes)
+    expect(picture, 32, 10, RED, "the rectangle")
+    expect(picture, 32, 48, BLUE, "the middle of the circle")
+    expect(picture, 0, 40, WHITE, "the border")
+    expect(picture, 10, 60, TRANSPARENT, "outside the shapes")
+    copy := decode_png(encode_png(picture))
+    if copy is ImageError:
         print("the png of the target does not read back: ", copy.reason)
-    elif copy.pixels != image.pixels:
+    elif copy.pixels != picture.pixels:
         print("the png of the target reads back other pixels")
     else:
-        png.free(copy)
-    png.free(image)
+        free(copy)
+    free(picture)
     text := read_target(s, words)
     inked := 0
     for k in 0..i64(text.width) * i64(text.height):
@@ -63,13 +63,13 @@ func main():
     if frame(s): # a target read halfway keeps what it has
         begin_target(s, shapes)
         fill_rect(s, 0.0, 0.0, 64.0, 64.0, RED)
-        png.free(read_target(s, shapes))
+        free(read_target(s, shapes))
         fill_rect(s, 32.0, 0.0, 32.0, 64.0, BLUE)
         end_target(s)
     halves := read_target(s, shapes)
     expect(halves, 10, 10, RED, "what was drawn before the target was read")
     expect(halves, 50, 10, BLUE, "what was drawn after the target was read")
-    png.free(halves)
+    free(halves)
     if frame(s): # what drew a texture before its update keeps the pixels it had
         texture := texture_from_pixels(s, 1, 1, ptr([RED.r, RED.g, RED.b, RED.a]), false)
         begin_target(s, shapes)
@@ -82,7 +82,7 @@ func main():
     updated := read_target(s, shapes)
     expect(updated, 10, 10, RED, "the texture before its update")
     expect(updated, 50, 10, BLUE, "the texture after its update")
-    png.free(updated)
+    free(updated)
     if frame(s): # edges that fade, and one layer of color inside
         begin_target(s, shapes)
         fill_polygon(s, ptr([Point{4.0, 4.0}, Point{20.0, 4.0}, Point{20.0, 20.0}, Point{4.0, 20.0}]), RED)
@@ -111,7 +111,7 @@ func main():
                 faded += 1
         if solid < 150 or faded < 20:
             print("the shape of green ", part.4, " has ", solid, " solid and ", faded, " faded pixels")
-    png.free(soft)
+    free(soft)
     if frame(s): # through a camera an edge still fades over a pixel of the target
         begin_target(s, shapes)
         set_camera(s, Camera{x = 0.0, y = 0.0, zoom = 8.0})
@@ -134,9 +134,34 @@ func main():
             edge += 1
     if edge < 40:
         print("the edge of a circle that the camera makes smaller has ", edge, " faded pixels")
-    png.free(seen)
+    free(seen)
+    if frame(s): # each corner has its color, and nothing is drawn outside the round ones
+        begin_target(s, shapes)
+        gradient_round_rect(s, 0.0, 0.0, 64.0, 64.0, 16.0, RED, RED, BLUE, BLUE)
+        end_target(s)
+    blended := read_target(s, shapes)
+    expect(blended, 0, 0, TRANSPARENT, "outside the round corner")
+    top := at(blended, 32, 0)
+    middle := at(blended, 32, 32)
+    bottom := at(blended, 32, 63)
+    if top.r < 220 or middle.r < 100 or middle.r > 130 or bottom.r > 10 or bottom.b < 230:
+        print("the gradient goes from ", top, " through ", middle, " to ", bottom)
+    free(blended)
+    inks: array[i64, 2]
+    for k, shift in [0.0, 0.4]: # a letter lands on whole pixels, so its edges stay as they are
+        if frame(s):
+            begin_target(s, words)
+            draw_text(s, font, "o", 4.0 + shift, 4.0 + shift, WHITE)
+            end_target(s)
+        letter := read_target(s, words)
+        for p in 0..letter.pixels.len / 4:
+            if letter.pixels[p * 4 + 3] > 0:
+                inks[k] += 1
+        free(letter.pixels)
+    if inks[0] == 0 or inks[0] != inks[1]:
+        print("the letter has ", inks[0], " pixels, and ", inks[1], " between two pixels")
     width, height := measure_text(s, font, "Flag")
     if width < 50.0 or width > 90.0 or height < 30.0 or height > 45.0:
         print("Flag at 32 pixels measures ", width, " by ", height)
-    png.free(text)
-    close_screen(s)
+    free(text)
+    close_gpu_screen(s)

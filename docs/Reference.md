@@ -39,12 +39,12 @@ The exact rules of the Flag language, its memory model, and the `flagc` compiler
 1. **Lexing** (`src/lex.flg`): cuts each source file into tokens.
 2. **Parsing** (`src/parse.flg`): builds the syntax tree of the program.
 3. **Type checking and IR generation** (`src/types.flg`, `src/gen.flg`, `src/call.flg`): checks types and builds, in memory, one list of instructions for the whole program: those of the backend, by their numbers and classes, with labels, the jumps that end a block, and marks that only `-memory` reads.
-4. **Optimization and code emission** (`src/ir.flg`, `src/backend/`): inlines small functions (see [Inlining](#inlining)) unless `-debug` is enabled, drops the marks and the blocks that only jump on, cuts each function into the blocks of the backend, then runs the passes of the backend on it: SSA construction, slot promotion, load and copy elimination, global value numbering and code motion, if-conversion, the calling convention, instruction selection, spilling, register allocation, and the assembly (see [The backend](#the-backend)). For WebAssembly, `src/wasm.flg` writes the module from the SSA that the optimizations leave (see [WebAssembly](#webassembly)).
+4. **Optimization and code emission** (`src/ir.flg`, `src/backend/`): inlines the functions marked `inline`, and small ones too unless `-debug` is enabled (see [Inlining](#inlining)), drops the marks and the blocks that only jump on, cuts each function into the blocks of the backend, then runs the passes of the backend on it: slot promotion, jump threading, SSA construction, load and copy elimination, global value numbering and code motion, if-conversion, the calling convention, instruction selection, spilling, register allocation, and the assembly (see [The backend](#the-backend)). For WebAssembly, `src/wasm.flg` writes the module from the SSA that the optimizations leave (see [WebAssembly](#webassembly)).
 5. **Assembling and linking**: the system C compiler assembles the `.s` file and links it with the C library. A WebAssembly module needs neither.
 
 Two flags insert extra passes:
 
-- `-memory` runs `src/mem.flg` between stages 3 and 4 to check memory safety (see [The memory checker](#the-memory-checker)). It runs before inlining so warnings name the functions you wrote.
+- `-memory` runs `src/mem.flg` between stages 3 and 4 to check memory safety (see [The memory checker](#the-memory-checker)). It runs before small functions are inlined so warnings name the functions you wrote; those marked `inline` are already in their callers.
 - `-debug` runs `src/dwarf.flg` between stages 4 and 5 to append DWARF debug information to the assembly (see [Debugging](#debugging)).
 
 ### What is checked and what is emitted
@@ -160,7 +160,7 @@ error: cannot run cc: No such file or directory; flagc links using a C compiler 
 - **Special prefixes**: `@name` is a compiler builtin (see [Builtins](#builtins)), `@trust` and `@check` are memory-checker markers, `$T` is a type parameter, and `$$n` is a compile-time number parameter.
 - **Integer literals**: decimal (`42`), hexadecimal (`0xff`), and binary (`0b101`). A single `_` may separate digits (`1_000_000`, `0xff_ff`). There is no octal syntax: `017` is `17`.
 - **Float literals**: `2.5`, `1e3`, `1.5e-3`. Digits are required on both sides of `.` (`.5` and `5.` are not floats), and only one exponent is allowed. Digits immediately after a `.` never parse a decimal point, so `t.0.1` reads element `1` of element `0` of a tuple (see [Tuples](#tuples)).
-- **Character literals**: `'a'` is a single printable ASCII character or escape sequence and evaluates to its byte value as an untyped integer literal (for example `'a'` is `97`, so `b == 'a'` works for `b: u8` and `c := 'a'` is `i64` printing as `97`). Control bytes such as tab must be escaped (`'\t'`).
+- **Character literals**: `'a'` is a single printable ASCII character or escape sequence and evaluates to its byte value as an untyped integer literal (for example `'a'` is `97`, so `b == 'a'` works for `b: byte` or `b: u8` and `c := 'a'` is `i64` printing as `97`). Control bytes such as tab must be escaped (`'\t'`).
 - **Text literals**: `"..."` with escapes `\n`, `\t`, `\r`, `\0`, `\e`, `\\`, `\"`, `\'`, and `\xNN` (two hex digits for a raw byte). Text literals may span lines; newlines and leading spaces are preserved literally, with `\r\n` normalized to `\n`. A `\` before a line break is an error: `'\' cannot continue a line; text literals preserve line breaks directly`. An unclosed literal points to its opening quote: `unterminated text literal; expected closing '"' before end of file`.
 - **Multi-character symbols**: `== != <= >= += -= *= /= %= -> := .. ..= .* << >> ||`.
 - **Call spacing**: `(` immediately following a callee with no intervening space forms a call: `twice(3)`, `@here()`, `u8(x)`, `steps[i](x)`, `pick(true)(x)`. After a keyword, `(` must be preceded by a space: `not (x)`, `if (a) and (b)`, `return (x)`. Breaking either rule is a syntax error showing the right form:
@@ -180,8 +180,8 @@ Calls starting with `@` are evaluated by the compiler at compile time. Arguments
 | `@can_assign(A, B)` | Compile-time `bool`: whether a value of type `B` can be assigned to `A` (see [where](#where)). |
 | `@linux()`, `@macos()`, `@windows()`, `@wasm()`, `@x86_64()`, `@arm64()`, `@riscv64()`, `@wasm32()`, `@wasm64()` | Compile-time `bool`: whether the build targets that OS or CPU architecture. |
 | `@here()` | Source location as `&strview` (e.g. `"main.flg:12:5"`). In a parameter default, evaluates to the call site. |
-| `@embed("path")` | Contents of a file embedded at compile time as `&strview` (see [Files in the program](#files-in-the-program)). |
-| `@argc()`, `@argv()` | Raw C `main` arguments: `i32` count and `*bytes` pointer array. On WebAssembly, what WASI's `args_get` gives, asked the first time. |
+| `@embed("path")` | Contents of a file embedded at compile time as `&bytesview` (see [Files in the program](#files-in-the-program)). |
+| `@argc()`, `@argv()` | Raw C `main` arguments: `i32` count and `*byte` pointer array. On WebAssembly, what WASI's `args_get` gives, asked the first time. |
 | `@compile_error("text")` | Aborts compilation with `"text"` at the call site that instantiated the enclosing function (see [where](#where)). |
 
 Before 0.6, `sizeof`, `offset_of`, and `can_assign` had no `@` prefix; calling them without `@` fails with `sizeof is a compiler builtin; prefix it with '@': @sizeof(i64)` unless you declare your own function with that name. Any unknown `@name` fails with `unknown compiler builtin @foo`.
@@ -213,7 +213,7 @@ Declaration-introducer words (`func`, `type`, `module`, `use`, `extern`, `contex
 
 | Type | Size and alignment (bytes) |
 |---|---|
-| `bool`, `i8`, `u8` | 1 |
+| `bool`, `i8`, `u8`, `byte` | 1 |
 | `i16`, `u16` | 2 |
 | `i32`, `u32`, `f32` | 4 |
 | `i64`, `u64`, `f64`, pointers, function values, `Thread[T]` | 8 |
@@ -221,13 +221,13 @@ Declaration-introducer words (`func`, `type`, `module`, `use`, `extern`, `contex
 | `atomic[T]` | Same as `T` |
 | Void types, `null`, `IterationEnd` | 0 |
 
-`bytes` has no size and exists only behind a pointer (`*bytes` is C's `void *` and supports byte arithmetic; see [Arithmetic](#arithmetic)). Declaring a value of type `bytes` is an error: `variable x cannot have type 'bytes' (unknown size)`.
+`byte` is one byte of memory: what files, sockets, and text are made of. `*byte` is a raw address, C's `void *`, and the only pointer with arithmetic (see [Arithmetic](#arithmetic)). `u8` is a small number: a color channel, a pixel, a volume. The two never convert by themselves in a call or an assignment (see [byte and u8](#byte-and-u8)).
 
 No type may exceed **2,305,843,009,213,693,952 bytes** ($2^{61}$), guaranteeing that sizes and alignments never overflow `i64`: `type array[i64, 2305843009213693952] exceeds the maximum size of 2305843009213693952 bytes`, where its size wrapped around to 0.
 
 `@sizeof(T)` returns an untyped integer literal, so it adapts to its target type (`n := @sizeof(Point)` is `i64`; `n: i32 = @sizeof(Point)` is `i32`). `@offset_of(T, field)` does the same for a single field of a struct or fat pointer (`@offset_of(&str, len)` is `8`; for nested structs, write `@offset_of(Car.motor, power)`).
 
-Structs, unions, and arrays are value types: assigning, passing, or returning them copies their bytes. Copies larger than **128 bytes** call `memcpy`. A struct, array, or union of 48 bytes or less whose address only reaches loads, stores, copies, and constant offsets lives in registers, piece by piece, on every target, also through the copies that an inlined call makes and when a function returns it; with `-debug` it stays in memory. In a positional struct literal (`V{1.5, 2.5}`, not named `V{x = 1.5, y = 2.5}`), adjacent sub-8-byte constant numbers, `bool`s, and enums that fall within one 8-byte word are packed into a single 8-byte store so subsequent copies avoid store-forwarding stalls; words containing runtime values are stored field by field.
+Structs, unions, and arrays are value types: assigning, passing, or returning them copies their bytes. Copies larger than **128 bytes** call `memcpy`. A struct, array, or union of 48 bytes or less whose address only reaches loads, stores, copies, and constant offsets lives in registers, piece by piece, on every target, also through the copies that an inlined call makes and when a function returns it. So does one of up to 512 bytes when the code reads at most 8 of its pieces, and code that reads a copy reads the original when nothing changes it in between. With `-debug` they stay in memory. In a positional struct literal (`V{1.5, 2.5}`, not named `V{x = 1.5, y = 2.5}`), adjacent sub-8-byte constant numbers, `bool`s, and enums that fall within one 8-byte word are packed into a single 8-byte store so subsequent copies avoid store-forwarding stalls; words containing runtime values are stored field by field.
 
 ### Structs
 
@@ -309,7 +309,7 @@ An array whose element type has no zero value (such as fat pointers or structs w
 #### Tagged unions (`A|B`)
 
 - **Layout**: a 4-byte tag at offset 0 followed by the payload at offset 8 (`i32?` is 16 bytes; `&strview?` is 24 bytes). A `simd` payload is placed at offset 16 to satisfy 16-byte alignment (`simd[f32, 4]?` is 32 bytes). A union of only void types has no payload and takes 4 bytes (which keeps enums compact).
-- **Tags**: built-in types have fixed low tags (`null` is always `0`, followed by `bool`, `i8`, ..., `bytes`, `cstr`, `wstr`, ..., `IterationEnd`, `never`). Every other type's tag is a hash of its module and name, so tags match across binaries and shared libraries regardless of declaration order. A `priv` type uses its file as its module and does not cross libraries. A standard library module shadowed by a user module uses `lib$<name>` (e.g., `lib$math`; see [Modules](#modules)), so its tags differ from unshadowed builds. Tags identify names, not field layouts; `load_library` verifies matching shapes separately (see [Libraries](#libraries)). A rare hash collision within one union fails: `Open and Ajar hash to the same union tag and cannot be distinguished in a union; rename one of them`. Tags are stable across edits, but persist names rather than raw tags to disk.
+- **Tags**: built-in types have fixed low tags (`null` is always `0`, followed by `bool`, `i8`, ..., `byte`, `cstr`, `wstr`, ..., `IterationEnd`, `never`). Every other type's tag is a hash of its module and name, so tags match across binaries and shared libraries regardless of declaration order. A `priv` type uses its file as its module and does not cross libraries. A standard library module shadowed by a user module uses `lib$<name>` (e.g., `lib$math`; see [Modules](#modules)), so its tags differ from unshadowed builds. Tags identify names, not field layouts; `load_library` verifies matching shapes separately (see [Libraries](#libraries)). A rare hash collision within one union fails: `Open and Ajar hash to the same union tag and cannot be distinguished in a union; rename one of them`. Tags are stable across edits, but persist names rather than raw tags to disk.
 - **Default initial value**:
   - An `enum` starts as the first variant listed (even if another enum declared some of those variants earlier). A union with the same set of variants is the same type and shares that start; declaring two enums with identical variant sets is an error (use an alias like `type Paint = Color` instead).
   - Any other union starts as its member with the lowest internal ID: built-in types first (so `T?` always starts as `null`), then void types in declaration order, then other types in compiler creation order. For unions of two payload types (`P|Q`), do not rely on the default; initialize explicitly.
@@ -327,17 +327,30 @@ A fat pointer stores a data pointer followed by metadata fields:
 
 | Type | Layout | Size (bytes) |
 |---|---|---|
-| `&strview`, `&listview[T]` | `data`, `len` | 16 |
-| `&str`, `&list[T]` | `data`, `len`, `cap`, `arena` | 32 |
-| `&map[K, V]` | `data`, `len`, `cap`, `arena` | 32 |
+| `&strview`, `&listview[T]` | address, `len` | 16 |
+| `&listslice[T]` | address, `len` | 16 |
+| `&str`, `&list[T]` | address, `len`, `cap`, `arena` | 32 |
+| `&map[K, V]` | address, `len`, `cap`, `arena` | 32 |
 
-`&` applies only to fat pointer types: `x: &i32` fails with `i32 is not a fat pointer type; '&i32' is invalid`.
+- **Owners** (`&str`, `&list`, `&map`) hold memory that grows and that `free` releases.
+- **`&listslice[T]`** changes the elements of a list or array that something else owns: `func flip(items: &listslice[$T])`. It cannot grow.
+- **Views** (`&strview`, `&listview[T]`) only read.
+
+`&` applies only to fat pointer types: `x: &i32` fails with `i32 is not a fat pointer type; '&i32' is invalid`, and a fat pointer is always written with its `&`: `bytes is a fat pointer type; write &bytes, or *byte for a raw address`.
+
+`type fatptr` declares one, with the fields that follow the address, or gives another name to one that exists. `core` declares three for bytes, and a diagnostic shows the type behind the name (`&list[byte]`):
+
+```flag
+type fatptr bytes = &list[byte]
+type fatptr bytesslice = &listslice[byte]
+type fatptr bytesview = &listview[byte]
+```
 
 `len` and `cap` are `i64` (so `l.len - 3` with 2 elements is `-1`). A `&map` is an open-addressing hash table of `cap` slots (hash, key, value), where hash `0` marks an empty slot and `cap` is a power of two of at least `16`.
 
 #### Initialization and memory
 
-A fat pointer has no valid zero value: an owner (`&str`, `&list`, `&map`) gets its allocator from `heap(...)` or `arena(a, ...)`, and a view (`&strview`, `&listview`) gets its data from what it views. `heap([])`, `heap("")`, and `heap({})` create empty heap owners that do not allocate until grown; `""` and `[]` are empty views.
+A fat pointer has no valid zero value: an owner (`&str`, `&list`, `&map`) gets its allocator from `heap(...)` or `arena(a, ...)`, and a slice or a view gets its address from what it views. `heap([])`, `heap("")`, and `heap({})` create empty heap owners that do not allocate until grown; `""` and `[]` are empty views.
 
 - Using a variable that no control-flow path initialized fails at compile time:
 
@@ -346,23 +359,23 @@ error: names is used before being initialized (&list[&strview] has no default ze
 ```
 
 - Flow tracking follows `if` and `switch` branches (branches do not see each other; after merging, the variable counts as initialized if any path initialized it) and loops (seeing assignments before the loop and earlier in the body).
-- If only some paths initialize an owner, compilation succeeds, `-memory` warns (`append cannot grow names; it may not have allocated memory to grow (initialize with heap([]))`; see [The memory checker](#the-memory-checker)), and growing an uninitialized owner at runtime aborts with `flag: this &list has no memory to grow in: give it heap([]) or arena(a, [])` (and the equivalent for `&str` and `&map`; see [Runtime errors](#runtime-errors)).
+- If only some paths initialize an owner, compilation succeeds, `-memory` warns (`append cannot grow names; it may not have allocated memory to grow (initialize with heap([]))`; see [The memory checker](#the-memory-checker)), and growing an uninitialized owner at runtime aborts with `flag: this &list has no allocated memory to grow; initialize it with heap([]) or arena(a, [])` (and the equivalent for `&str` and `&map`; see [Runtime errors](#runtime-errors)).
 - Struct fields, array elements, and contexts obtain their initializers at creation (see [Structs](#structs)). A newly created map value starts at zero, so initialize an owner stored in a map before growing it: `groups[k] = heap([])` (see [Assignments](#assignments)).
 
 #### Ownership, views, and copying
 
 - **Allocator tag (`arena`)**: owners store either a `*Arena`, `1` (the heap marker), or `0` (uninitialized) (see [Arenas](#arenas)). `free` preserves `arena`, so a freed owner can grow again in the same allocator.
-- **Zero-copy view conversion**: because views share the prefix layout of owners, `&str` converts to `&strview` and `&list[T]` converts to `&listview[T]` with no copy.
-- **Raw data address**: `x.*` is the underlying data of a fat pointer, so `ptr(x.*)` is its `*bytes` address.
-- **Read-only text**: `&strview` is read-only. Writing `v[i] = x`, `v[i] += x`, or passing `v[i]` to a pointer parameter fails with `&strview is read-only; mutate the owning &str instead`. `&listview`, `&str`, and `&list` are mutable. Text literals are `&strview`s pointing into read-only static memory (deduplicated across identical literals), as are `@embed` values; mutating their bytes through `items(v)`, `ptr(v[i])`, `ptr(v.*)`, `as`, or C stops the program with `flag: invalid memory access`, except on WebAssembly, whose memory has no protection, where it changes the literal for every use (see [WebAssembly](#webassembly)). Copy to a `&str` first to mutate.
+- **Zero-copy conversions go one way**: an owner converts to a slice and a slice to a view (`&list[T]` -> `&listslice[T]` -> `&listview[T]`, `&str` -> `&strview`), and text converts to its bytes (`&str` and `&strview` -> `&bytesview`), all without copying. A view never converts to a slice, so a function that takes a `&listview[T]` cannot change your list through it.
+- **Raw data address**: `ptr(x.*)` is the `*byte` address of what a fat pointer points to. `x.*` alone is not a value: `s.* is not a value; ptr(s.*) gives the address of what &strview points to`.
+- **Read-only views**: writing `v[i] = x`, `v[i] += x`, `ptr(v[i])`, or passing `v[i]` to a pointer parameter fails with `&strview is read-only; mutate the owning &str instead` or `&listview is read-only; take a &listslice to change its elements`. Text literals are `&strview`s pointing into read-only static memory (deduplicated across identical literals), and `@embed` values are `&bytesview`s of the same kind. Changing their bytes through `ptr(v.*)`, `as`, or C stops the program with `flag: invalid memory access`, except on WebAssembly, whose memory has no protection, where it changes the literal for every use (see [WebAssembly](#webassembly)). Copy to a `&str` or `&bytes` first to mutate.
 - **Shallow copy on assignment/pass**: assigning or passing a fat pointer copies only its header (address and fields), not its elements. Both handles share the backing buffer; if one grows and reallocates, the other holds a stale length or dangling pointer. Functions that grow a fat pointer therefore take `*&` (see [Passing them to functions](Overview.md#passing-them-to-functions)).
-- **View-to-owner copy**: assigning a view to an **already initialized** owner copies into the owner's allocator (`t = v` for `&str`/`&strview`, `l = lv` for `&list[T]`/`&listview[T]` or `*array[T, N]`). Initializing a **new** owner from a view, `[]`, `{}`, an array, or a `fixmap` (in a declaration, `return`, literal field, or `T(x)`), or assigning a view to an owner that has no value yet on any path, fails because the new owner has no allocator: `new &str has no allocated memory to copy &strview into; wrap the value in heap(...) or arena(a, ...)`. Wrap it in `heap(...)` or `arena(a, ...)`. Function calls never perform this copy, so a view cannot be passed to an owner parameter.
+- **View-to-owner copy**: assigning a view to an **already initialized** owner copies into the owner's allocator (`t = v` for `&str`/`&strview`, `l = lv` for `&list[T]` and a slice, a view, or a `*array[T, N]`). Initializing a **new** owner from a view, `[]`, `{}`, an array, or a `fixmap` (in a declaration, `return`, literal field, or `T(x)`), or assigning a view to an owner that has no value yet on any path, fails because the new owner has no allocator: `new &str has no allocated memory to copy &strview into; wrap the value in heap(...) or arena(a, ...)`. Wrap it in `heap(...)` or `arena(a, ...)`. Function calls never perform this copy, so a view cannot be passed to an owner parameter.
 
 ## Numbers
 
 Flag has signed integers `i8`, `i16`, `i32`, `i64`; unsigned integers `u8`, `u16`, `u32`, `u64`; and floats `f32`, `f64`.
 
-Lengths, counts, indexes, sizes, and C's `size_t` are `i64` (see [Types](#types)). Raw addresses are `*bytes`, and 64-bit unsigned values (hashes, OS handles) are `u64`. There is no `usize`: `Flag has no 'usize' type; use i64 for lengths, counts, and C's size_t, or *bytes for raw addresses`.
+Lengths, counts, indexes, sizes, and C's `size_t` are `i64` (see [Types](#types)). Raw addresses are `*byte`, and 64-bit unsigned values (hashes, OS handles) are `u64`. There is no `usize`: `Flag has no 'usize' type; use i64 for lengths, counts, and C's size_t, or *byte for raw addresses`.
 
 ### Literals
 
@@ -397,8 +410,20 @@ Character literals (`'a'`), `@sizeof`, `@offset_of`, array `.len`, `$$n`, and th
   - `<<` and `>>` return the left operand's type; `>>` is arithmetic (sign-extending) on signed integers. The shift count may be any integer type (`u8(1) << n` for `n: i32` is `u8`). At runtime, counts wrap modulo 32 for types up to 4 bytes and modulo 64 for 8-byte types, with `u8` and `u16` shifted as 32-bit values (`u8(1) << 9` is `0`, `u8(1) << 33` is `2`, `x << 64` is `x`, and negative counts use their low bits so `i32(1) << -1` is `-2147483648`). Between two literals, shifts are exact and require a count in `0..=63`: `shift count must be between 0 and 63, got 64`.
   - On integers, `and`, `or`, `xor`, and `not` are bitwise (`0xf0 and 0x3c` is `0x30`, and `not` flips the bits within the width of the type: `not u8(1)` is `254`). On `bool`, they are logical, and `and`/`or` short-circuit.
   - `not` of an integer literal stays untyped and adapts to its target (`mask: u32 = not 0xff` is `0xffff_ff00`; `flags and not 1` clears bit 0 for any integer type; standalone `not 5` is `i64` `-6`).
-- **Pointer arithmetic**: only `*bytes` supports `+`, `-`, and `+=`. `p + n` and `p - n` offset by `n` bytes (any integer type), and `q - p` returns the byte distance as `i64`. Two pointers of the same type compare unsigned by address (`==`, `<`, etc.). Arithmetic on any other `*T` requires casting through `*bytes` (`((ptr(x) as *bytes + 8) as *i64).*`) and otherwise fails: `no overload of + matches (*i64, i64); pointer arithmetic is only allowed on *bytes: p as *bytes + n`. `*bytes` arithmetic is not bounds-checked.
+- **Pointer arithmetic**: only `*byte` supports `+`, `-`, and `+=`. `p + n` and `p - n` offset by `n` bytes (any integer type), and `q - p` returns the byte distance as `i64`. Two pointers of the same type compare unsigned by address (`==`, `<`, etc.). Arithmetic on any other `*T` requires casting through `*byte` (`((ptr(x) as *byte + 8) as *i64).*`) and otherwise fails: `no overload of + matches (*i64, i64); pointer arithmetic is only allowed on *byte: p as *byte + n`. `*byte` arithmetic is not bounds-checked.
 - **Absent operators**: there is no `**`, `~`, `^`, `&`, or `|`.
+
+### byte and u8
+
+`byte` is an unsigned byte like `u8`, and a different type:
+
+- **In operators** it works like a `u8`: `b + 1`, `b == 'a'`, `b and 0x0f`, and `b << 4` are bytes, a `u8` next to a `byte` gives a `byte`, and a wider integer takes it (`b + i32(5)` is an `i32`). Arithmetic wraps at 256.
+- **A literal** that fits becomes a `byte`: `b: byte = 'a'`, `append(data, 10)`, `s[0] = 'x'`.
+- **Everywhere else** the conversion is written: `u32(b) << 8`, `byte(n)`, `u8(b)`. Otherwise it fails with `cannot implicitly convert byte to i32; convert explicitly with i32(...)`, and a function that takes one does not take the other.
+- **It is not an index**: `list[b]` has no overload; write `list[i64(b)]` for a table with an entry for each byte.
+- **`print(b)`** shows a number, and `print` of a list or view of bytes shows numbers (`[104, 105]`). `view(data)` shows bytes as text.
+
+Text is made of bytes: `s[i]` of a `&str` or `&strview` is a `byte`, and `for b in data` over `data: &bytesview = s` walks them.
 
 ### Precedence
 
@@ -434,19 +459,20 @@ When passing a call argument, a value converts implicitly only in these cases:
 
 1. Identical type.
 2. **Lossless integer widening**: to a larger integer of the same sign, or from unsigned to a larger signed type (`u32` -> `i64`).
-3. **Owner to view**: `&str` -> `&strview`, `&list[T]` -> `&listview[T]`.
-4. **Array pointer to view**: `*array[T, N]` -> `&listview[T]` (or `&strview` when `T` is `u8`), keeping the pointer and setting `len = N`. Owners (`&list`) never accept `*array` implicitly (see [Fat pointers](#fat-pointers)).
+3. **Owner to slice or view**: `&str` -> `&strview`, `&list[T]` -> `&listslice[T]` or `&listview[T]`. A fat pointer of your own converts only through an `operator =` (item 11), whatever its fields are.
+4. **Array pointer to slice or view**: `*array[T, N]` -> `&listslice[T]` or `&listview[T]` (or `&strview` when `T` is `byte`), keeping the pointer and setting `len = N`. Owners (`&list`) never accept `*array` implicitly (see [Fat pointers](#fat-pointers)).
 5. **Empty array literal `[]`**: converts to an empty view or to any zero-initialized `array[T, N]` (`a: array[i64, 3] = []` is `[0, 0, 0]`). Standalone `[]` and `{}` have no type (`x := []` is an error). A generic parameter `$T` may bind to `emptyarray`, but no composite type other than a pointer may be built from it: `cannot construct a type from emptyarray; an empty literal needs an explicit type first`.
 6. **Empty owners of `never`**: `&list[never]` and `&map[never, never]` (returned by `heap([])`, `heap({})`, `arena(a, [])`, `arena(a, {})`) convert to any `&list[T]` or `&map[K, V]`. Standalone they have no type (`x := heap([])` fails with `cannot infer type of x from an empty literal; specify its type explicitly: x: &list[i32]`), and they do not bind a generic `$T`.
 7. **Fitting literal**: an untyped literal that fits the target type.
 8. **Text literal to `cstr`**: see [Text](#text).
 9. **Into a tagged union**: any member (or smaller union) converts into a larger union. If a value converts to one or more members, it enters via the best-matching member (see [Choosing an overload](#choosing-an-overload)): `&str` into `&strview|i32`, `i32` into `i64|&strview`, `&list[i32]` into `&listview[i32]?`, and `i16` into `i32|i64` as `i32`. For the same reason, array literals drop element types that implicitly convert to another element type: `["a", s]` (with `s: &str`) is `array[&strview, 2]`, and `[a, b]` (`i32` and `i64`) is `array[i64, 2]`.
 10. **Untagged union**: a member converts into or out of an untagged union.
+11. **An `operator =` from one fat pointer to a slice or view**, one step: `core` declares `&listslice[T]` -> `&listview[T]` and `&strview` -> `&bytesview`, and a library can declare its own. Text becomes bytes only for a parameter that says `&bytesview`; it does not bind the `$T` of a `&listview[$T]`.
 
 Assignments, variable declarations, and `return` support all of the above plus:
 
 - **Union narrowing by common conversion**: a union converts to a type when every member converts (`i32|i64` -> `i64`).
-- **`operator =`** (see [Operators](#operators)), including `core`'s copy of a view into an existing owner (assignment only; a new owner has no allocator).
+- **`operator =`** (see [Operators](#operators)), including `core`'s copy of a view into an existing owner (assignment only; a new owner has no allocator). One that can fail converts through [`try`, `trust`, `iferror`, or `ifnull`](#try-trust-iferror-and-ifnull).
 
 For example, `f(x)` with `x: i32` and `func f(n: i64)` widens `x` to `i64`, just like `n: i64 = x`.
 
@@ -479,12 +505,12 @@ A `bool` whose byte is neither `0` nor `1` (whether from `as` on a `u8` or a one
 
 ### Pointers into fat pointers
 
-Assigning a `*bytes` or a pointer to the element type directly to a fat pointer sets only its data pointer; you must set `len` yourself. The standard library uses this to construct views over raw memory. `cstr` does not assign this way; use `view(c)` (see [Text](#text)).
+Assigning a `*byte` or a pointer to the element type directly to a fat pointer sets only its address; you must set `len` yourself. The standard library uses this to construct views over raw memory. `cstr` does not assign this way; use `view(c)` (see [Text](#text)).
 
 ```flag
-buf: array[u8, 4] = [104, 111, 108, 97]
+buf: array[byte, 4] = [104, 111, 108, 97]
 text: &strview
-text = ptr(buf) as *bytes
+text = ptr(buf) as *byte
 text.len = 4
 print(text) # hola
 ```
@@ -582,7 +608,8 @@ Each viable overload receives a score for each argument:
 | Match kind | Score |
 |---|---|
 | Exact type match (including integer literal to `i64`) | `2` |
-| Implicit conversion (`&str` -> `&strview`, text literal -> `cstr`, etc.) | `1` |
+| Implicit conversion (`&str` -> `&strview`, `&list[T]` -> `&listslice[T]`, text literal -> `cstr`, etc.) | `1` |
+| Conversion between fat pointers through an `operator =` (`&listslice[T]` -> `&listview[T]`, text -> `&bytesview`) | `1/2`, so a list picks `f(&listslice[T])` over `f(&listview[T])` |
 | Integer literal to another fitting integer | Slightly `< 1`, decreasing in order `i8`, `i16`, `i32`, `u8`, `u16`, `u32`, `u64` (so `f(3)` picks `f(i16)` over `f(u8)`) |
 | Integer literal to float | Near `0` (`f64` slightly above `f32`), so integers always beat floats (`f(3)` picks `f(i32)` over `f(f64)`) |
 | Lossless integer widening | Slightly `< 1`, higher for smaller targets (`i16` prefers `f(i32)` over `f(i64)`; equal-width targets tie, so `u8` with `f(i16)` and `f(u16)` is ambiguous) |
@@ -657,7 +684,7 @@ func main():
 
 ### Inlining
 
-During IR emission, direct calls to small functions are inlined into their callers unless `-debug` is active.
+Direct calls to small functions are inlined into their callers unless `-debug` is active. Functions marked `inline` are inlined with `-debug` too.
 
 #### Automatic thresholds
 
@@ -724,6 +751,7 @@ func main():
 - **Overload resolution**: behaves like a parameterized `$T` (scores `0` when free, fixes `$T` before bare `$T`), so `func check(x: $T, kind: type $T)` widens `u8` in `check(u8(3), i64)` and rejects `check(i64(3), u8)`. Because a void type is both a type and its own value, `make(Red)` matches both `type $T` and `$T` equally (ambiguous if both overloads exist). Contexts are values, not types.
 - Functions with `type $T` cannot be function values (see [Function values](#function-values)), but work with `parallel` (`parallel make(Point)`).
 - `$$n` cannot be passed by hand; it is always inferred from a sized type such as `array[$T, $$n]` and acts as an untyped integer literal inside the function.
+- A count in a type is any integer expression that the compiler knows, with `$$n` in it too: `words: array[u64, ($$size + 63) / 64]` gives `BitSet[100]` two words. `$$n` is not inferred back from an expression, so some parameter has to name it alone (`b: *BitSet[$$size]`). A negative count fails with `$$n - 8 is -4, and a count in a type cannot be negative`.
 
 #### Inference and monomorphization
 
@@ -795,12 +823,12 @@ Unknown operators fail with `operator foo cannot be overloaded; overloadable ope
 
 #### Rules for operator declarations
 
-- **Arity**: binary operators take 2 parameters; `not` takes 1 (it is the only overloadable unary expression operator, e.g. `operator not(b: *Bits[$$w]) -> Bits[$$w]`). Protocol operators take the parameters required by their syntax (`operator [:] expects three parameters (x, a, and b in x[a:b])`). Additional defaulted parameters (such as `place: &strview = @here()`) are permitted.
-- **Built-in operators cannot be shadowed**: operators on same-type numbers, `not` on `bool`/integers/`simd`, `*bytes` `+`/`-`, and unreachable mixed-numeric operators are rejected (`'operator +' for i32 and i64 is unreachable; numeric operations are built into the language`). `==` and `<` must return `bool`.
+- **Arity**: binary operators take 2 parameters; `not` takes 1 (it is the only overloadable unary expression operator, e.g. `operator not(b: *BitSet[$$size]) -> BitSet[$$size]`). Protocol operators take the parameters required by their syntax (`operator [:] expects three parameters (x, a, and b in x[a:b])`). Additional defaulted parameters (such as `place: &strview = @here()`) are permitted.
+- **Built-in operators cannot be shadowed**: operators on same-type numbers, `not` on `bool`/integers/`simd`, `*byte` `+`/`-`, and unreachable mixed-numeric operators are rejected (`'operator +' for i32 and i64 is unreachable; numeric operations are built into the language`). `==` and `<` must return `bool`.
 - **`a += b`**: evaluates `b` first, then adds `b` to whatever `a` holds afterward (except on `&str`, where `+=` appends). Unlike `z = z + bump(ptr(z))` (which reads `z` before `bump`, giving `1 + 11 = 12` when `z = 1` and `bump` adds `10`), `z += bump(ptr(z))` adds `11` to the updated `z`, giving `22` (see [Order](#order)). The only declarable `operator +=` is `operator +=(s: *&str, x: T)` for formatting/printing. In `s += a + b`, the right side is formatted first, so `s += "x" + s` appends the previous contents of `s`.
 - **Auto-generated `==`**: structs (field by field in order, stopping at the first unequal field, with text by content and a nested struct by its own `==`; `@` shared fields are skipped, their bytes compared through the field they share), tagged unions (matching tag and equal payload), and void types (always true) automatically receive one generated `==` per type. Structs containing an untagged union require a custom `==` (`while generating default '==' for struct Bits, field raw failed`). Arrays, lists, and listviews compare element-by-element; text compares by bytes; `<` (which `sort` uses) is never auto-generated. Types with inline capacity and a `len` field (like `fixmap`) define custom `==` and `operator hash` to compare only active entries.
 - **`hash(x)` and `operator hash`**: `hash(x) -> u64` invokes `operator hash`. Default hashes are generated for `bool`, pointers, function values, structs (mixing field hashes), tagged unions (mixing tag and active payload), and arrays. Types with a custom `==` do **not** get an auto-generated hash so equality and hashing stay consistent: `Key defines 'operator ==' but not 'operator hash'; equal values must have equal hashes, so define 'operator hash' for Key`. Unhashable types fail with `&list[i32] is not hashable; define: operator hash(x: &list[i32]) -> u64`. Declaring `func hash` is forbidden: `cannot declare 'func hash'; hash(x) calls 'operator hash', so declare 'operator hash' instead`.
-- **`operator =(dest: T, src: U) -> T`**: defines conversions used in assignments, declarations, and `T(x)` (never in function calls). `core`'s `operator =` for `&str`/`&strview` and `&list`/`&listview` copies into `dest`'s existing allocator and runs only in assignments, not new-owner initializations (see [Fat pointers](#fat-pointers)).
+- **`operator =(dest: T, src: U) -> T`**: defines conversions used in assignments, declarations, and `T(x)`. In a call, only one from a fat pointer to a slice or view runs (see [Implicit ones](#implicit-ones)). A conversion that can fail has the union with its error as `T`: `operator =(x: i64|NotInt, v: Value) -> i64|NotInt` (see [`try`, `trust`, `iferror`, and `ifnull`](#try-trust-iferror-and-ifnull)). `core`'s `operator =` for `&str`/`&strview` and `&list`/`&listview` copies into `dest`'s existing allocator and runs only in assignments, not new-owner initializations (see [Fat pointers](#fat-pointers)).
 
 ### Protocol operators
 
@@ -808,10 +836,10 @@ Language constructs dispatch to operators named by their syntax:
 
 | Syntax | Dispatches to |
 |---|---|
-| `x[i]` | `operator [](x, i)`. Returning a pointer makes `x[i]` the element, an assignable lvalue; returning a value makes `x[i]` that value when read (e.g., `V|null` on maps), and assignment goes through `operator []=`. |
+| `x[i]` | `operator [](x, i)`. Declaring a pointer result (`-> *T`) makes `x[i]` the element, an assignable lvalue; any other result makes `x[i]` that value when read (e.g., `V|null` on maps), and assignment goes through `operator []=`. |
 | `x[i] = v` | When `operator []` returns a value: writes via `operator []=(x, i).* = v` if a 2-param `operator []=` returns a pointer, else calls `operator []=(x, i, v)`. `x[i] += v`, `x[i].f = v`, `x[i][j] = v`, and pointer arguments `f(x[i])` use the same protocol (see [Assignments](#assignments)). |
 | `x[a:b]` | `operator [:](x, a, b)`; open-ended `x[a:]` passes `x.len`. |
-| `for v in x` | `operator for(x)` once, then `operator next(ptr(state))` each iteration. |
+| `for v in x` | `operator for(x)` once, then `operator next(ptr(state))` each iteration, until it gives `IterationEnd`. Declaring `-> *T|IterationEnd` makes `v` the element in place; `-> T|IterationEnd` makes it a copy. |
 | `for v in reverse x` | `operator reverse(x)` once, then `operator next(ptr(state))`. |
 | `with x:` | `operator with(x)` when exiting the block. |
 | `{k: v}` | `operator []=`. |
@@ -827,7 +855,29 @@ type Grid:
 
 operator [](g: *Grid, i: i32) -> *i32:
     return ptr(g.cells[i])
+
+type Cells:
+    grid: *Grid
+    index: i64
+
+inline operator for(g: *Grid) -> Cells:
+    return Cells{g, 0}
+
+inline operator next(c: *Cells) -> *i32|IterationEnd:
+    if c.index == 9:
+        return IterationEnd
+    c.index += 1
+    return ptr(c.grid.cells[c.index - 1])
+
+func main():
+    g: Grid
+    for i, cell in g:
+        cell = i32(i) * 2
+    g[3] += 100
+    print(g.cells) # [0, 2, 4, 106, 8, 10, 12, 14, 16]
 ```
+
+An overload costs what it does, not the call: small ones are inlined, `inline operator` forces it (see [Inlining](#inlining)), and the checks and copies that the inlined code repeats are removed. The `[]` and `for` of lists, slices, views, and text are operators of `core` written this way.
 
 Operators are distinct from functions and cannot be called by name, leaving `at`, `put`, `iter`, `next`, and `close` free as ordinary function names. Types that support manual calls keep a regular function beside the operator (e.g., `close(f: File)` called by `operator with(f: File)`, and `put(m, k, v)` beside `operator []=` on maps). `func next` and `operator next` coexist independently; `hash(x)` always invokes `operator hash`.
 
@@ -837,15 +887,16 @@ Before 0.6, these protocols used fixed function names (`at`, `put`, `slice`, `it
 - `'at' has been replaced by 'operator []'; use x[i] for the element or ptr(x[i]) for its pointer`
 - `'slice' has been replaced by 'operator [:]'; use x[a:b]`
 
-Integer indexing and `for` iteration on arrays, lists, listviews, and text are built into the compiler and cannot be overridden (even with `$I` or a union containing an integer): `integer indexing x[i] on &list is built into the language; 'operator []' cannot be declared for it`. Neither can `operator for` or `operator reverse` for an array, a list, a listview or text. Custom non-integer indexing (like `l["name"]` on a list) is allowed. `ptr(x[i])` takes an element's address, and `for x in p` iterates through pointers to arrays, lists, listviews, or text.
+Integer indexing and `for` iteration on arrays, lists, slices, views, and text cannot be replaced (even with `$I` or a union containing an integer): `integer indexing x[i] on &list is built into the language; 'operator []' cannot be declared for it`. Neither can `operator for` or `operator reverse` for them. Custom non-integer indexing (like `l["name"]` on a list) is allowed. `ptr(x[i])` takes an element's address, and `for x in p` iterates through pointers to arrays, lists, slices, views, or text.
 
 ### Order
 
 Expressions evaluate strictly **left to right**: binary operands (even across precedence, as in `a - b * c`), container before index, callee before arguments, map literal keys and values, user-defined binary operators, call arguments in written order (named or positional) followed by defaults in declaration order, and struct/array literal fields and elements in written order.
 
-There are two exceptions:
+There are three exceptions:
 1. **Assignments** evaluate the right-hand side before resolving the left-hand target.
 2. **`a if c else b`** evaluates `c` first, then only the chosen branch.
+3. **`x[i]` and `x[a:b]`** read the address and the length of a variable `x` after `i`, `a`, and `b`, so an index that grows the list indexes the grown one.
 
 Each subexpression reads its storage in turn. If a later call modifies the same variable, the earlier read already captured the prior value (loaded for numbers, copied for aggregates when followed by a call): with `x = 1` and `bump` adding `10` through a pointer and returning `11`, `x + bump(ptr(x))` is `1 + 11`, `pick(x, bump(ptr(x)))` passes `1` and `11`, and `[x, bump(ptr(x))]` is `[1, 11]`.
 
@@ -881,8 +932,8 @@ When `operator [](x, i)` returns a value rather than a pointer (as on `&map` and
 
 `simd[T, n]` packs `n` lanes of numeric type `T` into one or two 16-byte vector registers:
 
-- **16-byte types**: `simd[f32, 4]`, `simd[i32, 4]`, `simd[u32, 4]`, `simd[f64, 2]`, `simd[i64, 2]`, `simd[u64, 2]`, `simd[i16, 8]`, `simd[u16, 8]`, `simd[i8, 16]`, `simd[u8, 16]`.
-- **32-byte types**: `simd[f32, 8]`, `simd[i32, 8]`, `simd[u32, 8]`, `simd[f64, 4]`, `simd[i64, 4]`, `simd[u64, 4]`, `simd[i16, 16]`, `simd[u16, 16]`, `simd[i8, 32]`, `simd[u8, 32]`.
+- **16-byte types**: `simd[f32, 4]`, `simd[i32, 4]`, `simd[u32, 4]`, `simd[f64, 2]`, `simd[i64, 2]`, `simd[u64, 2]`, `simd[i16, 8]`, `simd[u16, 8]`, `simd[i8, 16]`, `simd[u8, 16]`, `simd[byte, 16]`.
+- **32-byte types**: `simd[f32, 8]`, `simd[i32, 8]`, `simd[u32, 8]`, `simd[f64, 4]`, `simd[i64, 4]`, `simd[u64, 4]`, `simd[i16, 16]`, `simd[u16, 16]`, `simd[i8, 32]`, `simd[u8, 32]`, `simd[byte, 32]`.
 - Any other total byte size is rejected: `simd[f32, 16] has size 64, but simd must be 16 or 32 bytes (one or two 16-byte registers); use simd[f32, 8], or an array of them`.
 
 #### Masks
@@ -904,6 +955,7 @@ values[i:i + 4] = v * k + 1.0
 
 - Both loads and stores check slice length at runtime and panic on mismatch: `flag: simd with 4 lanes requires a slice of length 4, got 5`.
 - Lane and slice element types must match (`cannot store simd[f32, 4] into a slice of i32; lane and element types must match`), and no non-`simd` value may be assigned to a slice (`slices are views and cannot be assigned directly (except from a matching simd); assign elements individually`).
+- A view or a constant is not written this way either: `cannot store simd[f32, 4] into &listview[f32] because it is read-only; take a &listslice to change its elements`.
 - Unchecked transfers can cast an element pointer: `chunk := ptr(values[i]) as *simd[f32, 4]`, `chunk.* = chunk.* * k`.
 
 ### Operators on lanes
@@ -960,23 +1012,25 @@ On `x86_64` (SSE up to SSE4.2 / `x86-64-v2`), `arm64` (NEON), and WebAssembly (S
 
 ### Everything else
 
-For arrays, lists, listviews, and text, the compiler generates the loop directly, capturing the data pointer and length once before iterating. For any other type, `for x in value` calls `operator for(value)` once (or `operator reverse(value)` with `reverse`), stores the iterator state, and calls `operator next(ptr(state))` each iteration until it returns the built-in void type `IterationEnd` (allowing elements to be `null` or any union).
+`for x in value` calls `operator for(value)` once (or `operator reverse(value)` with `reverse`), stores the iterator state, and calls `operator next(ptr(state))` each iteration until it returns the built-in void type `IterationEnd` (allowing elements to be `null` or any union). An element cannot be `IterationEnd` itself: `list cannot hold i64|IterationEnd because IterationEnd only says that a 'for' ended; use null or an empty type of yours`. For lists, slices, views, and text those operators are in `core`, and take the address and the length once, before the loop. Over an array the compiler generates the loop.
 
 `for i, x in ...` adds a read-only `i64` counter:
 
-- Over arrays, lists, and listviews, `i` is the element index, including under `reverse`, where it counts down (`2 30`, `1 20`, `0 10` for `[10, 20, 30]`).
-- Over text, `i` counts characters from `0` (not bytes); over custom iterators, it counts iterations. Because neither knows the reverse index up front, `reverse` with a counter is rejected: `'reverse' over &strview cannot provide index i (only arrays, lists, and listviews have reverse indices); track the count in a separate variable`.
+- Over arrays, lists, slices, and list views, `i` is the element index, including under `reverse`, where it counts down (`2 30`, `1 20`, `0 10` for `[10, 20, 30]`).
+- Over text, `i` counts characters from `0` (not bytes); over your own types, it counts iterations.
+- Under `reverse`, `i` is the field `index` of the state that `operator reverse` returned, read after each `next`. A state without that field, like the one of text, takes no counter: `'reverse' over &strview cannot provide index i because its 'operator reverse' gives CharsBack, which has no 'index: i64' field; track the count in a separate variable`.
 
 Container-specific details:
 
-- **Text**: yields each UTF-8 character as a `&strview` (e.g., `"é"` has `len == 2`). Invalid bytes (including bytes of overlong encodings, surrogates, or code points above U+10FFFF) are yielded one byte at a time, identically in forward and `reverse` order. Compiler diagnostics decode source text the same way (rendering stray bytes as `\xc0`). Use `items(text)` to iterate raw `u8` bytes.
+- **Text**: yields each UTF-8 character as a `&strview` (e.g., `"é"` has `len == 2`). Invalid bytes (including bytes of overlong encodings, surrogates, or code points above U+10FFFF) are yielded one byte at a time, identically in forward and `reverse` order. Compiler diagnostics decode source text the same way (rendering stray bytes as `\xc0`). To walk its bytes, take them first: `data: &bytesview = text`.
 - **Maps**: `&map` yields `entry[K, V]` copies (`.key`, `.value`) in hash-table order and cannot be reversed (`&map[&strview, i32] does not define 'operator reverse' and cannot be iterated over`). `fixmap` yields entries in insertion order.
-- **Arrays and pointers**: arrays iterate by address without copying and support `reverse`. Pointers to arrays, lists, listviews, or text iterate through the pointee automatically.
+- **Arrays and pointers**: arrays iterate by address without copying and support `reverse`. Pointers to arrays, lists, slices, views, or text iterate through the pointee automatically.
 - **Mutable vs read-only loop variables**:
-  - Over an array, list, or listview variable, `x` aliases the element in place: `x = P{7}`, `x.hp -= 2`, `ptr(x)`, `*T` calls, and `for s in names: free(s)` all modify the container directly. `x` still narrows with `is` and `case`.
+  - Over an array, list, or slice variable, `x` aliases the element in place, as over your own type whose `operator next` declares a pointer: `x = P{7}`, `x.hp -= 2`, `ptr(x)`, `*T` calls, and `for s in names: free(s)` all modify the container directly. `x` still narrows with `is` and `case`.
   - Assigning to non-writable loop variables fails with specific guidance:
     - Text: `cannot assign to loop variable c; it is a read-only view into the text (build a new &str instead)`
-    - Map / custom iterator: `cannot assign to map loop variable e; it is a copy and would not update m (assign directly via m[e.key] = v)`
+    - Map: `cannot assign to map loop variable e; it is a copy and would not update m (assign directly via m[e.key] = v)`
+    - List view, or your own type whose `operator next` declares a value: `cannot assign to loop variable x; it is a copy returned by 'operator next' and would not update v (copy it to a local variable to mutate)`
     - Non-variable array/list (constant, call result, or slice): `cannot assign to loop variable x because the iterated expression is not a variable; assigning would only mutate a temporary copy`
 - **Mutating the container mid-loop**: because length and pointer are captured at loop entry, elements appended during the loop are not visited, and growing the list reallocates its buffer, leaving `x` dangling. Overwriting a union element through the list (`u[i] = "text"` or a mutating call) can also invalidate an `is` narrowing on `x`. `-memory` warns about both (see [The memory checker](#the-memory-checker)).
 
@@ -1120,6 +1174,16 @@ error: discarded error value; test with 'is', propagate with 'try', or explicitl
   - If `b` is a void call, the whole construct acts as a statement running `b` on failure.
   - Otherwise, if `b` converts to `a`'s unwrapped type, that type is used; compatible integers take the wider type (`i32?` with `i64` -> `i64`); else the result is their union.
   - Precedence is tighter than comparisons and looser than arithmetic: `m[k] ifnull 0 > 3` compares `(m[k] ifnull 0) > 3`, while `m[k] ifnull 0 + 1` means `m[k] ifnull (0 + 1)`.
+- **Converting and handling at once**: when the value is not a union, but an `operator =` converts it to the type of the place or an error (or `null`), the four convert it first. `d["port"]` is a `json.Value`, and `json` declares its conversion to `i64|NotInt`:
+
+```flag
+try port: i64 = d["port"]           # returns the NotInt
+port: i64 = d["port"] iferror 8080
+name: &strview = d["name"] ifnull "anonymous"
+port: i64 = trust d["port"]
+```
+
+  `try x: T = v` and `try x = v` read as `x: T = try v` and `x = try v`. Without a type there is nothing to convert to: `'try' before a declaration needs the type to convert to: try y: T = ...; or write: y := try ...`. Assigning it directly fails: `cannot assign json.Value to i64 because it converts to i64|json.NotInt; handle that with 'try', 'trust' or 'iferror'`. To look at the error, keep the union: `port: i64|NotInt = d["port"]`.
 - **Control flow on the right**: the last link of an `ifnull`/`iferror` chain may be `return`, `break`, or `continue`, removing the error or `null` from the expression's type:
 
 ```flag
@@ -1173,16 +1237,16 @@ Fatal runtime checks and OS faults write to stderr and terminate the process:
 | `flag: 'wait' called on a Process that is not running (never started or already waited)` (same for `done`, `kill`) | 134 |
 | `flag: cannot read random bytes: ...`, when the system gives none | 134 |
 | `flag: failed to start thread: OS refused thread creation` | 134 |
-| `flag: this &list has no memory to grow in: give it heap([]) or arena(a, [])` (same for `&str`, `&map`; see [Fat pointers](#fat-pointers)) | 134 |
+| `flag: this &list has no allocated memory to grow; initialize it with heap([]) or arena(a, [])` (same for `&str`, `&map`; see [Fat pointers](#fat-pointers)) | 134 |
 | `flag: out of memory` | 9 |
-| `flag: cannot write the standard output: No space left on device` (at program exit) | 1 |
+| `flag: cannot write stdout: No space left on device` (at program exit) | 1 |
 | *(no message)* on Linux/macOS when writing to a closed pipe (`program \| head`): `SIGPIPE` terminates the process (sockets and child-process pipes return errors instead) | 141 |
 | `flag: invalid memory access at 0x0` | 139 |
 | `flag: stack overflow` | 139 |
 | `flag: illegal instruction` | 132 |
 | `flag: arithmetic error` | 136 |
 | `flag: aborted` (C `abort()`, e.g., double free, after libc's message, no place) | 134 |
-| `flag: the test takes more than 10 s` (in `flagc test`) | 142 |
+| `flag: test timed out after 10 s` (in `flagc test`) | 142 |
 | `flag: this program needs an x86-64-v2 processor (SSE4.2)` (startup check for `simd`) | 132 |
 
 #### Panic format and `on_panic`
@@ -1217,7 +1281,7 @@ func main():
 
 `flag: out of memory` prints no location or call chain, flushes Flag's buffered output without allocating, and exits with `9`. It ends the process at once, so C `atexit` functions do not run and C `stdio` buffers are not flushed. Negative sizes (such as `reserve(l, -1)`) also trigger it. Use `try_reserve` to receive `NoMemory` instead of aborting (see [Memory](Library.md#memory)).
 
-`flag: cannot write the standard output: ...` is printed at exit if buffered stdout writes failed and no `flush(stdout)` already reported the error.
+`flag: cannot write stdout: ...` is printed at exit if buffered stdout writes failed and no `flush_file(stdout)` already reported the error.
 
 #### Hardware crashes and call chains
 
@@ -1239,10 +1303,10 @@ Every function preserves frame pointers, and a function table maps return addres
 
 #### Indexing, slicing, and bounds-check elision
 
-- **Negative compile-time indexes**: on built-in arrays, lists, listviews, and text, any compile-time negative index (literal, constant, or compile-time expression like `0xffff_ffff as i32`) counts from the end (`l[-k]` is `l[l.len - k]`, panicking if before index `0`).
+- **Negative compile-time indexes**: on arrays, lists, slices, views, and text, any compile-time negative index (literal, constant, or compile-time expression like `0xffff_ffff as i32`) counts from the end (`l[-k]` is `l[l.len - k]`, panicking if before index `0`).
 - **Runtime negative indexes**: always out of bounds (`flag: index -1 out of bounds for length 2`). Because `%` keeps the left sign, wrap with `l[(i + n - 1) % n]` rather than `l[(i - 1) % n]`. Bounds checks use a single unsigned comparison for any integer index type.
 - **Custom types and library positions**: user `operator []` / `operator [:]`, `insert`, `remove`, `swap`, and `ring`'s `operator []` receive negative indexes as written (library functions panic on negative positions).
-- **Slicing**: `s[a:b]` requires `a <= b <= len` (after resolving compile-time negative bounds), reporting `a` and `b` as written. Open bounds default to `0` (`s[:b]`) and `len` (`s[a:]`, `s[:]`); on user types without a `len` field, `x[a:]` fails with `open slice x[a:] requires a 'len' field on Grid; specify the end bound explicitly`. Compiler-inserted bounds (`len` or end-relative offsets) adapt to the other bound (promoting both to `i64` if either is signed, so `s[i:]`, `s[u:-1]` for `u: u8`, and `s[-3:]` all work). Slicing an array produces a `&listview` of its elements (even for `u8`).
+- **Slicing**: `s[a:b]` requires `a <= b <= len` (after resolving compile-time negative bounds), reporting `a` and `b` as written. Open bounds default to `0` (`s[:b]`) and `len` (`s[a:]`, `s[:]`); on user types without a `len` field, `x[a:]` fails with `open slice x[a:] requires a 'len' field on Grid; specify the end bound explicitly`. Compiler-inserted bounds (`len` or end-relative offsets) adapt to the other bound (promoting both to `i64` if either is signed, so `s[i:]`, `s[u:-1]` for `u: u8`, and `s[-3:]` all work). Slicing a list, a slice, or an array gives a `&listslice`, slicing a view gives a view, and slicing a constant array gives a `&listview` of the static data.
 - **Bounds-check elision**: checks on `a[i]` for an `array` are omitted when `i` is a valid compile-time index (including negative from end), or when `i` is the unmodified loop variable of a literal range fitting inside `a`.
 
 ## Constants and contexts
@@ -1263,13 +1327,13 @@ func main():
 ```
 
 - **Macro-like re-evaluation**: any non-literal expression is re-evaluated at each use site (`NOW = now()` calls `now()` every time). Untyped expressions without a fixed type (`PAIR = {3, 4}`, `SHOW = show`) adopt each use site's target type (`PAIR` becomes a tuple when standalone). Names inside a constant resolve in the constant's file-root scope, unaffected by local variables of the same name at the use site. An error triggered at a specific use adds a note: `constant PAIR is referenced here`.
-- **Static read-only storage**: a constant evaluating to a compile-time array or struct (`TABLE = [3, 1, 4, 1, 5]`, `ORIGIN = Point{0, 0}`, the same values permitted in [Constants with a type](#constants-with-a-type)) is placed once in static data and read from there rather than rebuilt at each use. Distinct target types or generic values (`PAIR` read as `Point` vs `Size`, or a constant using `@sizeof($T)` in two instances) each get their own static copy. Taking `ptr(TABLE)`, passing to `*T`, or slicing (`TABLE[1:3]`) operates on a copy; mutating an element fails with `cannot assign to an element of a temporary value; assigning would only mutate a copy`. Static data resides in `.data.rel.ro` on Linux, `.rdata` on Windows, and `__DATA,__const` on macOS (because Mach-O `__TEXT,__const` rejects loader relocations; pure text literal bytes have none and stay in `__TEXT,__const`). Whether a write to `__DATA,__const` stops the program depends on the linker.
+- **Static read-only storage**: a constant evaluating to a compile-time array or struct (`TABLE = [3, 1, 4, 1, 5]`, `ORIGIN = Point{0, 0}`, the same values permitted in [Constants with a type](#constants-with-a-type)) is placed once in static data and read from there rather than rebuilt at each use. Distinct target types or generic values (`PAIR` read as `Point` vs `Size`, or a constant using `@sizeof($T)` in two instances) each get their own static copy. Taking `ptr(TABLE)` or passing to `*T` operates on a copy, and slicing (`TABLE[1:3]`) gives a `&listview` of the static data; mutating an element fails with `cannot assign to an element of a temporary value; assigning would only mutate a copy`. Static data resides in `.data.rel.ro` on Linux, `.rdata` on Windows, and `__DATA,__const` on macOS (because Mach-O `__TEXT,__const` rejects loader relocations; pure text literal bytes have none and stay in `__TEXT,__const`). Whether a write to `__DATA,__const` stops the program depends on the linker.
 - **Array lengths and cycles**: any compile-time integer constant works as an array length: literals, compile-time `a if c else b` (`NAME_AT = 19 if @linux() else 8`), array `.len` (`COUNT = NAMES.len`), and typed integer constants. Cyclic definitions fail: `cyclic constant definition: A depends on itself`.
 - **Target typing through `ptr`**: array literal constants adopt element types from `array[T, N]`, `*array[T, N]`, or `&listview[T]` targets, so `words: &listview[u32] = ptr(SHADER)` stores `SHADER = [0x0723_0203, 3]` as `u32` words (out-of-range literals report at the constant with a note at the use). Function call arguments do not propagate element types (`f(ptr(SHADER))` passes `*array[i64, 2]`; bind to a typed variable first; see [Rough edges](#rough-edges)).
 
 ### Files in the program
 
-`@embed("path")` embeds a file at compile time as a read-only `&strview`.
+`@embed("path")` embeds a file at compile time as a read-only `&bytesview`. `view(@embed("help.txt"))` is its text.
 
 - `path` is a text literal (escapes allowed), resolved with `/` relative to the directory of the source file containing `@embed`.
 - Bytes are included directly via assembler `.incbin`, keeping compile time low (a 1.5 MB file builds in ~0.06 s vs ~0.66 s and 5x memory as a text literal).
@@ -1279,7 +1343,7 @@ func main():
 error: @embed failed (cannot read the size of game/assets/logo.png: No such file or directory); paths are resolved at compile time relative to this file's directory
 ```
 
-- Embedded data is 8-byte aligned and followed by a `0` byte, so reinterpreting it as aligned numeric views works (`words: &listview[u32]; words = ptr(SHADER.*) as *bytes; words.len = SHADER.len / 4`). Defining `LOGO = @embed("logo.png")` shares one copy across all uses. Writing into embedded bytes crashes like writing into a text literal, or changes them on WebAssembly.
+- Embedded data is 8-byte aligned and followed by a `0` byte, so reinterpreting it as aligned numeric views works (`words: &listview[u32]; words = ptr(SHADER.*); words.len = SHADER.len / 4`). Defining `LOGO = @embed("logo.png")` shares one copy across all uses. Writing into embedded bytes crashes like writing into a text literal, or changes them on WebAssembly.
 
 ### Constants with a type
 
@@ -1380,7 +1444,7 @@ func main():
   - A local `Thread` variable that is never read fails at compile time: `thread handle t is never awaited or used; call wait(), or detach it with a standalone 'parallel f(x)'`.
   - A standalone `parallel f(x)` statement detaches the thread. Detached functions cannot return errors: `detached 'parallel' call would silently drop errors from i32|Bad; bind the thread handle and await it: t := parallel f(x)`.
 - **Representation and double-wait**: `Thread[T]` is an 8-byte pointer to a heap block holding arguments and return value. `wait(t)` frees the block (wait once; unawaited handles leak, detected by `-memory`). Detached threads free their own block on exit. Calling `wait` or `done` on an uninitialized `Thread` panics: `flag: 'wait' called on an uninitialized (never started) Thread`, `flag: 'done' called on an uninitialized (never started) Thread`.
-- **Program exit and crashes**: when `main` returns (in any program that uses `parallel`), before `main`'s `defer`s execute, buffered files are flushed and all still-running detached threads are awaited (so detached threads can safely access `main`'s variables), followed by a final flush. Shared libraries have no `main` and do not await detached threads (see [Libraries](#libraries)). Calling `exit()`, panicking, or crashing in any thread terminates the entire process (the first failing thread prints its report while others wait so output never interleaves).
+- **Program exit and crashes**: when `main` returns (in any program that uses `parallel`), before `main`'s `defer`s execute, buffered files are flushed and every thread still running is awaited, detached or not (so detached threads can safely access `main`'s variables), followed by a final flush. Shared libraries have no `main` and do not await detached threads (see [Libraries](#libraries)). Calling `exit()`, panicking, or crashing in any thread terminates the entire process (the first failing thread prints its report while others wait so output never interleaves).
 - **Stacks**: every `parallel` thread gets an **8 MiB** stack on all platforms. The `main` thread uses the OS default (8 MiB on Linux/macOS, 1 MiB on Windows).
 - **Contexts and scratch memory**: each thread has its own contexts (see [Contexts](#contexts)) and scratch arena. `wait(t)` adopts the finished thread's scratch blocks into the caller's scratch arena (propagating out of helper functions that call `wait`), keeping temporary return values alive until the caller's `with scratch():` exits. Detached threads and threads whose return type contains no pointers free their scratch on exit. Arguments and `inherited context` values are shallow-copied, so temporaries passed into a thread still belong to the parent's scratch; pass owned `&str` instead.
 - **`Lock[T]`**: wraps a guarded value in its `value` field, acquired via `with lock(x):` (`Lock[null]` guards code only). Omitting the type parameter fails: `Lock requires one type argument for the guarded value: Lock[i64], or Lock[null] when guarding code only`. Unsynchronized access to `x.value` is not prevented at runtime, but `-memory` warns about concurrent unlocked access (see [Races](#races)).
@@ -1390,7 +1454,7 @@ func main():
 Writes in one thread are guaranteed visible to another thread **only** across these synchronization edges:
 
 1. Parent writes before `parallel f(x)` (including `inherited context` copies) -> child thread.
-2. Child thread writes -> thread that calls `wait(t)` (or `main`'s `defer`s after awaiting detached threads).
+2. Child thread writes -> thread that calls `wait(t)` (or `main`'s `defer`s, which run after every thread ends).
 3. Writes before releasing a `Lock` -> next thread acquiring that `Lock`.
 4. Writes before `Channel` `send` or `close` -> thread receiving that value or observing close.
 5. Writes before atomic `set`, `add`, `swap`, or `compare_swap` -> thread observing that value via `get` (see [Atomics](#atomics)).
@@ -1404,7 +1468,7 @@ Writes in one thread are guaranteed visible to another thread **only** across th
 - Every `parallel` creates a fresh OS thread that exits when the function returns (no thread pool): `pthread` / `pthread_mutex_t` / `pthread_cond_t` on Linux and macOS; `CreateThread` / `SRWLOCK` / `CONDITION_VARIABLE` on Windows. Linux links `-lpthread`.
 - `Lock` identifies its holder by OS thread ID (`pthread_self` / `GetCurrentThreadId`), so host programs and shared libraries agree on recursive re-entry. Both `Lock` and `Channel` work zero-initialized (on macOS, where zeroed mutexes are invalid, the library writes the initializer signature lazily on first use).
 - The compiler generates a start trampoline per thread signature (excluded from call chains) that initializes thread-local contexts, installs the 64 KiB crash stack, unpacks arguments and inherited contexts, invokes the function, stores the result, and notifies `core` on completion. Per-thread runtime memory (scratch arena and `print` line buffer) is freed automatically on thread exit via `pthread` destructors (Linux), `_tlv_atexit` (macOS), or FLS callbacks (Windows), including for C-created threads.
-- `print` formats an entire line before acquiring the file's write lock, so lines from concurrent threads never interleave and a custom `operator +=` that calls `print` never deadlocks. Files keep separate read and write locks so blocked readers do not stall writers; best-effort flushes (on wait, `flush()`, exit, or panic) skip files currently locked for writing, while a crash or running out of memory first waits a moment for a file that another thread is writing.
+- `print` formats an entire line before acquiring the file's write lock, so lines from concurrent threads never interleave and a custom `operator +=` that calls `print` never deadlocks. Files keep separate read and write locks so blocked readers do not stall writers; best-effort flushes (on wait, `flush_all_files()`, exit, or panic) skip files currently locked for writing, while a crash or running out of memory first waits a moment for a file that another thread is writing.
 
 ### Atomics
 
@@ -1470,7 +1534,7 @@ All Apple Silicon Macs support ARMv8.1 atomics, while Linux `arm64` targets incl
 - **Private-function priority**: when a module (or module-less file) defines a `priv` function of name `f`, calls to `f` inside that module resolve exclusively among its own `f` overloads first (winning even over a closer external overload), preventing user code from hijacking library helpers.
 - **Ambiguity and locality**: using an unqualified name (a type, a constant or a variable) declared in two imported modules fails (`Thing is declared in both a and b; qualify it with the module name: b.Thing`). Functions overload across modules and only fail when candidates match equally (`ambiguous call to size with (i32): multiple overloads match equally; qualify with a module name: a.size or b.size`). Equal-score ties prefer own module > global > imported module, while a strictly better-matching overload wins from any module (allowing user `operator +=` or `==` to be called from library generics).
 - **Shadowing rules**:
-  - Variables, parameters, and constants cannot shadow an imported module name or alias: `bits is already a module name in this file and cannot be shadowed by a variable or constant`.
+  - Variables, parameters, and constants cannot shadow an imported module name or alias: `ring is already a module name in this file and cannot be shadowed by a variable or constant`.
   - Locals, parameters, `for` variables, and `for` counters cannot shadow any visible local, constant, or context (including `core` and unqualified `use`d modules): `cannot declare variable stdout because it shadows an existing constant` (with a note at the declaration). Functions and types do not block local variable names (`twice := 4` still allows calling `twice(3)`). Standard library files are isolated from user contexts.
   - `main` must be global; a `main` inside a module is not the program entry point.
   - Built-in names `ptr`, `print`, and `eprint` cannot be declared (`print is built into the language and cannot be redeclared`), and `func hash` is reserved for `operator hash`.
@@ -1479,7 +1543,7 @@ All Apple Silicon Macs support ARMv8.1 atomics, while Linux `arm64` targets incl
   - A user module with the same name as a standard library module (e.g., `module math`) shadows it in user files, while standard library files (such as `gpudraw.flg`) continue using the standard library module (called `lib$math` in diagnostics). User files cannot reach the shadowed library module (`sqrt is in standard library module math, which is shadowed by this program's own module math`).
 - **Missing `use` hints**: referencing a name from an unimported module (including unloaded standard library modules) names the module: `T belongs to module a; add: use a`, `one belongs to module a; access it through its alias: m.one`, `sqrt belongs to module math; add: use math`. `priv` names are not revealed.
 
-The standard library modules are `fs`, `os`, `json`, `png`, `net`, `math`, `utf8`, `ttf`, `bits`, `ring`, `gpudraw`, `window`, plus the system and GPU bindings `vulkan`, `d3d11`, `metal`, `objc`, `x11`, `win32`, and `cocoa` (see [Library](Library.md)).
+The standard library modules are `fs`, `os`, `json`, `image`, `sound`, `audio`, `net`, `math`, `utf8`, `font`, `bitset`, `ring`, `gpudraw`, `window`, `gamepad`, plus the system and GPU bindings `vulkan`, `d3d11`, `metal`, `objc`, `x11`, `win32`, and `cocoa` (see [Library](Library.md)).
 
 ## Memory
 
@@ -1488,16 +1552,16 @@ Flag has no garbage collector; heap allocations and arenas are freed explicitly.
 ### Who owns what
 
 - **Owners**: `&str`, `&list`, and `&map` own their buffers and are released with `free`.
-- **Non-owning views and literals**: `&strview`, `&listview`, text literals (read-only static data), `[1, 2]` (`array`), `[]` (`emptyarray`), `{k: v}` (`fixmap`), and `{}` (`emptyfixmap`) perform no allocation.
+- **Non-owning slices, views, and literals**: `&listslice`, `&strview`, `&listview`, text literals (read-only static data), `[1, 2]` (`array`), `[]` (`emptyarray`), `{k: v}` (`fixmap`), and `{}` (`emptyfixmap`) perform no allocation.
 - **`heap(...)` for owners**: `core` provides `heap` overloads creating heap-owned copies: `&str` from text, `&list` from array/list/listview, `&map` from `fixmap`/`&map`. Literals retain their own element types rather than adopting the target type (`heap([1, 2])` is `&list[i64]`; write `heap([u8(1), 2])` for `&list[u8]`).
 - **Empty heap owners**: `heap([])`, `heap("")`, and `heap({})` allocate nothing until grown; they simply set the `arena` field to the heap marker (`1`). `heap([])` (`&list[never]`) and `heap({})` (`&map[never, never]`) convert to any list or map type and adopt the target type directly. Because the compiler emits them without a runtime call, they are valid in field defaults and typed constants.
 - **Uninitialized owners**: an owner variable declared without an initializer has no allocator and must receive `heap(...)` or `arena(a, ...)` before growing (see [Fat pointers](#fat-pointers)).
-- **`heap(value)` for pointers**: copies any other value to the heap and returns `*T`, freed with `free(p)`. Calling `free(p)` on a pointer to `&str`, `&list`, `&map`, or `Arena` invokes that type's own `free` (releasing its contents); to free the outer heap block itself, pass `free(p as *bytes)`.
+- **`heap(value)` for pointers**: copies any other value to the heap and returns `*T`, freed with `free(p)`. Calling `free(p)` on a pointer to `&str`, `&list`, `&map`, or `Arena` invokes that type's own `free` (releasing its contents); to free the outer heap block itself, pass `free(p as *byte)`.
 - **Arenas**: `arena(a, ...)` allocates inside arena `a`, released all at once by `free(a)`.
 - **Nested ownership**: freeing a `&list[&str]` does not free its element strings; free elements first. A `&map[&str, V]` *does* own its keys: inserting copies `&str` or `&strview` keys (`m["host"] = 1`, `counts[word] += 1`), and `remove`, `clear`, and `free` free the keys automatically. Map values are not freed automatically.
 - **Immediate stack errors**: single-expression stack mistakes are compile errors without `-memory`:
   - `return ptr(x)` (variable, parameter, or temporary): `cannot return a pointer to stack memory; it becomes invalid when this function returns` (see [Returns](#returns)).
-  - `free(ptr(x))` or `free(ptr(x) as *bytes)` when freeing the pointer itself (not freeing a list/text/map/arena's contents): `cannot free stack memory x; free() only releases heap allocations`.
+  - `free(ptr(x))` or `free(ptr(x) as *byte)` when freeing the pointer itself (not freeing a list/text/map/arena's contents): `cannot free stack memory x; free() only releases heap allocations`.
   Multi-step mistakes are caught by `-memory`.
 
 ### Temporary memory
@@ -1531,9 +1595,9 @@ name: &str = arena(level, "boss")        # &str backed by level
 name += " final"                         # grows in level too
 ```
 
-- **Alignment and overloads**: `arena(a, v)` copies `v` into `a` with **16-byte alignment** (the maximum alignment, needed for `simd`) and returns `*T`. Overloads for text, arrays, listviews, `fixmap`s, and maps return arena-backed `&str`, `&list`, or `&map` (literals keep their own types, e.g., `bytes: &list[u8] = arena(a, [u8(1), 2])`). Empty `arena(a, [])` (`&list[never]`) and `arena(a, {})` (`&map[never, never]`) require a target type (`cannot infer type of x from an empty literal; specify its type explicitly: x: &list[i32]`). `a` may be `Arena` or `*Arena`; other types fail (`no overload of arena matches (i64, array[i64, 2])`).
+- **Alignment and overloads**: `arena(a, v)` copies `v` into `a` with **16-byte alignment** (the maximum alignment, needed for `simd`) and returns `*T`. Overloads for text, arrays, listviews, `fixmap`s, and maps return arena-backed `&str`, `&list`, or `&map` (literals keep their own types, e.g., `levels: &list[u8] = arena(a, [u8(1), 2])`). Empty `arena(a, [])` (`&list[never]`) and `arena(a, {})` (`&map[never, never]`) require a target type (`cannot infer type of x from an empty literal; specify its type explicitly: x: &list[i32]`). `a` may be `Arena` or `*Arena`; other types fail (`no overload of arena matches (i64, array[i64, 2])`).
 - **`clear(a)` vs `free(a)`**: `clear(a)` invalidates all allocations while retaining blocks for reuse (ideal for per-frame game memory); `free(a)` returns all blocks to the heap. Both leave `a` empty and reusable.
-- **Growth and `free` of arena-backed owners**: arena-backed `&str`, `&list`, and `&map` store `a` in their `arena` field. When growing, `&str` and `&list` expand in place if they occupy the end of the current block, otherwise copy into a new slice; `&map` always allocates a new table, and a `for` over the map keeps reading the old one. Old slices are reclaimed when the arena is cleared or freed, and `reserve(m, n)` before filling a map avoids its old tables. Calling `free` on an arena-backed owner empties it without freeing memory while preserving its `arena` field so it can grow again in the same arena. Assigning a raw pointer (`text = ptr(buf) as *bytes`) updates only the address.
+- **Growth and `free` of arena-backed owners**: arena-backed `&str`, `&list`, and `&map` store `a` in their `arena` field. When growing, `&str` and `&list` expand in place if they occupy the end of the current block, otherwise copy into a new slice; `&map` always allocates a new table, and a `for` over the map keeps reading the old one. Old slices are reclaimed when the arena is cleared or freed, and `reserve(m, n)` before filling a map avoids its old tables. Calling `free` on an arena-backed owner empties it without freeing memory while preserving its `arena` field so it can grow again in the same arena. Assigning a raw pointer (`text = ptr(buf) as *byte`) updates only the address.
 - **Cautions**:
   - A `*T` from `arena(a, v)` does not track its arena; calling `free` on it is an error caught by `-memory`.
   - `&ring` from module `ring` is always heap-allocated.
@@ -1549,7 +1613,7 @@ name += " final"                         # grows in level too
 **Trust boundaries** (where safety is your responsibility):
 - `@trust` regions (see [@trust and @check](#trust-and-check)).
 - `trust` and `as`: `as` reads a union member without checking its tag.
-- `*bytes` arithmetic: offset pointers remain tracked to their backing block for use-after-free, but bounds are not checked.
+- `*byte` arithmetic: offset pointers remain tracked to their backing block for use-after-free, but bounds are not checked.
 - Mutating a narrowed variable through a pointer taken before `is`: what is then freed or read as the narrowed member may be the other one (see [Unions and narrowing](#unions-and-narrowing)).
 - C code: `extern` functions and `extern func` calls are assumed read-only, and C-spawned threads are unseen (synchronize `export func`s called from C threads).
 - Uninitialized null `*T` pointers: dereferencing near zero faults in unmapped low memory (`flag: invalid memory access at 0x8`; first 64 KiB on Windows and most Linux systems; first 4 GiB on macOS), while larger field offsets can reach arbitrary memory.
@@ -1573,7 +1637,7 @@ Where the checker cannot prove safety, it warns conservatively; [What asks for @
 - **Block-scoped dangling pointers** (including across loop iterations, since a loop body is a block):
   - Local variable: `dangling pointer: keep points to pair after its enclosing block ended; allocate on the heap or declare pair outside the block`.
   - Temporary (`ptr([...])`, `*T` auto-address, `..items`): `dangling pointer: keep points to a temporary whose enclosing block ended; allocate on the heap or store it in a variable declared outside the block`.
-- **Escaping stack pointers**: returning a stack pointer indirectly, through a variable or a struct (`cannot return a pointer to stack memory; it becomes invalid when this function returns`, the same text as the error of `return ptr(x)`) or storing one into a context or caller memory (`pointer into the stack of fill cannot escape fill`; for `..items`, the warning names the caller).
+- **Escaping stack pointers**: returning a stack pointer indirectly, through a variable or a struct (`cannot return a pointer to stack memory; it becomes invalid when this function returns`, the same text as the error of `return ptr(x)`) or storing one into a context or caller memory (`dangling pointer: pointer to stack memory cannot escape fill; it becomes invalid when fill returns`; for `..items`, the warning names the caller).
 - **List modification during `for`**: modifying a list after narrowing its loop variable (`u[i] = v` or mutating call) warns `v may no longer hold i32 because its enclosing list was modified after narrowing; re-check it with 'is'`, or `use after free: v points to memory that may already be freed` if the list grew.
 - **Evaluation-order stale view**: `show(l, grow(ptr(l)))` warns `use after free: l points to memory that may already be freed` with a note at `grow` (see [Order](#order)).
 - **Aliased free/reallocate and read**: `add_view may free or reallocate memory that it also reads through another argument` (or `this call may free or reallocate memory...` for indirect/operator calls). Built-in `&str` `+=`, `append` of a view, and view-to-owner `=` copy overlapping views first, so `t += t` and `l = l[1:]` are clean.
@@ -1585,19 +1649,19 @@ Where the checker cannot prove safety, it warns conservatively; [What asks for @
   - Freeing an arena-allocated pointer: `free cannot release boss; it belongs to arena level (release with free(level))`, or `free cannot release level.boss; it belongs to arena level.arena (release with free(level.arena))`. (Calling `free` on an arena-backed `&str`, `&list`, or `&map` is clean because it merely empties the handle.)
   - Leaked arena: `memory leak: the memory allocated here for level is never freed` (reported at its first allocation).
 - **Copying an active `Arena`, `Lock`, or `Channel`** (directly, in a struct, or in a list; zero-initialized copies like `w := World{}` or `append(worlds, World{})` are clean):
-  - `copying level, an Arena that may have given memory: the copy gives out the same blocks; pass or store a pointer instead`
-  - `copying the Channel jobs in pool, that may be in use: the copy is another channel; pass or store a pointer instead`
+  - `copying level, an Arena: it may already have allocated memory, and the copy would hand out the same blocks; pass or store a pointer instead`
+  - `copying the Channel jobs in pool: it may already be in use, and the copy is a separate channel; pass or store a pointer instead`
   - Passing by value to a user function: `passing level by value to make copies an Arena; change the parameter type to *Arena`
 - **Threads**:
   - `parallel f(x)` is checked as calling `f(x)` at the launch point.
   - Unawaited `Thread` leaks; double `wait` warns `wait cannot release t; it may already be freed (possible double free)`; `done(t)` after `wait(t)` is use after free.
-  - Stack pointer passed to a returned `Thread` warns `cannot return a pointer to stack memory; it becomes invalid when this function returns`; passed to a detached thread or non-local `Channel` warns `stack pointer to x cannot escape start because x lives on its stack` (clean in `main`, which awaits detached threads).
+  - Stack pointer passed to a returned `Thread` warns `cannot return a pointer to stack memory; it becomes invalid when this function returns`; passed to a detached thread or non-local `Channel` warns `dangling pointer: stack pointer to x cannot escape start because x lives on its stack` (clean in `main`, which awaits detached threads).
   - Growing an `inherited context` `&list` in a child thread, or copying a context (`app = given`), aliases ownership and warns `use after free: this uses memory that may already be freed` (note at `parallel`).
   - Detached thread in a `-shared` library: `detached thread in a shared library may outlive library unload and execute unmapped code; store the handle and wait() for it in an 'export func' before unloading`.
 - **`Channel` ownership transfer**: `send` transfers ownership of `&str`/`&list`/`&map`, heap pointers at block start, and `Thread` handles to the receiver (using or freeing them afterward warns as use-after-free / double-free). Views, arenas, and interior pointers stay yours.
 - **Temporaries outlived by threads**:
-  - Passed to `parallel f(x)` and not awaited inside the same `with scratch():`: `thread may still use this temporary after its with scratch() releases it: wait for the thread inside it, or give it a &str` (note at `with`).
-  - Passed to a detached thread outside `main`: `thread may still use this temporary after the with scratch() of a caller releases it: give the thread a &str`.
+  - Passed to `parallel f(x)` and not awaited inside the same `with scratch():`: `thread may still use this temporary after its 'with scratch()' releases it; wait() for the thread inside the block or pass an owned &str` (note at `with`).
+  - Passed to a detached thread outside `main`: `thread may still use this temporary after a caller's 'with scratch()' releases it; pass the thread an owned &str`.
   - Sent via `send`: `receiving thread may still use this temporary after 'with scratch()' releases it; wait() for that thread inside the block or send an owned &str`.
   - Returned temporaries move into the waiter's scratch (propagating through helpers calling `wait`), and threads with pointer-bearing results keep all temporaries until the waiter's scratch ends. Threads with non-pointer results free their scratch on exit, so a temporary written out through a pointer or context warns `use after free: got points to memory that may already be freed` (note at `parallel`).
 - **Data races** (see [Races](#races)): `data race: count is accessed while a concurrent thread writes it with no synchronization; guard it with Lock[T] or wait() before accessing` and `data race: count.value is accessed outside 'with lock(count)' while another thread uses that lock; acquire the lock around this access`.
@@ -1608,9 +1672,9 @@ Where the checker cannot prove safety, it warns conservatively; [What asks for @
   - Cast to integer, alone or inside a struct (`W{p} as u64`): `-memory cannot track x after converting it to an integer; keep it in a pointer type`. The distance between two places of one block (`ptr(p.b) as i64 - p as i64`) is a plain number and does not warn.
   - Stored into C-allocated memory (directly or via a helper): `-memory cannot track a pointer after it is stored into C-allocated memory`.
 - **Complexity limits**: a function exceeding **1024 tracked blocks** (~1000 user allocations, temporaries, and pointers that parameters and contexts reach; words that hold numbers take none) or failing to converge stops analysis for that function (still reporting findings so far):
-  - `-memory stopped checking f because it has more than 1024 blocks of memory to follow; checks for this function are incomplete`
+  - `-memory stopped checking f because it has more than 1024 memory blocks to track; checks for this function are incomplete`
   - `-memory stopped checking f because its memory state did not converge; checks for this function are incomplete`
-  Every caller (and transitive caller, even if `f` is `@trust`) also warns: `-memory stopped checking f because it has more than 1024 blocks of memory to follow; this call is not checked` (`@trust` on the call line silences it). Split large functions to stay within the limit.
+  Every caller (and transitive caller, even if `f` is `@trust`) also warns: `-memory stopped checking f because it has more than 1024 memory blocks to track; this call is not checked` (`@trust` on the call line silences it). Split large functions to stay within the limit.
 
 #### Naming and notes
 
@@ -1741,7 +1805,7 @@ Because `-memory` is conservative, these valid programs produce false-positive w
 - Recursive tree `release` walking children first, when the nodes own memory (`release may free or reallocate memory that it also reads`; a tree of plain `*Tree?` nodes gives no warning).
 - Pointers that may refer to one of several struct fields when storing or freeing through them.
 - Double-buffered owners swapped in a branch or loop (`cur, next = next, cur`, warning double free and leak), or a conditional arena pointer (`cur := ptr(a) if c else ptr(b)` followed by `clear(cur)` -> `clear cannot grow cur; it is not heap-allocated`).
-- Storing `ptr(a)` of a `main` local variable in a context (`stack pointer to a cannot escape main because a lives on its stack`, even though `main` lives for the whole program).
+- Storing `ptr(a)` of a `main` local variable in a context (`dangling pointer: stack pointer to a cannot escape main because a lives on its stack`, even though `main` lives for the whole program).
 
 #### Collections, unions, and structs
 
@@ -1767,7 +1831,7 @@ Because `-memory` is conservative, these valid programs produce false-positive w
 - An owner backed by the heap on one path and a local arena on another (`free` of the arena warns non-heap).
 - A function that both clears/frees and allocates in an arena received via pointer, field, or context (`memory leak: the memory allocated here for a is never freed` at the call).
 - Copying, listing, or heap-allocating a struct larger than **4096 bytes** that contains an `Arena`: copies above 4096 bytes merge words, causing `free(g.level)` to warn `free cannot release g.level; it is not heap-allocated`.
-- Returning a struct containing an active `Arena` or `Lock` when the struct exceeds **128 bytes** or the function has a `defer`, or calling `append(levels, load(i))`: treated as copying (`copying the Arena mem in l, that may have given memory: the copy gives out the same blocks; pass or store a pointer instead`).
+- Returning a struct containing an active `Arena` or `Lock` when the struct exceeds **128 bytes** or the function has a `defer`, or calling `append(levels, load(i))`: treated as copying (`copying the Arena mem in l: it may already have allocated memory, and the copy would hand out the same blocks; pass or store a pointer instead`).
 - An indexed walk reading an arena-allocated value from `levels[i]` and then calling `free(levels[i].mem)` (other elements' arenas appear potentially freed).
 
 #### Threads, locks, channels, and atomics
@@ -1787,7 +1851,7 @@ Because `-memory` is conservative, these valid programs produce false-positive w
 #### C interop, function values, and indirection depth
 
 - Memory passed to a C function or `extern func` that retains or frees it (assumed read-only, so reported as leaked).
-- Walking a value by reflection, recursing through `*bytes` at offsets read from a table: two offsets may be the same place, so each call seems to free what the last one freed.
+- Walking a value by reflection, recursing through `*byte` at offsets read from a table: two offsets may be the same place, so each call seems to free what the last one freed.
 - Calling a function value that came through a parameter, a field or another variable (`g(p)`) when *any* function of that type taken as a value frees its argument. A local assigned only named functions calls just those.
 - Modifying or dereferencing deeper than **3 pointer indirections** from a function's parameters (`free(p.a.b.c.d.e)`, `append(p.a.b.c.names, x)`): past 3 hops a block represents everything reachable from it, so frees/reads taint all deeper memory, and mutations/allocations stop tracking at the call (`-memory stopped checking grow because it modifies memory more than three pointer indirections from its parameters; this call is not checked`). `core`'s internal contexts (`print`, files) are exempt.
 
@@ -1841,16 +1905,16 @@ gdb ./main
 - **Units, functions, and breakpoints**: each source file is a compile unit, and each function has its name, its declaration line and its code. Generic instantiations share their base name (`break sort` stops in all instances). Breaking on a function stops at the first line of its body with parameters initialized. Your `main` is C's `main`, so `break main` stops once at the first line of its body, after runtime startup (args and crash handler). `break panic` stops before a runtime error prints, with full `bt`; hardware crashes stop automatically at the faulting instruction.
 - **Variables and contexts**: locals and parameters live in stack slots scoped to their lexical blocks (separate loops' `i` variables are distinct). `shared context` is a global variable; per-thread `context` and `inherited context` are thread-local variables (showing the active thread's values). Constants are not variables and are invisible to debuggers. On Linux `arm64` and `riscv64`, thread-local contexts have no DWARF location because those targets lack the required TLS relocation (gcc and clang omit them too).
 - **Type representation** (compile units declare C as the language so values format cleanly as `{x = 3, y = 4}`):
-  - Numbers, `bool`, and pointers map to C types; `*u8` maps to C strings (so a text's `data` field displays its characters and any trailing bytes).
+  - Numbers, `bool`, and pointers map to C types; `byte` is C's `unsigned char`, so the address of a text shows its characters and any trailing bytes.
   - User structs, enums, and type aliases emit unqualified typedefs so `ptype Point`, `ptype Color`, and `ptype Shape` work directly.
   - Fat pointers appear as structs (`data`, `len`, `cap`, `arena`); tuples appear as structs with numeric fields (`{0 = 5, 1 = true}`); function values as function pointers; `Thread[T]` as a struct holding `block`.
   - Enums appear as C enumerations whose values are their union tags (see [Unions](#unions)).
   - Tagged unions appear as a struct with `tag` (an enum of members) and a DWARF variant part (as in Rust): `{tag = (Point), Point = {x = 1, y = 2}}`, or `{tag = null}` for void members. Payload member enumerators are parenthesized (`(Point)`) to avoid C namespace collisions with the struct type `Point`. In `gdb`, printing an array of unions shows all variants per element, while `print shapes[1]` shows only the active variant. `lldb` only renders variant parts for Rust compile units and may display only the tag.
   - Untagged unions appear as C unions.
-- **Text and lists in `gdb`**: `lib/flag-gdb.py`, also at the top of the release package, shows a `&str` or `&strview` as text and a `&list` or `&listview` with its elements (`names = {"ana", "luz"}`). Load it with `gdb -x flag-gdb.py ./main`, or with a `source` line in `~/.gdbinit`. `print/r` shows the raw fields, `print l.data[1]` one element, and a `&map` stays raw.
+- **Text and lists in `gdb`**: `lib/flag-gdb.py`, also at the top of the release package, shows a `&str` or `&strview` as text and a `&list`, `&listslice`, or `&listview` with its elements (`names = {"ana", "luz"}`). Load it with `gdb -x flag-gdb.py ./main`, or with a `source` line in `~/.gdbinit`. `print/r` shows the raw fields, `print l.data[1]` one element, and a `&map` stays raw.
 - **Calling functions from the debugger**: functions taking and returning only numbers, `bool`, pointers, and function values match the C ABI and can be called directly (`print twice(21)`), as can any `export func`. Functions taking or returning structs, unions, arrays, or fat pointers use Flag's own ABI (passing aggregates in memory or by address for >128 bytes and fat pointers) and are marked `DW_CC_nocall`: `gdb` refuses to call them (`Cannot call the function 'area' which does not follow the target calling convention`) and `finish` omits their return value. In `lldb`, call only C-ABI-compatible functions.
-- **Codegen changes under `-debug`**: inlining is disabled (see [Inlining](#inlining)), all variables remain in stack slots without register promotion or struct slot cutting, by-address parameters get a slot holding the pointer, and basic blocks keep source order with line-table entries at every block start so stepping through loops revisits the header each iteration. Because blocks keep source order, a block's variables cover one range of addresses. The moves of registers that go between two blocks take the line of the block they enter, so `next` stops at the line after a loop, and each function describes its frame and the registers it saves in `.debug_frame`. A program built with `-debug` is a little slower and bigger; `flagc` itself is ~3% larger and compiles ~9% faster (no inlined code for the backend and the assembler).
-- **macOS and Windows**: on macOS, the linker leaves DWARF in object files, so `-debug` assembles to `program.o`, links, runs `dsymutil` to produce `program.dSYM`, and deletes `program.o` unless `-keep` is set (if `dsymutil` cannot run: `cannot run dsymutil: ..., -debug on macOS keeps the DWARF in main.dSYM with dsymutil`). On Windows, `gdb` and `lldb` read the emitted DWARF; Visual Studio's PDB format is not emitted.
+- **Codegen changes under `-debug`**: only functions marked `inline` are inlined (see [Inlining](#inlining)), all variables remain in stack slots without register promotion or struct slot cutting, by-address parameters get a slot holding the pointer, and basic blocks keep source order with line-table entries at every block start so stepping through loops revisits the header each iteration. Because blocks keep source order, a block's variables cover one range of addresses. The moves of registers that go between two blocks take the line of the block they enter, so `next` stops at the line after a loop, and each function describes its frame and the registers it saves in `.debug_frame`. A program built with `-debug` is a little slower and bigger; `flagc` itself is ~3% larger and compiles ~9% faster (less inlined code for the backend and the assembler).
+- **macOS and Windows**: on macOS, the linker leaves DWARF in object files, so `-debug` assembles to `program.o`, links, runs `dsymutil` to produce `program.dSYM`, and deletes `program.o` unless `-keep` is set (if `dsymutil` cannot run: `cannot run dsymutil: ...; -debug on macOS uses dsymutil to store debug info in main.dSYM`). On Windows, `gdb` and `lldb` read the emitted DWARF; Visual Studio's PDB format is not emitted.
 
 ## Tests
 
@@ -1867,7 +1931,7 @@ error: no tests found; a test is a non-generic 'func test_name()' with no parame
 - **Pass, fail, and timeout**: exit code `0` passes; `assert`, `panic`, runtime errors, crashes, non-zero `exit`, or timeouts fail. Timeouts default to `10` seconds (override with `-timeout`) and terminate with exit code `142` and a crash-style stack trace (implemented via `SIGALRM` on Unix, so a test installing its own `SIGALRM` handler or calling `alarm` overrides it, and a watchdog timer thread on Windows):
 
 ```text
-flag: the test takes more than 10 s
+flag: test timed out after 10 s
   in test_hangs, tests/gcd_test.flg:15
 ```
 
@@ -1924,8 +1988,8 @@ extern "m":
 
 ```flag
 extern "objc":
-    func send_id(self: *bytes, sel: *bytes) -> *bytes = "objc_msgSend"
-    func send_rect(self: *bytes, sel: *bytes) -> Rect = "objc_msgSend"
+    func send_id(self: *byte, sel: *byte) -> *byte = "objc_msgSend"
+    func send_rect(self: *byte, sel: *byte) -> Rect = "objc_msgSend"
     func wait_child(status: *i32) -> i32 = "wait"
 ```
 
@@ -1935,13 +1999,13 @@ extern "objc":
 ```flag
 extern "c":
     index: *i32 = "optind"
-    func fputs(text: cstr, file: *bytes) -> i32
+    func fputs(text: cstr, file: *byte) -> i32
 
 extern "c" where @linux():
-    c_stderr: **bytes = "stderr"
+    c_stderr: **byte = "stderr"
 
 extern "c" where @macos():
-    c_stderr: **bytes = "__stderrp"
+    c_stderr: **byte = "__stderrp"
 
 func main():
     index.* = 1
@@ -1959,18 +2023,18 @@ Its name evaluates to an `extern func(...)` callback value:
 
 ```flag
 extern "c":
-    func qsort(base: *bytes, count: i64, size: i64, compare: extern func(*i32, *i32) -> i32)
+    func qsort(base: *byte, count: i64, size: i64, compare: extern func(*i32, *i32) -> i32)
 
 export func ascending(a: *i32, b: *i32) -> i32:
     return a.* - b.*
 
 func main():
     values: array[i32, 3] = [3, 1, 2] # standalone would be array[i64, 3]
-    qsort(ptr(values) as *bytes, 3, 4, ascending)
+    qsort(ptr(values) as *byte, 3, 4, ascending)
     print(values) # [1, 2, 3]
 ```
 
-`ptr(name)` on an `export func` yields its address as `*bytes` (for C APIs taking `void *`). Taking `ptr` of a non-exported function is an error.
+`ptr(name)` on an `export func` yields its address as `*byte` (for C APIs taking `void *`). Taking `ptr` of a non-exported function is an error.
 
 ### C function types
 
@@ -1978,14 +2042,14 @@ func main():
 
 - **Producing values**:
   - From an `extern` or `export func` name (`f := cbrt` has type `extern func(f64) -> f64`).
-  - By casting a raw C address with `as`: from `os.symbol` (see [Libraries](#libraries)), `GetProcAddress`, OpenGL/Vulkan loaders, or C vtables (such as COM interfaces):
+  - By casting a raw C address with `as`: from `find_symbol` of `os` (see [Libraries](#libraries)), `GetProcAddress`, OpenGL/Vulkan loaders, or C vtables (such as COM interfaces):
 
 ```flag
 type Unknown:
     vtable: *Calls
 
 type Calls: # COM vtable layout
-    query: extern func(*Unknown, *bytes, **bytes) -> i32
+    query: extern func(*Unknown, *byte, **byte) -> i32
     add_ref: extern func(*Unknown) -> u32
     release: extern func(*Unknown) -> u32
 
@@ -2004,12 +2068,12 @@ func drop(object: *Unknown):
 
 | Flag | C |
 |---|---|
-| `i8`, `u8`, `bool` | `signed char`, `unsigned char`, `bool` |
+| `i8`, `u8` or `byte`, `bool` | `signed char`, `unsigned char`, `bool` |
 | `i16`, `u16` | `short`, `unsigned short` |
 | `i32`, `u32` | `int`, `unsigned int` |
 | `i64`, `u64` | `long long`, `unsigned long long` |
 | `f32`, `f64` | `float`, `double` |
-| `*T`, `cstr`, `wstr` | Pointers |
+| `*T`, `cstr`, `wstr` | Pointers (`*byte` is `void *`) |
 | `extern func(T) -> U` | Function pointer |
 | Structs, tuples, arrays inside structs, untagged unions | Matching struct or union by value |
 
@@ -2026,15 +2090,15 @@ Extra arguments must be integers, floats, `bool`, pointers, or `extern func` val
 
 ### Text
 
-- **`cstr`** (null-terminated C string, distinct from `*u8`; a `*u8` parameter takes no text: `Flag text does not convert to *u8; C text uses 'cstr'`):
-  - Text literals, text constants, and `@embed` values convert implicitly to `cstr` with no copy (all are statically null-terminated, and text literals work in constants/defaults like `TITLE: cstr = "window"`).
+- **`cstr`** (null-terminated C string, distinct from `*byte`; a `*byte` parameter takes no text: `Flag text does not convert to *byte; C text uses 'cstr'`):
+  - Text literals and text constants convert implicitly to `cstr` with no copy (they are statically null-terminated, and work in constants/defaults like `TITLE: cstr = "window"`). An `@embed` value ends with a `0` too: `ptr(HELP.*) as cstr`.
   - `&str` requires `cstr(s)` (temporary copy) or `c_text(s)` (writes trailing `0` in place when capacity permits): `convert &str to C text with cstr(s) (temporary copy) or c_text(s) (appends a trailing 0 byte)`. Other `&strview` values require `cstr(s)`.
-  - `*u8` requires an explicit cast (`view(ptr(buf) as cstr)`): `*u8 requires an explicit 'as cstr' cast to promise null-terminated C text`. Cast back with `c as *u8`.
+  - `*byte` requires an explicit cast (`view(ptr(buf) as cstr)`): `*byte requires an explicit 'as cstr' cast to promise null-terminated C text`. Cast back with `c as *byte`.
   - `view(c)` converts `cstr` to `&strview` (empty for `NULL`); implicit conversion fails with `convert cstr to &strview with view(c) (computes length)`.
   - `print(c)` and `"" + c` format the text (empty for `NULL`), while `c as u64` reads the address and `==` compares pointer addresses.
-  - `c.*` reads the first byte; writing through `c.*` is disallowed (`cannot write through c.* because cstr may point to read-only literal memory; cast explicitly: c as *u8`).
+  - `c.*` reads the first byte; writing through `c.*` is disallowed (`cannot write through c.* because cstr may point to read-only literal memory; cast explicitly: c as *byte`).
 - **`wstr`** (null-terminated UTF-16 string for Windows `W` APIs): no implicit conversion (not even from literals). Convert with `wstr(s)` (temporary UTF-16 copy) and `tmp(w)` (temporary UTF-8). `print(w)` displays UTF-8 text; `as` casts behave like `cstr`.
-- **Stdio buffering**: C's `printf` buffers separately from Flag's `print`. Call `flush()` before C output and C's `fflush(NULL)` afterward when redirecting to a pipe or file.
+- **Stdio buffering**: C's `printf` buffers separately from Flag's `print`. Call `flush_all_files()` before C output and C's `fflush(NULL)` afterward when redirecting to a pipe or file.
 
 ## Libraries
 
@@ -2049,7 +2113,7 @@ export func game_step(state: *State, dt: f64):
 flagc game.flg -shared -o game.so
 ```
 
-Load and call symbols via `os` (`load_library`, `symbol`, `close`; see [Libraries](Library.md#libraries)):
+Load and call symbols via `os` (`load_library`, `find_symbol`, `unload_library`; see [Libraries](Library.md#libraries)):
 
 ```flag
 use os
@@ -2058,7 +2122,7 @@ func main():
     game := load_library("./game.so")
     if game is LoadError:
         panic("" + game)
-    step := trust symbol(game, "game_step") as extern func(*State, f64)
+    step := trust find_symbol(game, "game_step") as extern func(*State, f64)
     state: State
     step(ptr(state), 0.016)
 ```
@@ -2066,15 +2130,15 @@ func main():
 #### Runtime and ABI details
 
 - **Lazy per-thread initialization**: the first time any thread (including a C-created thread such as an audio callback) calls an `export func`, the library initializes its thread-local contexts' union tags and defaults (see [Unions](#unions)); constants and `shared context` are already in static data. If no context has defaults or non-null unions, initialization has zero overhead. (`export func`s in executables do the same for C threads.)
-- **Isolated `core`, shared allocator and types**: each library carries its own `core` (scratch arena, stdio buffers, `shared context` including `on_panic`). Both sides share C's `malloc`, so heap blocks allocated by one side can be freed by the other, while arenas and scratch temporaries belong to the side that created them. Each calling thread gets a library scratch arena freed on thread exit (and the closing thread frees its own at `close`). Structs, pointers, fat pointers, unions (with deterministic tags), `Lock`s (using OS thread IDs), and `Channel`s are compatible across both sides when both declare matching types: a thread that holds a `Lock` in the program takes it again in the library without waiting for itself, and the same goes for a `Channel`.
+- **Isolated `core`, shared allocator and types**: each library carries its own `core` (scratch arena, stdio buffers, `shared context` including `on_panic`). Both sides share C's `malloc`, so heap blocks allocated by one side can be freed by the other, while arenas and scratch temporaries belong to the side that created them. Each calling thread gets a library scratch arena freed on thread exit (and the closing thread frees its own at `unload_library`). Structs, pointers, fat pointers, unions (with deterministic tags), `Lock`s (using OS thread IDs), and `Channel`s are compatible across both sides when both declare matching types: a thread that holds a `Lock` in the program takes it again in the library without waiting for itself, and the same goes for a `Channel`.
 - **Type-shape verification on load**: a library and the program can come from two versions of `flagc` as long as the types both of them made have one shape. Both embed a table of every non-`priv` type they constructed (including standard library types and generic instances) with a structural layout hash (size, alignment, field names/offsets/types, or alias/enum members). `load_library` compares all shared types (even those passed only behind pointers, such as hot-reloaded `State`) and rejects mismatches:
-  - `cannot load ./door.so: its Door has other fields than the Door of this program`
-  - `cannot load ./door.so: its Mood has other variants than the Mood of this program`
+  - `cannot load ./door.so: type Door has different fields in the library and this program`
+  - `cannot load ./door.so: type Mood has different variants in the library and this program`
   Types used by only one side are ignored, and C libraries have no table.
 - **Crashes and panics**: the host program owns hardware crash handlers (library frames are omitted from host crash traces like C frames; library threads still install the 64 KiB crash stack). Panics inside the library are reported by the library with its own call chain.
-- **Stdio buffering**: library writes buffer separately from host writes (flushed on terminal newlines, `flush()`, `close`, and exit). Call `flush()` on each side before switching output on pipes or files.
-- **Arguments and threads**: `args()` is empty inside a library. Because a library has no `main`, its detached threads are not awaited: one ends when the program does, and one still running when the program closes the library runs code that is gone and crashes; store their `Thread` handles and `wait` them in an `export func` before `close` (`-memory` warns about detached threads in shared libraries; see [The memory checker](#the-memory-checker)).
-- **Linux TLS and linking**: on Linux, a library links with `-fPIC -Wl,-Bsymbolic`, so its calls and its function addresses go to its own functions, never to same-named ones in the program or another library. Library contexts use initial-exec TLS. glibc reserves ~1.5 KiB of static TLS across all dynamically loaded libraries; each library's `core` uses 136 bytes, and exceeding the pool fails with `cannot load ./game.so: cannot allocate memory in static TLS block` (reclaimed on `close`). Keep large context data behind pointers.
+- **Stdio buffering**: library writes buffer separately from host writes (flushed on terminal newlines, `flush_all_files()`, `unload_library`, and exit). Call `flush_all_files()` on each side before switching output on pipes or files.
+- **Arguments and threads**: `args()` is empty inside a library. Because a library has no `main`, its detached threads are not awaited: one ends when the program does, and one still running when the program closes the library runs code that is gone and crashes; store their `Thread` handles and `wait` them in an `export func` before `unload_library` (`-memory` warns about detached threads in shared libraries; see [The memory checker](#the-memory-checker)).
+- **Linux TLS and linking**: on Linux, a library links with `-fPIC -Wl,-Bsymbolic`, so its calls and its function addresses go to its own functions, never to same-named ones in the program or another library. Library contexts use initial-exec TLS. glibc reserves ~1.5 KiB of static TLS across all dynamically loaded libraries; each library's `core` uses 136 bytes, and exceeding the pool fails with `cannot load ./game.so: cannot allocate memory in static TLS block` (reclaimed on `unload_library`). Keep large context data behind pointers.
 - **Hot reloading**: closing and reloading from the same path loads the updated library on Linux and Windows. macOS never unloads a `.dylib` containing thread-local data (which every Flag library has), so write each reloaded version to a fresh filename on macOS. See `tests/reload.flg` for a complete hot-reload example keeping `State` in the host.
 
 ## Platforms
@@ -2111,7 +2175,7 @@ CC="zig cc -target x86_64-windows-gnu" flagc -target windows-x86_64 game.flg -o 
 - Standard input and output open in binary mode (`print` emits `\n`; `read_line` strips `\r` from `\r\n` on every OS).
 - Paths returned by `os` use `/`; `fs` accepts both `/` and `\`.
 - Paths, command-line arguments, and environment variables convert to/from UTF-16 at the Win32 boundary, so Flag always sees UTF-8 regardless of the system code page: a path with `ñ` or `字` works.
-- `run(command)` and `output(command, into)` invoke `cmd.exe`. `run(program)` and `start(program)` quote arguments directly without a shell, treating extensionless names as `.exe` and rejecting `.bat`/`.cmd` (which `cmd.exe` would re-parse). Child processes inherit only stdin/stdout/stderr and do not spawn a console window from GUI programs. With a `folder` argument, relative executables like `./tool` resolve relative to the caller's current directory on Windows (unlike Linux and macOS, which resolve relative to `folder`).
+- `run(command)` and `run_with_output(command, into)` invoke `cmd.exe`. `run(program)` and `spawn(program)` quote arguments directly without a shell, treating extensionless names as `.exe` and rejecting `.bat`/`.cmd` (which `cmd.exe` would re-parse). Child processes inherit only stdin/stdout/stderr and do not spawn a console window from GUI programs. With a `folder` argument, relative executables like `./tool` resolve relative to the caller's current directory on Windows (unlike Linux and macOS, which resolve relative to `folder`).
 - `net` uses Winsock; listening on a non-loopback address (other than `127.0.0.1`) may trigger a Windows Firewall prompt on first run.
 - Any MinGW-w64 GCC works as `cc`, including the one in Strawberry Perl, and programs keep ASLR.
 - A Flag function keeps the registers that the x64 convention of Windows has a callee keep, `xmm6` to `xmm15` included, so a callback that C calls leaves the floats of the C code around it alone.
@@ -2144,7 +2208,7 @@ CC="zig cc -target x86_64-windows-gnu" flagc -target windows-x86_64 game.flg -o 
 - **Pointers**: cross as `i64` (`BigInt`) on `wasm64`, and as `i32` on `wasm32` (a signed JS number that becomes negative past 2 GiB, carrying the low 32 bits of the 8-byte pointer just like memory instructions). A JavaScript host can normalize either width with `typeof at == "bigint" ? Number(at) : at >>> 0`.
 - **64-bit integers**: both `i64` and `u64` arrive as signed `BigInt`s on both widths, so a `u64` of `2^63` or more arrives negative; read it unsigned with `BigInt.asUintN(64, x)`.
 - **Function callbacks (`extern func`)**: cross as an `i64` index into `__indirect_function_table`. The host invokes it with `table.get(Number(f))(...)` using the internal Flag signature, where pointers are `i64` on both widths.
-- **Disallowed**: structs by value (`Point cannot cross the wasm-wasm32 host boundary by value; pass a pointer instead`), variadic C functions (`variadic extern functions are not supported on wasm-wasm32; ...`), and C global variables.
+- **Disallowed**: structs by value (`Point cannot cross the wasm-wasm32 host boundary by value; pass a pointer instead`), variadic C functions (`variadic 'extern' functions are not supported on wasm-wasm32; ...`), and C global variables.
 
 #### Code generation, memory, and lack of protection
 
@@ -2250,11 +2314,13 @@ Files in `src/backend/`:
 
 1. `lower_narrow`: handles 8- and 16-bit call arguments and return values (sign- or zero-extended by caller and callee on Apple `arm64`; passed as `i32` with unspecified high bits elsewhere).
 2. `optimize` (shared by every target):
-   - `chop`: splits stack slots of 48 bytes or less whose address only reaches loads, stores, blits, and constant offsets into per-piece slots (skipped under `-debug`).
+   - `chop`: splits stack slots of 48 bytes or less whose address only reaches loads, stores, blits, and constant offsets into per-piece slots, and those of up to 512 bytes when the code reads at most 8 of the pieces (skipped under `-debug`).
    - `promote`: turns slots that are only loaded and stored whole into temporaries.
+   - `thread_jumps`: copies a small block that only chooses where to go into the ways to it that already know the answer, such as the left side of an `and` that is false, or the tag of the union that an inlined `operator next` just made. Then it copies the test of a loop to its end, so each turn runs one jump (skipped under `-debug`).
    - `ssa`: builds SSA form.
    - `forward_loads`: replaces loads with values from earlier stores or loads.
    - `result_slots`: assigns slots to calls returning structs.
+   - `skip_copies`: makes what reads a copy read the original when nothing changes it in between, and drops the copies that nothing reads (skipped under `-debug`).
    - `coalesce`: shares stack space between slots whose lifetimes never overlap.
    - `number_values`: merges identical computations and folds constants.
    - `simplify_flow`: merges basic blocks.
@@ -2262,7 +2328,7 @@ Files in `src/backend/`:
    - `convert_ifs` (on `amd64` and WebAssembly): converts value-selecting `if`s into `select` instructions.
 3. `hoist_thread_data`: on macOS and Windows, where resolving thread-local addresses costs a call or lookup, computes each thread-data address once per function.
 4. `lower_calls`: applies the target calling convention to parameters, calls, and returns.
-5. `simplify`: lowers power-of-two divisions to shifts, blits to loads and stores, and jump tables to target-address loads.
+5. `simplify`: lowers power-of-two divisions to shifts, copies of up to 128 bytes to loads and stores (`call_copies` made the longer ones calls to `memcpy`), and jump tables to target-address loads.
 6. `select`: selects target instructions, addressing modes, and fixed-register constraints.
 7. `fill_live`, `fill_loops`, `fill_costs`, and `spill`: moves temporaries that do not fit in registers to the stack, keeping values needed soonest in registers.
 8. `assign_registers`: assigns hardware registers to temporaries and inserts parallel moves on block edges.
@@ -2277,7 +2343,7 @@ Every pass runs in time and memory close to linear in function size, so long `el
 
 Behaviors that are easy to trip over:
 
-- **Mutating text literals**: writing into a text literal via `items`, `ptr`, `as`, or C compiles and crashes at runtime (`flag: invalid memory access`; see [Fat pointers](#fat-pointers)), and on WebAssembly changes the literal instead (see [WebAssembly](#webassembly)). Copy to a `&str` first.
+- **Mutating text literals**: writing into a text literal via `ptr(s.*)`, `as`, or C compiles and crashes at runtime (`flag: invalid memory access`; see [Fat pointers](#fat-pointers)), and on WebAssembly changes the literal instead (see [WebAssembly](#webassembly)). Copy to a `&str` first.
 - **Overloaded/generic function values as arguments**: function call arguments do not propagate target types to function values, array literals, or untyped struct literals. `f(ptr([1, 2]))` passes `*array[i64, 2]` even when `f` expects `&listview[i32]`, and `f({1, 2})` passes a tuple even when `f` expects `Point`. Bind to a typed variable first, or name the type (`f(Point{1, 2})`).
 - **Enum variants in a literal**: `[Hidden, Local]` is an array of the union `Local|Hidden`, not of their enum, so a generic that takes it makes `Set[Local|Hidden]`, which does not go where `Set[Flag]` goes. Name the enum on the first element: `[Flag(Hidden), Local]`.
 - **`trust` on a real error**: skips the tag check, producing garbage or a crash.

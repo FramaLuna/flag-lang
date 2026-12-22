@@ -1,0 +1,39 @@
+use win32
+use window
+
+func main() where not @windows():
+    pass
+
+func moving(w: Window) -> bool where @windows():
+    info := GUITHREADINFO{cbSize = @sizeof(GUITHREADINFO)}
+    _ = GetGUIThreadInfo(GetWindowThreadProcessId(native(w).hwnd, 0 as LPDWORD), ptr(info))
+    return (info.flags and GUI_INMOVESIZE) != 0
+
+func main() where @windows():
+    w := open_window("Flag test", 320, 240)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    while poll(w) != null:
+        pass
+    if GetForegroundWindow() != native(w).hwnd: # the keyboard is of another window
+        return
+    _ = PostMessageW(native(w).hwnd, WM_SYSCOMMAND, SC_SIZE, 0) # resizes with the keyboard until Escape
+    turns := 0
+    for tries in 0..300:
+        while true:
+            e := poll(w)
+            if e == null:
+                break
+            if e is Focus and not e.on: # another window came to the front, and that ends the resizing
+                return
+        if moving(w):
+            turns += 1
+            if turns == 5:
+                _ = PostMessageW(native(w).hwnd, WM_KEYDOWN, VK_ESCAPE, 0)
+        elif turns >= 5:
+            break
+    if turns < 5:
+        print("the program ran ", turns, " times while the window was being resized")
+    if moving(w):
+        print("the window is still being resized")

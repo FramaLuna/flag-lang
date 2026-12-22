@@ -1,9 +1,9 @@
 module gpudraw
+use font as fonts
 use fs
 use math
 use os
-use png
-use ttf
+use image as img
 use utf8
 use window
 use vulkan
@@ -13,7 +13,7 @@ use objc
 use metal
 use cocoa
 
-type Screen:
+type GpuScreen:
     state: *State # in one place, as the window keeps its own
 
 type error DrawError:
@@ -48,7 +48,7 @@ type Texture:
     width: i32
     height: i32
 
-type Font:
+type GpuFont:
     slot: i32 # its place in the fonts of the screen
 
 type Target:
@@ -84,16 +84,12 @@ priv type Clip:
     height: i32
 
 priv type Face:
-    font: ttf.Font
+    font: fonts.Font
     scale: f32
     ascent: f64
     descent: f64
     gap: f64
-    pages: &list[i32] = heap([]) # textures of the atlas, the last one filling
     glyphs: &map[u32, Placed] = heap({})
-    shelf_x: i32
-    shelf_y: i32
-    shelf_height: i32
 
 # a glyph in the atlas
 priv type Placed:
@@ -107,7 +103,7 @@ priv type Placed:
     advance: f64
     glyph: i32
 
-PAGE = 1024 # pixels on each side of a page of glyphs
+priv PAGE = 1024 # pixels on each side of a page of glyphs
 
 priv type State:
     window: Window
@@ -120,6 +116,7 @@ priv type State:
     target: i32 # the texture drawn into, or -1 for the screen
     target_width: i32
     target_height: i32
+    fresh: bool # the frame has drawn nothing, so it has not started on the GPU
     drawing: bool
     passing: bool
     clearing: bool # the pass on the screen that opens next clears to clear_color
@@ -127,6 +124,10 @@ priv type State:
     clips: &list[Clip] = heap([])
     camera: Camera?
     fonts: &list[Face] = heap([])
+    pages: &list[i32] = heap([]) # textures of the atlas, the last one filling, shelf after shelf
+    shelf_x: i32
+    shelf_y: i32
+    shelf_height: i32
     defaults: &list[(f64, i32)] = heap([]) # the size of each default font and its slot
     keys: &list[Key] = heap([])
     pressed: &list[Key] = heap([])
@@ -134,8 +135,11 @@ priv type State:
     buttons: &list[Button] = heap([])
     clicked: &list[Button] = heap([])
     unclicked: &list[Button] = heap([])
+    pointed: bool # mouse_x and mouse_y are known
     mouse_x: f64
     mouse_y: f64
+    before_x: f64 # where the mouse was in the frame before
+    before_y: f64
     wheel_x: f64
     wheel_y: f64
     text: &list[u32] = heap([])
@@ -144,13 +148,14 @@ priv type State:
     freeing: &list[i32] = heap([]) # textures freed while the frame was drawn
     used: &list[i32] = heap([]) # textures this frame has drawn
     last: f64
+    due: f64 # when the frame starts, under a limit of frames per second
     delta: f64
     closed: bool
 
-DEFAULT_FONT = @embed("dejavu_sans.ttf")
+priv DEFAULT_FONT = @embed("dejavu_sans.ttf")
 
-# draws on the window until close_screen; the window stays yours, and frame reads its events
-func open_screen(w: Window) -> Screen|DrawError:
+# draws on the window until close_gpu_screen; the window stays yours, and frame reads its events
+func open_gpu_screen(w: Window) -> GpuScreen|DrawError:
     width, height := size(w)
     s := heap(State{window = w, width = width, height = height, target = -1, camera = null})
     failed := gpu_open(ptr(s.gpu), w, width, height)
@@ -159,22 +164,22 @@ func open_screen(w: Window) -> Screen|DrawError:
         free(s)
         return failed
     white: array[u8, 4] = [255, 255, 255, 255]
-    s.white = gpu_texture(ptr(s.gpu), 1, 1, ptr(white[0]), false, false)
+    s.white = gpu_texture(ptr(s.gpu), 1, 1, ptr(white[0]), [], false, false)
     s.last = clock()
-    return Screen{s}
+    return GpuScreen{s}
 
-func close_screen(s: Screen):
+func close_gpu_screen(s: GpuScreen):
     st := s.state
     if st.drawing:
         finish(st)
     for f in st.fonts:
-        ttf.free(f.font)
-        free(f.pages)
+        fonts.free(f.font)
         free(f.glyphs)
     gpu_close(ptr(st.gpu))
     free(st.vertices)
     free(st.clips)
     free(st.fonts)
+    free(st.pages)
     free(st.defaults)
     free(st.keys)
     free(st.pressed)
@@ -188,17 +193,37 @@ func close_screen(s: Screen):
     free(st.used)
     free(st)
 
-# shows the frame drawn, reads what happened, and starts the next one; false once the window is closed
-func frame(s: Screen, wait: bool = false) -> bool:
+# shows the frame drawn, reads what happened, and starts the next one; false once the window is closed. With wait it
+# sleeps until something happens, and after a frame that drew nothing the window keeps what it showed
+func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
     st := s.state
-    if st.drawing:
+    if st.drawing or not wait and begin(st):
         finish(st)
+    if limit > 0.0:
+        st.due += 1.0 / limit
+        left := st.due - clock()
+        if left <= 0.0: # late, and the frames after do not make up for it
+            st.due -= left
+        else:
+            where @windows(): # sleep waits whole ticks of 15.6 milliseconds, and this timer half of one
+                timer := CreateWaitableTimerExW(0 as LPSECURITY_ATTRIBUTES, 0 as LPCWSTR, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x100002) # to set it and wait for it
+                if timer as u64 == 0: # before Windows 10 1803
+                    sleep(left)
+                else:
+                    from_now: LARGE_INTEGER = -LONGLONG(left * 1.0e7) # in units of 100 nanoseconds
+                    _ = SetWaitableTimer(timer, ptr(from_now), 0, 0 as PTIMERAPCROUTINE, 0 as LPVOID, FALSE)
+                    _ = WaitForSingleObject(timer, 0xffff_ffff)
+                    _ = CloseHandle(timer)
+            where not @windows():
+                sleep(left)
     st.pressed.len = 0
     st.released.len = 0
     st.clicked.len = 0
     st.unclicked.len = 0
     st.text.len = 0
     st.read = 0
+    st.before_x = st.mouse_x
+    st.before_y = st.mouse_y
     st.wheel_x = 0.0
     st.wheel_y = 0.0
     st.events.len = 0
@@ -209,12 +234,12 @@ func frame(s: Screen, wait: bool = false) -> bool:
         if e == null:
             break
         take(st, e)
+    st.fresh = not st.closed
     if st.closed:
         return false
     now := clock()
     st.delta = now - st.last
     st.last = now
-    st.drawing = gpu_begin(ptr(st.gpu))
     st.passing = false
     st.target = -1
     st.target_width = st.width
@@ -250,6 +275,10 @@ priv func take(st: *State, e: Event):
     case MouseMoved:
         st.mouse_x = e.x
         st.mouse_y = e.y
+        if not st.pointed:
+            st.pointed = true
+            st.before_x = e.x
+            st.before_y = e.y
     case MouseDown:
         append(st.clicked, e.button)
         if not contains(st.buttons, e.button):
@@ -273,15 +302,15 @@ priv func take(st: *State, e: Event):
     case Woken:
         pass
 
+# starts the frame on the GPU, the first time it draws; false while the window shows nothing, minimized
+priv func begin(st: *State) -> bool:
+    if st.fresh:
+        st.fresh = false
+        st.drawing = gpu_begin(ptr(st.gpu))
+    return st.drawing
+
 priv func finish(st: *State):
-    flush(st)
-    if st.passing:
-        gpu_end_pass(ptr(st.gpu))
-        st.passing = false
-    if st.clearing: # nothing was drawn on the screen
-        gpu_pass(ptr(st.gpu), -1, true, st.clear_color)
-        gpu_end_pass(ptr(st.gpu))
-        st.clearing = false
+    settle(st)
     gpu_present(ptr(st.gpu))
     st.drawing = false
     for slot in st.freeing:
@@ -290,56 +319,98 @@ priv func finish(st: *State):
     st.used.len = 0
 
 # seconds since the frame before
-func frame_time(s: Screen) -> f64:
+func frame_time(s: GpuScreen) -> f64:
     return s.state.delta
 
-func size(s: Screen) -> (i32, i32):
+func size(s: GpuScreen) -> (i32, i32):
     return s.state.width, s.state.height
 
-func scale(s: Screen) -> f64:
+func scale(s: GpuScreen) -> f64:
     return scale(s.state.window)
 
 # what happened since the frame before
-func events(s: Screen) -> &listview[Event]:
+func events(s: GpuScreen) -> &listview[Event]:
     return s.state.events[:]
 
-func key_down(s: Screen, key: Key) -> bool:
+func key_down(s: GpuScreen, key: Key) -> bool:
     return contains(s.state.keys, key)
 
-func key_pressed(s: Screen, key: Key) -> bool:
+func key_pressed(s: GpuScreen, key: Key) -> bool:
     return contains(s.state.pressed, key)
 
-func key_released(s: Screen, key: Key) -> bool:
+func key_released(s: GpuScreen, key: Key) -> bool:
     return contains(s.state.released, key)
 
-func mouse(s: Screen) -> (f64, f64):
+func mouse(s: GpuScreen) -> (f64, f64):
     return s.state.mouse_x, s.state.mouse_y
 
-func mouse_down(s: Screen, button: Button) -> bool:
+# how far the mouse moved since the frame before
+func mouse_delta(s: GpuScreen) -> (f64, f64):
+    st := s.state
+    return st.mouse_x - st.before_x, st.mouse_y - st.before_y
+
+func mouse_down(s: GpuScreen, button: Button) -> bool:
     return contains(s.state.buttons, button)
 
-func mouse_pressed(s: Screen, button: Button) -> bool:
+func mouse_pressed(s: GpuScreen, button: Button) -> bool:
     return contains(s.state.clicked, button)
 
-func mouse_released(s: Screen, button: Button) -> bool:
+func mouse_released(s: GpuScreen, button: Button) -> bool:
     return contains(s.state.unclicked, button)
 
-func wheel(s: Screen) -> (f64, f64):
+func wheel(s: GpuScreen) -> (f64, f64):
     return s.state.wheel_x, s.state.wheel_y
 
 # the next character typed in this frame, or null
-func typed(s: Screen) -> u32?:
+func typed(s: GpuScreen) -> u32?:
     st := s.state
     if st.read == st.text.len:
         return null
     st.read += 1
     return st.text[st.read - 1]
 
+# ---------- colors and geometry ----------
+
+# hue in degrees, saturation and value from 0.0 to 1.0
+func color_from_hsv(hue: f64, saturation: f64, value: f64) -> Color:
+    parts: array[u8, 3]
+    for k in 0..3:
+        turn := fmod(f64(5 - 2 * k) + hue / 60.0, 6.0)
+        if turn < 0.0:
+            turn += 6.0
+        parts[k] = u8(255.0 * value * (1.0 - saturation * clamp(min(turn, 4.0 - turn), 0.0, 1.0)) + 0.5)
+    return Color{parts[0], parts[1], parts[2], 255}
+
+# the color with that part of its alpha, from 0.0 to 1.0
+func fade(color: Color, opacity: f64) -> Color:
+    return Color{color.r, color.g, color.b, u8(f64(color.a) * opacity + 0.5)}
+
+# what two rectangles share, or null when they do not overlap
+func overlap(a: Rect, b: Rect) -> Rect?:
+    x := max(a.x, b.x)
+    y := max(a.y, b.y)
+    width := min(a.x + a.width, b.x + b.width) - x
+    height := min(a.y + a.height, b.y + b.height) - y
+    if width > 0.0 and height > 0.0:
+        return Rect{x, y, width, height}
+    return null
+
+# the right and bottom edges belong to the rectangle beside it
+func contains(r: Rect, p: Point) -> bool:
+    return p.x >= r.x and p.y >= r.y and p.x < r.x + r.width and p.y < r.y + r.height
+
+func distance(a: Point, b: Point) -> f64:
+    return hypot(a.x - b.x, a.y - b.y)
+
+# 0.0 for a point inside
+func distance(p: Point, r: Rect) -> f64:
+    return distance(p, Point{clamp(p.x, r.x, r.x + r.width), clamp(p.y, r.y, r.y + r.height)})
+
 # ---------- the batch ----------
 
-# gets the vertices ready for a texture; false while the window shows nothing, minimized
+# gets the vertices ready for a texture; false when there is nothing to draw on
 priv func batch(st: *State, texture: i32) -> bool:
-    if not st.drawing:
+    if not begin(st):
         return false
     if texture != st.texture:
         flush(st)
@@ -361,6 +432,20 @@ priv func flush(st: *State):
     st.vertices.len = 0
     append(st.used, st.texture)
 
+priv func end_pass(st: *State):
+    flush(st)
+    if st.passing:
+        gpu_end_pass(ptr(st.gpu))
+        st.passing = false
+
+# leaves the screen with all that the frame drew so far
+priv func settle(st: *State):
+    end_pass(st)
+    if st.clearing: # nothing was drawn on it
+        gpu_pass(ptr(st.gpu), -1, true, st.clear_color)
+        gpu_end_pass(ptr(st.gpu))
+        st.clearing = false
+
 priv func packed(c: Color) -> u32:
     return u32(c.r) or (u32(c.g) << 8) or (u32(c.b) << 16) or (u32(c.a) << 24)
 
@@ -378,8 +463,9 @@ priv func corner(st: *State, x: f64, y: f64, u: f64, v: f64, color: u32):
     px, py := placed(st, x, y)
     append(st.vertices, Vertex{px, py, f32(u), f32(v), color, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0})
 
-# a rounded rectangle centered at x, y, turned by angle (radians); the quad around it leaves room for the soft edge
-priv func shape(st: *State, x: f64, y: f64, half_width: f64, half_height: f64, angle: f64, radius: f64, border: f64, soft: f64, color: Color):
+# a rounded rectangle centered at x, y, turned by angle (radians); the quad around it leaves room for the soft edge, and
+# its corners after the last color share it
+priv func shape(st: *State, x: f64, y: f64, half_width: f64, half_height: f64, angle: f64, radius: f64, border: f64, soft: f64, colors: &listview[Color]):
     if not batch(st, st.white):
         return
     zoom := 0.5 / half_pixel(st) # the shader measures in pixels of the target
@@ -388,17 +474,17 @@ priv func shape(st: *State, x: f64, y: f64, half_width: f64, half_height: f64, a
     h := half_height + pad
     ax := cos(angle)
     ay := sin(angle)
-    c := packed(color)
     r := f32(min(radius, min(half_width, half_height)) * zoom)
-    for corner in [{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}]:
+    for corner in [{-1.0, -1.0, 0}, {1.0, -1.0, 1}, {1.0, 1.0, 2}, {-1.0, -1.0, 0}, {1.0, 1.0, 2}, {-1.0, 1.0, 3}]:
         lx := corner.0 * w
         ly := corner.1 * h
         px, py := placed(st, x + lx * ax - ly * ay, y + lx * ay + ly * ax)
+        c := packed(colors[min(corner.2, colors.len - 1)])
         append(st.vertices, Vertex{px, py, 0.0, 0.0, c, f32(lx * zoom), f32(ly * zoom), f32(half_width * zoom), f32(half_height * zoom), r, f32(border * zoom), f32(soft * zoom)})
 
-func clear(s: Screen, color: Color):
+func clear(s: GpuScreen, color: Color):
     st := s.state
-    if st.drawing and not st.passing and st.target < 0:
+    if begin(st) and not st.passing and st.target < 0:
         st.clearing = true
         st.clear_color = color
         return
@@ -407,46 +493,60 @@ func clear(s: Screen, color: Color):
     fill_rect(s, 0.0, 0.0, f64(st.target_width), f64(st.target_height), color)
     st.camera = camera
 
-func fill_rect(s: Screen, x: f64, y: f64, width: f64, height: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, 0.0, 0.0, 0.0, color)
+# turned by rotation degrees around a point, its center when there is none
+func fill_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, color: Color, rotation: f64 = 0.0, around: Point? = null):
+    angle := rotation * PI / 180.0
+    cx, cy := turned(x + width / 2.0, y + height / 2.0, angle, around)
+    shape(s.state, cx, cy, width / 2.0, height / 2.0, angle, 0.0, 0.0, 0.0, ptr([color]))
+
+# where the center of a rectangle goes as it turns
+priv func turned(x: f64, y: f64, angle: f64, around: Point?) -> (f64, f64):
+    if around is Point:
+        dx := x - around.x
+        dy := y - around.y
+        return around.x + dx * cos(angle) - dy * sin(angle), around.y + dx * sin(angle) + dy * cos(angle)
+    return x, y
 
 # a frame of that thickness inside the rectangle
-func stroke_rect(s: Screen, x: f64, y: f64, width: f64, height: f64, thickness: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, 0.0, thickness, 0.0, color)
+func stroke_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, thickness: f64, color: Color):
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, 0.0, thickness, 0.0, ptr([color]))
 
-func fill_round_rect(s: Screen, x: f64, y: f64, width: f64, height: f64, radius: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, 0.0, color)
+func fill_round_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, color: Color):
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, 0.0, ptr([color]))
 
-func stroke_round_rect(s: Screen, x: f64, y: f64, width: f64, height: f64, radius: f64, thickness: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, thickness, 0.0, color)
+func stroke_round_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, thickness: f64, color: Color):
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, thickness, 0.0, ptr([color]))
 
 # the blurred shadow of a rounded rectangle; blur is how far it fades, in pixels
-func shadow(s: Screen, x: f64, y: f64, width: f64, height: f64, radius: f64, blur: f64, color: Color):
-    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, blur, color)
+func shadow(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, blur: f64, color: Color):
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, blur, ptr([color]))
 
-func fill_circle(s: Screen, x: f64, y: f64, radius: f64, color: Color):
-    shape(s.state, x, y, radius, radius, 0.0, radius, 0.0, 0.0, color)
+func fill_circle(s: GpuScreen, x: f64, y: f64, radius: f64, color: Color):
+    shape(s.state, x, y, radius, radius, 0.0, radius, 0.0, 0.0, ptr([color]))
 
-func stroke_circle(s: Screen, x: f64, y: f64, radius: f64, thickness: f64, color: Color):
-    shape(s.state, x, y, radius, radius, 0.0, radius, thickness, 0.0, color)
+func stroke_circle(s: GpuScreen, x: f64, y: f64, radius: f64, thickness: f64, color: Color):
+    shape(s.state, x, y, radius, radius, 0.0, radius, thickness, 0.0, ptr([color]))
 
 # a line with round ends
-func line(s: Screen, x1: f64, y1: f64, x2: f64, y2: f64, thickness: f64, color: Color):
+func line(s: GpuScreen, x1: f64, y1: f64, x2: f64, y2: f64, thickness: f64, color: Color):
     dx := x2 - x1
     dy := y2 - y1
     half := thickness / 2.0
-    shape(s.state, (x1 + x2) / 2.0, (y1 + y2) / 2.0, sqrt(dx * dx + dy * dy) / 2.0 + half, half, atan2(dy, dx), half, 0.0, 0.0, color)
+    shape(s.state, (x1 + x2) / 2.0, (y1 + y2) / 2.0, sqrt(dx * dx + dy * dy) / 2.0 + half, half, atan2(dy, dx), half, 0.0, 0.0, ptr([color]))
 
-func fill_triangle(s: Screen, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, color: Color):
+func fill_triangle(s: GpuScreen, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, color: Color):
     polygon(s.state, ptr([Point{x1, y1}, Point{x2, y2}, Point{x3, y3}]), ptr([color]))
 
 # a convex polygon
-func fill_polygon(s: Screen, points: &listview[Point], color: Color):
+func fill_polygon(s: GpuScreen, points: &listview[Point], color: Color):
     polygon(s.state, points, ptr([color]))
 
 # a rectangle whose color goes from each corner to the others
-func gradient_rect(s: Screen, x: f64, y: f64, width: f64, height: f64, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color):
+func gradient_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color):
     polygon(s.state, ptr([Point{x, y}, Point{x + width, y}, Point{x + width, y + height}, Point{x, y + height}]), ptr([top_left, top_right, bottom_right, bottom_left]))
+
+func gradient_round_rect(s: GpuScreen, x: f64, y: f64, width: f64, height: f64, radius: f64, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color):
+    shape(s.state, x + width / 2.0, y + height / 2.0, width / 2.0, height / 2.0, 0.0, radius, 0.0, 0.0, ptr([top_left, top_right, bottom_right, bottom_left]))
 
 # half a pixel of the target, seen through the camera
 priv func half_pixel(st: *State) -> f64:
@@ -477,14 +577,14 @@ priv func polygon(st: *State, points: &listview[Point], colors: &listview[Color]
         length := middle.x * middle.x + middle.y * middle.y
         far := reach * min(1.0 / max(length, 0.000001), 16.0) # a sharp corner goes farther than the edges, but not without end
         full := colors[min(k % points.len, colors.len - 1)]
-        faded := Color{full.r, full.g, full.b, 0}
+        faded := fade(full, 0.0)
         near := Point{p.x - middle.x * far, p.y - middle.y * far}
         out := Point{p.x + middle.x * far, p.y + middle.y * far}
         if k == 0:
             first = near
         else:
             last := colors[min(k - 1, colors.len - 1)]
-            gone := Color{last.r, last.g, last.b, 0}
+            gone := fade(last, 0.0)
             if k > 1 and k < points.len:
                 corner(st, first.x, first.y, 0.0, 0.0, packed(colors[0]))
                 corner(st, inside.x, inside.y, 0.0, 0.0, packed(last))
@@ -508,7 +608,7 @@ priv func outward(a: Point, b: Point) -> Point:
     return Point{y / length, -x / length}
 
 # a piece of a ring, from start to end in degrees clockwise from the right; inner 0 gives a pie slice
-func fill_arc(s: Screen, x: f64, y: f64, inner: f64, outer: f64, start: f64, end: f64, color: Color):
+func fill_arc(s: GpuScreen, x: f64, y: f64, inner: f64, outer: f64, start: f64, end: f64, color: Color):
     st := s.state
     if not batch(st, st.white):
         return
@@ -539,7 +639,7 @@ func fill_arc(s: Screen, x: f64, y: f64, inner: f64, outer: f64, start: f64, end
         if k > 0:
             for r in 0..3:
                 solid := packed(color)
-                faded := packed(Color{color.r, color.g, color.b, 0})
+                faded := packed(fade(color, 0.0))
                 a := solid if seen and shown[r] else faded
                 b := solid if seen and shown[r + 1] else faded
                 c := solid if here and shown[r + 1] else faded
@@ -555,52 +655,143 @@ func fill_arc(s: Screen, x: f64, y: f64, inner: f64, outer: f64, start: f64, end
 
 # ---------- textures ----------
 
-func load_texture(s: Screen, path: &strview, smooth: bool = true) -> Texture|DrawError:
+func load_texture(s: GpuScreen, path: &strview, smooth: bool = true) -> Texture|DrawError:
     data := read_file(path)
     if data is FsError:
-        return DrawError{"cannot load texture " + path + "; " + data}
+        return DrawError{"cannot load texture; " + data}
     defer free(data)
-    image := decode_png(data)
-    if image is PngError:
-        return DrawError{"cannot load texture " + path + "; " + image.reason}
-    defer png.free(image)
+    image := img.decode_png(data)
+    if image is img.ImageError:
+        return DrawError{"cannot load texture " + path + ": " + image.reason}
+    defer img.free(image)
     return texture_from_image(s, image, smooth)
 
-func texture_from_image(s: Screen, image: Image, smooth: bool = true) -> Texture:
+func texture_from_image(s: GpuScreen, image: img.Image, smooth: bool = true) -> Texture:
     return texture_from_pixels(s, image.width, image.height, image.pixels[:], smooth)
 
 # a texture of width by height pixels, RGBA with 8 bits each, from the top row down
-func texture_from_pixels(s: Screen, width: i32, height: i32, pixels: &listview[u8], smooth: bool = true) -> Texture:
-    assert pixels.len == i64(width) * i64(height) * 4
-    return Texture{gpu_texture(ptr(s.state.gpu), width, height, ptr(pixels[0]), false, smooth), width, height}
+func texture_from_pixels(s: GpuScreen, width: i32, height: i32, pixels: &listview[u8], smooth: bool = true) -> Texture:
+    assert pixels.len == i64(width) * i64(height) * 4, "cannot create texture; a " + width + "x" + height + " texture needs " + i64(width) * i64(height) * 4 + " bytes of pixels, not " + pixels.len
+    smaller := mipmaps(width, height, pixels, smooth)
+    defer free(smaller)
+    return Texture{gpu_texture(ptr(s.state.gpu), width, height, ptr(pixels.*) as *u8, smaller[:], false, smooth), width, height}
 
-func update_texture(s: Screen, texture: Texture, pixels: &listview[u8]):
-    assert pixels.len == i64(texture.width) * i64(texture.height) * 4
+func update_texture(s: GpuScreen, texture: Texture, pixels: &listview[u8]):
+    assert pixels.len == i64(texture.width) * i64(texture.height) * 4, "cannot update texture; a " + texture.width + "x" + texture.height + " texture needs " + i64(texture.width) * i64(texture.height) * 4 + " bytes of pixels, not " + pixels.len
     st := s.state
     if st.texture == texture.slot:
         flush(st)
-    g := ptr(st.gpu)
-    if not contains(st.used, texture.slot):
-        gpu_update(g, texture.slot, 0, 0, texture.width, texture.height, ptr(pixels[0]))
+    if contains(st.used, texture.slot): # the GPU still has to draw it in this frame
+        remake(st, texture, pixels)
         return
-    old := g.textures[texture.slot] # the GPU still has to draw it in this frame
-    fresh := gpu_texture(g, texture.width, texture.height, ptr(pixels[0]), false, old.smooth)
+    t := ptr(st.gpu.textures[texture.slot])
+    smaller := mipmaps(texture.width, texture.height, pixels, t.smooth)
+    defer free(smaller)
+    gpu_update(ptr(st.gpu), texture.slot, 0, 0, texture.width, texture.height, ptr(pixels.*) as *u8, smaller[:])
+    t.mipped = t.smooth
+
+# gives the place of a texture to a new one
+priv func remake(st: *State, texture: Texture, pixels: &listview[u8]):
+    g := ptr(st.gpu)
+    old := g.textures[texture.slot]
+    smaller := mipmaps(texture.width, texture.height, pixels, old.smooth)
+    defer free(smaller)
+    fresh := gpu_texture(g, texture.width, texture.height, ptr(pixels.*) as *u8, smaller[:], false, old.smooth)
     g.textures[texture.slot] = g.textures[fresh]
     g.textures[fresh] = old
     append(st.freeing, fresh)
 
-func free_texture(s: Screen, texture: Texture):
+# whether the texture blends its pixels when it is not drawn at its size
+func set_smooth(s: GpuScreen, texture: Texture, smooth: bool):
+    st := s.state
+    if st.texture == texture.slot:
+        flush(st)
+    t := ptr(st.gpu.textures[texture.slot])
+    t.smooth = smooth
+    if smooth and not t.mipped:
+        pixels := read(st, texture.slot, texture.width, texture.height)
+        defer free(pixels)
+        remake(st, texture, pixels[:])
+
+# what a smooth texture shows when it is drawn smaller: its picture at half its size, then at half that, down to one pixel
+priv func mipmaps(width: i32, height: i32, pixels: &listview[u8], smooth: bool) -> &list[u8]:
+    made: &list[u8] = heap([])
+    if not smooth:
+        return made
+    reserve(made, pixels.len) # more than they take
+    columns: &list[array[i64, 3]] = heap([])
+    defer free(columns)
+    from := ptr(pixels.*)
+    w := i64(width)
+    h := i64(height)
+    while w > 1 or h > 1:
+        wide := max(w / 2, 1)
+        high := max(h / 2, 1)
+        to := ptr(made.*) as *byte + made.len
+        made.len += wide * high * 4
+        columns.len = 0
+        for x in 0..wide:
+            append(columns, shares(w, x))
+        for y in 0..high:
+            rows := shares(h, y)
+            for x in 0..wide:
+                at := (to + (y * wide + x) * 4) as *u32
+                corner := from + (y * w + x) * 8
+                if w % 2 == 0 and h % 2 == 0:
+                    a := (corner as *u32).*
+                    b := ((corner + 4) as *u32).*
+                    c := ((corner + w * 4) as *u32).*
+                    d := ((corner + w * 4 + 4) as *u32).*
+                    if ((a xor b) or (a xor c) or (a xor d)) < 0x100_0000: # all of one alpha, so the plain mean, two channels at a time
+                        red_blue := (a and 0xff00ff) + (b and 0xff00ff) + (c and 0xff00ff) + (d and 0xff00ff) + 0x20002
+                        green_alpha := ((a >> 8) and 0xff00ff) + ((b >> 8) and 0xff00ff) + ((c >> 8) and 0xff00ff) + ((d >> 8) and 0xff00ff) + 0x20002
+                        at.* = ((red_blue >> 2) and 0xff00ff) or (((green_alpha >> 2) and 0xff00ff) << 8)
+                        continue
+                red_blue := 0 # 32 bits for each
+                green := 0
+                alpha := 0
+                for j, row in rows:
+                    for k, column in columns[x]:
+                        if row * column > 0:
+                            p := i64(((corner + (j * w + k) * 4) as *u32).*)
+                            weight := row * column * (p >> 24) # a pixel gives color as far as it is seen
+                            red_blue += weight * ((p and 0xff) or ((p and 0xff0000) << 16))
+                            green += weight * ((p >> 8) and 0xff)
+                            alpha += weight
+                at.* = (corner as *u32).* and 0xffffff
+                if alpha > 0:
+                    part := 1.0 / f64(alpha)
+                    red := i64(f64(red_blue and 0xffff_ffff) * part + 0.5)
+                    blue := i64(f64((red_blue >> 32) and 0xffff_ffff) * part + 0.5)
+                    at.* = u32(red or (i64(f64(green) * part + 0.5) << 8) or (blue << 16) or ((alpha + 0x8000) >> 16 << 24))
+        from = to
+        w = wide
+        h = high
+    return made
+
+# how much of pixels 2 * k, 2 * k + 1 and 2 * k + 2 of a side goes to pixel k of one half as long, out of 256
+priv func shares(side: i64, k: i64) -> array[i64, 3]:
+    if side == 1:
+        return [256, 0, 0]
+    if side % 2 == 0:
+        return [128, 128, 0]
+    first := (side / 2 - k) * 256 / side
+    last := (k + 1) * 256 / side
+    return [first, 256 - first - last, last]
+
+func free_texture(s: GpuScreen, texture: Texture):
     st := s.state
     if st.drawing: # this frame may still draw it
         append(st.freeing, texture.slot)
     else:
         gpu_free(ptr(st.gpu), texture.slot)
 
-func draw_texture(s: Screen, texture: Texture, x: f64, y: f64, tint: Color):
+func draw_texture(s: GpuScreen, texture: Texture, x: f64, y: f64, tint: Color):
     draw_texture_part(s, texture, Rect{0.0, 0.0, f64(texture.width), f64(texture.height)}, Rect{x, y, f64(texture.width), f64(texture.height)}, 0.0, tint)
 
-# the source rectangle of the texture, in its pixels, drawn into dest and turned around its center by rotation degrees
-func draw_texture_part(s: Screen, texture: Texture, source: Rect, dest: Rect, rotation: f64, tint: Color):
+# the source rectangle of the texture, in its pixels, drawn into dest and turned by rotation degrees around a point, the
+# center of dest when there is none
+func draw_texture_part(s: GpuScreen, texture: Texture, source: Rect, dest: Rect, rotation: f64, tint: Color, around: Point? = null):
     st := s.state
     if not batch(st, texture.slot):
         return
@@ -610,8 +801,7 @@ func draw_texture_part(s: Screen, texture: Texture, source: Rect, dest: Rect, ro
     u1 := (source.x + source.width) / f64(texture.width)
     v1 := (source.y + source.height) / f64(texture.height)
     angle := rotation * PI / 180.0
-    cx := dest.x + dest.width / 2.0
-    cy := dest.y + dest.height / 2.0
+    cx, cy := turned(dest.x + dest.width / 2.0, dest.y + dest.height / 2.0, angle, around)
     for k in [0, 1, 2, 0, 2, 3]:
         lx := dest.width / 2.0 * (-1.0 if k == 0 or k == 3 else 1.0)
         ly := dest.height / 2.0 * (-1.0 if k < 2 else 1.0)
@@ -620,34 +810,34 @@ func draw_texture_part(s: Screen, texture: Texture, source: Rect, dest: Rect, ro
 # ---------- text ----------
 
 # DejaVu Sans, which comes with gpudraw; size is from the top of the tallest letter to the bottom of the lowest, in pixels
-func default_font(s: Screen, size: f64) -> Font:
+func default_font(s: GpuScreen, size: f64) -> GpuFont:
     st := s.state
     for d in st.defaults:
         if d.0 == size:
-            return Font{d.1}
+            return GpuFont{d.1}
     f := trust font_from_bytes(s, DEFAULT_FONT, size)
     append(st.defaults, {size, f.slot})
     return f
 
-func load_font(s: Screen, path: &strview, size: f64) -> Font|DrawError:
+func load_font(s: GpuScreen, path: &strview, size: f64) -> GpuFont|DrawError:
     data := read_file(path)
     if data is FsError:
-        return DrawError{"cannot load font " + path + "; " + data}
+        return DrawError{"cannot load font; " + data}
     defer free(data)
     return font_from_bytes(s, data, size)
 
-func font_from_bytes(s: Screen, data: &strview, size: f64) -> Font|DrawError:
-    font := ttf.load_font(data)
-    if font is FontError:
+func font_from_bytes(s: GpuScreen, data: &bytesview, size: f64) -> GpuFont|DrawError:
+    font := fonts.decode_font(data)
+    if font is fonts.FontError:
         return DrawError{font.reason}
     scale := scale_for(font, f32(size))
     ascent, descent, gap := metrics(font, scale)
     st := s.state
     append(st.fonts, Face{font = font, scale = scale, ascent = f64(ascent), descent = f64(descent), gap = f64(gap)})
-    return Font{i32(st.fonts.len - 1)}
+    return GpuFont{i32(st.fonts.len - 1)}
 
 # from the top of one line of the font to the top of the next
-func line_height(s: Screen, font: Font) -> f64:
+func line_height(s: GpuScreen, font: GpuFont) -> f64:
     f := s.state.fonts[font.slot]
     return f.ascent - f.descent + f.gap
 
@@ -660,16 +850,18 @@ priv func glyph(st: *State, f: *Face, code: u32) -> Placed:
     coverage: &list[u8] = heap([])
     defer free(coverage)
     g := render_glyph(f.font, index, f.scale, ptr(coverage))
-    if f.shelf_x + g.width + 1 > PAGE: # the next shelf, under this one
-        f.shelf_x = 0
-        f.shelf_y += f.shelf_height + 1
-        f.shelf_height = 0
-    if f.pages.len == 0 or f.shelf_y + g.height + 1 > PAGE:
-        append(f.pages, gpu_texture(ptr(st.gpu), PAGE, PAGE, 0 as *u8, false, true))
-        f.shelf_x = 0
-        f.shelf_y = 0
-        f.shelf_height = 0
-    placed := Placed{f.pages[-1], f.shelf_x, f.shelf_y, g.width, g.height, g.left, g.top, f64(g.advance), index}
+    if max(g.width, g.height) >= PAGE: # it would not fit, so it only moves the pen
+        g = fonts.Glyph{advance = g.advance}
+    if st.shelf_x + g.width + 1 > PAGE: # the next shelf, under this one
+        st.shelf_x = 0
+        st.shelf_y += st.shelf_height + 1
+        st.shelf_height = 0
+    if st.pages.len == 0 or st.shelf_y + g.height + 1 > PAGE:
+        append(st.pages, gpu_texture(ptr(st.gpu), PAGE, PAGE, 0 as *u8, [], false, true))
+        st.shelf_x = 0
+        st.shelf_y = 0
+        st.shelf_height = 0
+    placed := Placed{st.pages[-1], st.shelf_x, st.shelf_y, g.width, g.height, g.left, g.top, f64(g.advance), index}
     if g.width > 0 and g.height > 0:
         pixels: &list[u8] = heap([])
         defer free(pixels)
@@ -680,14 +872,14 @@ priv func glyph(st: *State, f: *Face, code: u32) -> Placed:
             append(pixels, a)
         if st.texture == placed.page:
             flush(st)
-        gpu_update(ptr(st.gpu), placed.page, placed.x, placed.y, g.width, g.height, ptr(pixels[0]))
-    f.shelf_x += g.width + 1
-    f.shelf_height = max(f.shelf_height, g.height)
+        gpu_update(ptr(st.gpu), placed.page, placed.x, placed.y, g.width, g.height, ptr(pixels[0]), [])
+    st.shelf_x += g.width + 1
+    st.shelf_height = max(st.shelf_height, g.height)
     f.glyphs[code] = placed
     return placed
 
 # text with its top left corner at x, y; a newline starts the next line
-func draw_text(s: Screen, font: Font, text: &strview, x: f64, y: f64, color: Color):
+func draw_text(s: GpuScreen, font: GpuFont, text: &strview, x: f64, y: f64, color: Color):
     st := s.state
     f := ptr(st.fonts[font.slot])
     c := packed(color)
@@ -708,6 +900,9 @@ func draw_text(s: Screen, font: Font, text: &strview, x: f64, y: f64, color: Col
         if g.width > 0 and batch(st, g.page):
             left := pen + f64(g.left)
             top := base - f64(g.top)
+            if st.camera == null: # letters are sharp on whole pixels
+                left = round(left)
+                top = round(top)
             u0 := f64(g.x) / f64(PAGE)
             v0 := f64(g.y) / f64(PAGE)
             u1 := f64(g.x + g.width) / f64(PAGE)
@@ -723,7 +918,7 @@ func draw_text(s: Screen, font: Font, text: &strview, x: f64, y: f64, color: Col
         pen += g.advance
 
 # the width of the widest line and the height of all the lines
-func measure_text(s: Screen, font: Font, text: &strview) -> (f64, f64):
+func measure_text(s: GpuScreen, font: GpuFont, text: &strview) -> (f64, f64):
     st := s.state
     f := ptr(st.fonts[font.slot])
     widest := 0.0
@@ -747,54 +942,68 @@ func measure_text(s: Screen, font: Font, text: &strview) -> (f64, f64):
 
 # ---------- targets, clips and the camera ----------
 
-func new_target(s: Screen, width: i32, height: i32) -> Target:
-    return Target{Texture{gpu_texture(ptr(s.state.gpu), width, height, 0 as *u8, true, true), width, height}}
+func new_target(s: GpuScreen, width: i32, height: i32) -> Target:
+    return Target{Texture{gpu_texture(ptr(s.state.gpu), width, height, 0 as *u8, [], true, true), width, height}}
 
 # draws into the target until end_target; it starts cleared to transparent
-func begin_target(s: Screen, target: Target):
+func begin_target(s: GpuScreen, target: Target):
     st := s.state
-    if not st.drawing:
+    if not begin(st):
         return
-    flush(st)
-    if st.passing:
-        gpu_end_pass(ptr(st.gpu))
+    end_pass(st)
     gpu_pass(ptr(st.gpu), target.texture.slot, true, TRANSPARENT)
     st.passing = true
     st.target = target.texture.slot
     st.target_width = target.texture.width
     st.target_height = target.texture.height
 
-func end_target(s: Screen):
+func end_target(s: GpuScreen):
     st := s.state
     if not st.drawing or st.target < 0:
         return
-    flush(st)
-    gpu_end_pass(ptr(st.gpu))
-    st.passing = false
+    end_pass(st)
     st.target = -1
     st.target_width = st.width
     st.target_height = st.height
 
-func free_target(s: Screen, target: Target):
+func free_target(s: GpuScreen, target: Target):
     free_texture(s, target.texture)
 
 # the pixels of the target, RGBA with 8 bits each from the top row down
-func read_target(s: Screen, target: Target) -> Image:
+func read_target(s: GpuScreen, target: Target) -> img.Image:
     st := s.state
     if st.drawing: # what this frame drew is still waiting to go to the GPU
-        flush(st)
-        if st.passing:
-            gpu_end_pass(ptr(st.gpu))
-            st.passing = false
+        end_pass(st)
         gpu_sync(ptr(st.gpu))
+    return img.Image{target.texture.width, target.texture.height, read(st, target.texture.slot, target.texture.width, target.texture.height)}
+
+# the pixels of what the frame drew on the screen so far, as those of a target; black while the window shows nothing
+func read_screen(s: GpuScreen) -> img.Image:
+    st := s.state
+    width := i32(st.gpu.width)
+    height := i32(st.gpu.height)
+    if begin(st):
+        settle(st)
+        gpu_sync(ptr(st.gpu))
+    pixels := read(st, -1, width, height)
+    for k in 0..pixels.len / 4:
+        pixels[k * 4 + 3] = 255 # the window is not seen through
+    return img.Image{width, height, pixels}
+
+# the pixels of a texture, or of the screen
+priv func read(st: *State, slot: i32, width: i32, height: i32) -> &list[u8]:
     pixels: &list[u8] = heap([])
-    for k in 0..i64(target.texture.width) * i64(target.texture.height) * 4:
+    for k in 0..i64(width) * i64(height) * 4:
         append(pixels, u8(0))
-    gpu_read(ptr(s.state.gpu), target.texture.slot, ptr(pixels[0]))
-    return Image{target.texture.width, target.texture.height, pixels}
+    if (slot >= 0 or st.drawing) and gpu_read(ptr(st.gpu), slot, width, height, ptr(pixels[0])): # blue comes first
+        for k in 0..pixels.len / 4:
+            blue := pixels[k * 4]
+            pixels[k * 4] = pixels[k * 4 + 2]
+            pixels[k * 4 + 2] = blue
+    return pixels
 
 # draws only inside the rectangle, and inside the clip before it, until pop_clip
-func push_clip(s: Screen, x: f64, y: f64, width: f64, height: f64):
+func push_clip(s: GpuScreen, x: f64, y: f64, width: f64, height: f64):
     st := s.state
     flush(st)
     clip := Clip{i32(max(x, 0.0)), i32(max(y, 0.0)), 0, 0}
@@ -810,16 +1019,16 @@ func push_clip(s: Screen, x: f64, y: f64, width: f64, height: f64):
     clip.height = max(bottom - clip.y, 0)
     append(st.clips, clip)
 
-func pop_clip(s: Screen):
+func pop_clip(s: GpuScreen):
     st := s.state
     flush(st)
     if st.clips.len > 0:
         st.clips.len -= 1
 
-func set_camera(s: Screen, camera: Camera):
+func set_camera(s: GpuScreen, camera: Camera):
     s.state.camera = camera
 
-func reset_camera(s: Screen):
+func reset_camera(s: GpuScreen):
     s.state.camera = null
 
 # ---------- Vulkan ----------
@@ -835,6 +1044,7 @@ where @linux():
         memory: VkPhysicalDeviceMemoryProperties
         swapchain: VkSwapchainKHR
         format: VkFormat
+        readable: bool # the images of the window
         width: u32
         height: u32
         images: &list[VkImage] = heap([])
@@ -943,7 +1153,7 @@ where @linux():
         acquired: VkSemaphore
         buffer: VkBuffer
         memory: VkDeviceMemory
-        mapped: *bytes
+        mapped: *byte
         capacity: i64
         used: i64
         retired: &list[(VkBuffer, VkDeviceMemory)] = heap([]) # buffers that grew, freed when the frame comes back
@@ -952,21 +1162,22 @@ where @linux():
         image: VkImage
         memory: VkDeviceMemory
         view: VkImageView
-        set: VkDescriptorSet
+        sets: array[VkDescriptorSet, 2] # with the sharp sampler and with the smooth one
         width: i32
         height: i32
         smooth: bool
+        mipped: bool # its mipmaps, if it needs any, are of the pixels it has
         target: bool
         live: bool
 
-    NO_ALLOCATOR = 0 as *VkAllocationCallbacks
+    priv NO_ALLOCATOR = 0 as *VkAllocationCallbacks
 
     priv func gpu_open(g: *Gpu, w: Window, width: i32, height: i32) -> DrawError?:
         loader := load_library("libvulkan.so.1")
         if loader is LoadError:
             return DrawError{"cannot draw; Vulkan is not installed (no libvulkan.so.1)"}
         g.loader = loader
-        entry := symbol(loader, "vkGetInstanceProcAddr")
+        entry := find_symbol(loader, "vkGetInstanceProcAddr")
         if entry == null:
             return DrawError{"cannot draw; libvulkan.so.1 has no vkGetInstanceProcAddr"}
         g.vk.vkGetInstanceProcAddr = entry as PFN_vkGetInstanceProcAddr
@@ -1053,7 +1264,7 @@ where @linux():
         g.vk.vkUpdateDescriptorSets = called(g, "vkUpdateDescriptorSets") as PFN_vkUpdateDescriptorSets
         g.vk.vkWaitForFences = called(g, "vkWaitForFences") as PFN_vkWaitForFences
         n := native(w)
-        surface := VkXlibSurfaceCreateInfoKHR{sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR, dpy = n.display as *bytes, window = n.window}
+        surface := VkXlibSurfaceCreateInfoKHR{sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR, dpy = n.display as *byte, window = n.window}
         if g.vk.vkCreateXlibSurfaceKHR(g.instance, surface, NO_ALLOCATOR, ptr(g.surface)) != VK_SUCCESS:
             return DrawError{"cannot draw; Vulkan failed to create a window surface"}
         count: u32 = 0
@@ -1095,7 +1306,7 @@ where @linux():
         queue := VkDeviceQueueCreateInfo{sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex = g.family, queueCount = 1, pQueuePriorities = ptr(priority)}
         features := VkPhysicalDeviceVulkan13Features{sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, synchronization2 = VK_TRUE, dynamicRendering = VK_TRUE}
         swap: array[cstr, 1] = ["VK_KHR_swapchain"]
-        device := VkDeviceCreateInfo{sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, pNext = ptr(features) as *bytes, queueCreateInfoCount = 1, pQueueCreateInfos = ptr(queue), enabledExtensionCount = 1, ppEnabledExtensionNames = ptr(swap[0])}
+        device := VkDeviceCreateInfo{sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, pNext = ptr(features) as *byte, queueCreateInfoCount = 1, pQueueCreateInfos = ptr(queue), enabledExtensionCount = 1, ppEnabledExtensionNames = ptr(swap[0])}
         if g.vk.vkCreateDevice(g.physical, device, NO_ALLOCATOR, ptr(g.device)) != VK_SUCCESS:
             return DrawError{"cannot draw; Vulkan failed to create a device"}
         g.vk.vkGetDeviceQueue(g.device, g.family, 0, ptr(g.queue))
@@ -1113,12 +1324,12 @@ where @linux():
         binding := VkDescriptorSetLayoutBinding{binding = 0, descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptorCount = 1, stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT}
         layout := VkDescriptorSetLayoutCreateInfo{sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, bindingCount = 1, pBindings = ptr(binding)}
         _ = g.vk.vkCreateDescriptorSetLayout(g.device, layout, NO_ALLOCATOR, ptr(g.layout))
-        size := VkDescriptorPoolSize{type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptorCount = 4096}
-        sets := VkDescriptorPoolCreateInfo{sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, maxSets = 4096, poolSizeCount = 1, pPoolSizes = ptr(size)}
+        size := VkDescriptorPoolSize{type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptorCount = 8192}
+        sets := VkDescriptorPoolCreateInfo{sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, maxSets = 8192, poolSizeCount = 1, pPoolSizes = ptr(size)}
         _ = g.vk.vkCreateDescriptorPool(g.device, sets, NO_ALLOCATOR, ptr(g.sets))
         for smooth in [true, false]:
             filter: VkFilter = VK_FILTER_LINEAR if smooth else VK_FILTER_NEAREST
-            sampler := VkSamplerCreateInfo{sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, magFilter = filter, minFilter = filter, mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, maxLod = 0.0}
+            sampler := VkSamplerCreateInfo{sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, magFilter = filter, minFilter = filter, mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, maxLod = f32(VK_LOD_CLAMP_NONE) if smooth else 0.0}
             _ = g.vk.vkCreateSampler(g.device, sampler, NO_ALLOCATOR, ptr(g.smooth) if smooth else ptr(g.sharp))
         g.width = u32(width)
         g.height = u32(height)
@@ -1138,21 +1349,21 @@ where @linux():
             return failed
         return swapchain(g)
 
-    priv func called(g: *Gpu, name: cstr) -> *bytes:
-        return g.vk.vkGetInstanceProcAddr(g.instance, name) as *bytes
+    priv func called(g: *Gpu, name: cstr) -> *byte:
+        return g.vk.vkGetInstanceProcAddr(g.instance, name) as *byte
 
     priv func pipeline(g: *Gpu) -> DrawError?:
         pushed := VkPushConstantRange{stageFlags = VK_SHADER_STAGE_VERTEX_BIT, offset = 0, size = 8}
         layout := VkPipelineLayoutCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, setLayoutCount = 1, pSetLayouts = ptr(g.layout), pushConstantRangeCount = 1, pPushConstantRanges = ptr(pushed)}
         _ = g.vk.vkCreatePipelineLayout(g.device, layout, NO_ALLOCATOR, ptr(g.pipeline_layout))
         modules: array[VkShaderModule, 2]
-        codes: array[&strview, 2] = [@embed("gpudraw_vertex.spv"), @embed("gpudraw_fragment.spv")]
+        codes: array[&bytesview, 2] = [@embed("gpudraw_vertex.spv"), @embed("gpudraw_fragment.spv")]
         for k, code in codes:
             words: &list[u32] = heap([]) # the code must start at a multiple of 4 bytes
             defer free(words)
             for at in 0..code.len / 4:
                 append(words, u32(0))
-            _ = memcpy(ptr(words[0]) as *bytes, ptr(code.*) as *bytes, code.len)
+            _ = memcpy(ptr(words[0]) as *byte, ptr(code.*) as *byte, code.len)
             given := VkShaderModuleCreateInfo{sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize = code.len, pCode = ptr(words[0])}
             _ = g.vk.vkCreateShaderModule(g.device, given, NO_ALLOCATOR, ptr(modules[k]))
         stages: array[VkPipelineShaderStageCreateInfo, 2] = [VkPipelineShaderStageCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage = VK_SHADER_STAGE_VERTEX_BIT, module = modules[0], pName = "main"}, VkPipelineShaderStageCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage = VK_SHADER_STAGE_FRAGMENT_BIT, module = modules[1], pName = "main"}]
@@ -1168,7 +1379,7 @@ where @linux():
         changing: array[VkDynamicState, 2] = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR]
         dynamic := VkPipelineDynamicStateCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, dynamicStateCount = 2, pDynamicStates = ptr(changing[0])}
         rendering := VkPipelineRenderingCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, colorAttachmentCount = 1, pColorAttachmentFormats = ptr(g.format)}
-        given := VkGraphicsPipelineCreateInfo{sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, pNext = ptr(rendering) as *bytes, stageCount = 2, pStages = ptr(stages[0]), pVertexInputState = ptr(input), pInputAssemblyState = ptr(assembly), pViewportState = ptr(viewport), pRasterizationState = ptr(raster), pMultisampleState = ptr(samples), pColorBlendState = ptr(blend), pDynamicState = ptr(dynamic), layout = g.pipeline_layout}
+        given := VkGraphicsPipelineCreateInfo{sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, pNext = ptr(rendering) as *byte, stageCount = 2, pStages = ptr(stages[0]), pVertexInputState = ptr(input), pInputAssemblyState = ptr(assembly), pViewportState = ptr(viewport), pRasterizationState = ptr(raster), pMultisampleState = ptr(samples), pColorBlendState = ptr(blend), pDynamicState = ptr(dynamic), layout = g.pipeline_layout}
         made := g.vk.vkCreateGraphicsPipelines(g.device, 0 as VkPipelineCache, 1, given, NO_ALLOCATOR, ptr(g.pipeline))
         for m in modules:
             g.vk.vkDestroyShaderModule(g.device, m, NO_ALLOCATOR)
@@ -1189,8 +1400,10 @@ where @linux():
         images := max(caps.minImageCount + 1, 2)
         if caps.maxImageCount > 0:
             images = min(images, caps.maxImageCount)
+        usage := caps.supportedUsageFlags and (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        g.readable = (usage and VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0
         old := g.swapchain
-        given := VkSwapchainCreateInfoKHR{sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, surface = g.surface, minImageCount = images, imageFormat = g.format, imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, imageExtent = VkExtent2D{g.width, g.height}, imageArrayLayers = 1, imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, preTransform = caps.currentTransform, compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, presentMode = VK_PRESENT_MODE_FIFO_KHR, clipped = VK_TRUE, oldSwapchain = old}
+        given := VkSwapchainCreateInfoKHR{sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, surface = g.surface, minImageCount = images, imageFormat = g.format, imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, imageExtent = VkExtent2D{g.width, g.height}, imageArrayLayers = 1, imageUsage = usage, imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, preTransform = caps.currentTransform, compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, presentMode = VK_PRESENT_MODE_FIFO_KHR, clipped = VK_TRUE, oldSwapchain = old}
         if g.vk.vkCreateSwapchainKHR(g.device, given, NO_ALLOCATOR, ptr(g.swapchain)) != VK_SUCCESS:
             return DrawError{"cannot draw; Vulkan failed to create the window swapchain"}
         if old as u64 != 0:
@@ -1214,7 +1427,7 @@ where @linux():
         return null
 
     priv func view_of(g: *Gpu, image: VkImage, format: VkFormat) -> VkImageView:
-        given := VkImageViewCreateInfo{sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, image = image, viewType = VK_IMAGE_VIEW_TYPE_2D, format = format, subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}
+        given := VkImageViewCreateInfo{sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, image = image, viewType = VK_IMAGE_VIEW_TYPE_2D, format = format, subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, u32(VK_REMAINING_MIP_LEVELS), 0, 1}}
         made := 0 as VkImageView
         _ = g.vk.vkCreateImageView(g.device, given, NO_ALLOCATOR, ptr(made))
         return made
@@ -1265,29 +1478,34 @@ where @linux():
         g.vk.vkFreeCommandBuffers(g.device, g.pool, 1, ptr(commands))
 
     priv func barrier(g: *Gpu, commands: VkCommandBuffer, image: VkImage, before: VkImageLayout, after: VkImageLayout):
-        b := VkImageMemoryBarrier2{sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT or VK_ACCESS_2_MEMORY_WRITE_BIT, oldLayout = before, newLayout = after, srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, image = image, subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}
+        b := VkImageMemoryBarrier2{sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT or VK_ACCESS_2_MEMORY_WRITE_BIT, oldLayout = before, newLayout = after, srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, image = image, subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, u32(VK_REMAINING_MIP_LEVELS), 0, 1}}
         d := VkDependencyInfo{sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, imageMemoryBarrierCount = 1, pImageMemoryBarriers = ptr(b)}
         g.vk.vkCmdPipelineBarrier2(commands, d)
 
-    priv func gpu_texture(g: *Gpu, width: i32, height: i32, pixels: *u8, target: bool, smooth: bool) -> i32:
-        usage: VkImageUsageFlags = VK_IMAGE_USAGE_SAMPLED_BIT or VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    priv func gpu_texture(g: *Gpu, width: i32, height: i32, pixels: *u8, smaller: &listview[u8], target: bool, smooth: bool) -> i32:
+        usage: VkImageUsageFlags = VK_IMAGE_USAGE_SAMPLED_BIT or VK_IMAGE_USAGE_TRANSFER_DST_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT
         format: VkFormat = VK_FORMAT_R8G8B8A8_UNORM
         if target: # drawn into with the pipeline of the window, so in its format
-            usage = usage or VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            usage = usage or VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
             format = g.format
-        given := VkImageCreateInfo{sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, imageType = VK_IMAGE_TYPE_2D, format = format, extent = VkExtent3D{u32(width), u32(height), 1}, mipLevels = 1, arrayLayers = 1, samples = VK_SAMPLE_COUNT_1_BIT, tiling = VK_IMAGE_TILING_OPTIMAL, usage = usage, sharingMode = VK_SHARING_MODE_EXCLUSIVE, initialLayout = VK_IMAGE_LAYOUT_UNDEFINED}
-        t := GpuTexture{width = width, height = height, smooth = smooth, target = target, live = true}
+        levels: u32 = 1
+        while smaller.len > 0 and max(width, height) >> levels > 0:
+            levels += 1
+        given := VkImageCreateInfo{sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, imageType = VK_IMAGE_TYPE_2D, format = format, extent = VkExtent3D{u32(width), u32(height), 1}, mipLevels = levels, arrayLayers = 1, samples = VK_SAMPLE_COUNT_1_BIT, tiling = VK_IMAGE_TILING_OPTIMAL, usage = usage, sharingMode = VK_SHARING_MODE_EXCLUSIVE, initialLayout = VK_IMAGE_LAYOUT_UNDEFINED}
+        t := GpuTexture{width = width, height = height, smooth = smooth, mipped = smooth, target = target, live = true}
         _ = g.vk.vkCreateImage(g.device, given, NO_ALLOCATOR, ptr(t.image))
         needs: VkMemoryRequirements
         g.vk.vkGetImageMemoryRequirements(g.device, t.image, ptr(needs))
         t.memory = memory_of(g, needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
         _ = g.vk.vkBindImageMemory(g.device, t.image, t.memory, 0)
         t.view = view_of(g, t.image, format)
-        take := VkDescriptorSetAllocateInfo{sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool = g.sets, descriptorSetCount = 1, pSetLayouts = ptr(g.layout)}
-        _ = g.vk.vkAllocateDescriptorSets(g.device, take, ptr(t.set))
-        seen := VkDescriptorImageInfo{sampler = g.smooth if smooth else g.sharp, imageView = t.view, imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
-        write := VkWriteDescriptorSet{sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet = t.set, dstBinding = 0, descriptorCount = 1, descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pImageInfo = ptr(seen)}
-        g.vk.vkUpdateDescriptorSets(g.device, 1, write, 0, 0 as *VkCopyDescriptorSet)
+        layouts: array[VkDescriptorSetLayout, 2] = [g.layout, g.layout]
+        take := VkDescriptorSetAllocateInfo{sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool = g.sets, descriptorSetCount = 2, pSetLayouts = ptr(layouts[0])}
+        _ = g.vk.vkAllocateDescriptorSets(g.device, take, ptr(t.sets[0]))
+        for k, sampler in [g.sharp, g.smooth]:
+            seen := VkDescriptorImageInfo{sampler = sampler, imageView = t.view, imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+            write := VkWriteDescriptorSet{sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet = t.sets[k], dstBinding = 0, descriptorCount = 1, descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pImageInfo = ptr(seen)}
+            g.vk.vkUpdateDescriptorSets(g.device, 1, write, 0, 0 as *VkCopyDescriptorSet)
         slot := g.textures.len
         for k, old in g.textures:
             if not old.live:
@@ -1308,53 +1526,63 @@ where @linux():
             barrier(g, commands, t.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         end_now(g, commands)
         if pixels as u64 != 0:
-            gpu_update(g, i32(slot), 0, 0, width, height, pixels)
+            gpu_update(g, i32(slot), 0, 0, width, height, pixels, smaller)
         return i32(slot)
 
-    priv func gpu_update(g: *Gpu, slot: i32, x: i32, y: i32, width: i32, height: i32, pixels: *u8):
-        size := i64(width) * i64(height) * 4
+    priv func gpu_update(g: *Gpu, slot: i32, x: i32, y: i32, width: i32, height: i32, pixels: *u8, smaller: &listview[u8]):
+        first := i64(width) * i64(height) * 4
+        size := first + smaller.len
         buffer, memory := host_buffer(g, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
-        mapped := 0 as *bytes
+        mapped := 0 as *byte
         _ = g.vk.vkMapMemory(g.device, memory, 0, u64(size), 0, ptr(mapped))
-        _ = memcpy(mapped, pixels as *bytes, size)
+        _ = memcpy(mapped, pixels as *byte, first)
+        _ = memcpy(mapped + first, ptr(smaller.*) as *byte, smaller.len)
         g.vk.vkUnmapMemory(g.device, memory)
         image := g.textures[slot].image
         commands := begin_now(g)
         barrier(g, commands, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-        region := VkBufferImageCopy{imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, imageOffset = VkOffset3D{x, y, 0}, imageExtent = VkExtent3D{u32(width), u32(height), 1}}
-        g.vk.vkCmdCopyBufferToImage(commands, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region)
+        at := 0
+        level: u32 = 0
+        while at < size:
+            extent := VkExtent3D{u32(max(width >> level, 1)), u32(max(height >> level, 1)), 1}
+            region := VkBufferImageCopy{bufferOffset = u64(at), imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1}, imageOffset = VkOffset3D{x, y, 0}, imageExtent = extent}
+            g.vk.vkCmdCopyBufferToImage(commands, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region)
+            at += i64(extent.width) * i64(extent.height) * 4
+            level += 1
         barrier(g, commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         end_now(g, commands)
         g.vk.vkDestroyBuffer(g.device, buffer, NO_ALLOCATOR)
         g.vk.vkFreeMemory(g.device, memory, NO_ALLOCATOR)
 
-    priv func gpu_read(g: *Gpu, slot: i32, into: *u8):
-        t := g.textures[slot]
-        size := i64(t.width) * i64(t.height) * 4
+    # true when the pixels come with blue first
+    priv func gpu_read(g: *Gpu, slot: i32, width: i32, height: i32, into: *u8) -> bool:
+        if slot < 0 and not g.readable:
+            return false
+        image := g.images[g.image]
+        rests: VkImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        if slot >= 0:
+            image = g.textures[slot].image
+            rests = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        size := i64(width) * i64(height) * 4
         buffer, memory := host_buffer(g, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         commands := begin_now(g)
-        barrier(g, commands, t.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-        region := VkBufferImageCopy{imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, imageExtent = VkExtent3D{u32(t.width), u32(t.height), 1}}
-        g.vk.vkCmdCopyImageToBuffer(commands, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, region)
-        barrier(g, commands, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        barrier(g, commands, image, rests, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        region := VkBufferImageCopy{imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, imageExtent = VkExtent3D{u32(width), u32(height), 1}}
+        g.vk.vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, region)
+        barrier(g, commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rests)
         end_now(g, commands)
-        mapped := 0 as *bytes
+        mapped := 0 as *byte
         _ = g.vk.vkMapMemory(g.device, memory, 0, u64(size), 0, ptr(mapped))
-        _ = memcpy(into as *bytes, mapped, size)
+        _ = memcpy(into as *byte, mapped, size)
         g.vk.vkUnmapMemory(g.device, memory)
         g.vk.vkDestroyBuffer(g.device, buffer, NO_ALLOCATOR)
         g.vk.vkFreeMemory(g.device, memory, NO_ALLOCATOR)
-        if g.format == VK_FORMAT_B8G8R8A8_UNORM: # a target has the format of the window
-            for k in 0..size / 4:
-                at := into as *bytes + k * 4
-                blue := (at as *u8).*
-                (at as *u8).* = ((at + 2) as *u8).*
-                ((at + 2) as *u8).* = blue
+        return g.format == VK_FORMAT_B8G8R8A8_UNORM and (slot < 0 or g.textures[slot].target) # the format of the window
 
     priv func gpu_free(g: *Gpu, slot: i32):
         _ = g.vk.vkDeviceWaitIdle(g.device)
         t := g.textures[slot]
-        _ = g.vk.vkFreeDescriptorSets(g.device, g.sets, 1, ptr(t.set))
+        _ = g.vk.vkFreeDescriptorSets(g.device, g.sets, 2, ptr(t.sets[0]))
         g.vk.vkDestroyImageView(g.device, t.view, NO_ALLOCATOR)
         g.vk.vkDestroyImage(g.device, t.image, NO_ALLOCATOR)
         g.vk.vkFreeMemory(g.device, t.memory, NO_ALLOCATOR)
@@ -1423,7 +1651,7 @@ where @linux():
         viewport := VkViewport{0.0, 0.0, f32(width), f32(height), 0.0, 1.0}
         g.vk.vkCmdSetViewport(f.commands, 0, 1, viewport)
         size: array[f32, 2] = [f32(width), f32(height)]
-        g.vk.vkCmdPushConstants(f.commands, g.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, ptr(size[0]) as *bytes)
+        g.vk.vkCmdPushConstants(f.commands, g.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, ptr(size[0]) as *byte)
 
     priv func gpu_draw(g: *Gpu, vertices: *Vertex, count: i64, texture: i32, clip: Clip, width: i32, height: i32):
         f := ptr(g.frames[g.frame])
@@ -1431,10 +1659,10 @@ where @linux():
         if f.used + size > f.capacity:
             grow(g, f, max(f.capacity * 2, f.used + size))
             f.used = 0
-        _ = memcpy(f.mapped + f.used, vertices as *bytes, size)
+        _ = memcpy(f.mapped + f.used, vertices as *byte, size)
         offset := u64(f.used)
         g.vk.vkCmdBindVertexBuffers(f.commands, 0, 1, ptr(f.buffer), ptr(offset))
-        g.vk.vkCmdBindDescriptorSets(f.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipeline_layout, 0, 1, ptr(g.textures[texture].set), 0, 0 as *u32)
+        g.vk.vkCmdBindDescriptorSets(f.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipeline_layout, 0, 1, ptr(g.textures[texture].sets[i64(g.textures[texture].smooth)]), 0, 0 as *u32)
         scissor := VkRect2D{VkOffset2D{clip.x, clip.y}, VkExtent2D{u32(clip.width), u32(clip.height)}}
         g.vk.vkCmdSetScissor(f.commands, 0, 1, scissor)
         g.vk.vkCmdDraw(f.commands, u32(count), 1, 0, 0)
@@ -1488,7 +1716,7 @@ where @linux():
         g.vk.vkDestroySurfaceKHR(g.instance, g.surface, NO_ALLOCATOR)
         g.vk.vkDestroyInstance(g.instance, NO_ALLOCATOR)
         gpu_drop(g)
-        close(g.loader)
+        unload_library(g.loader)
 
     # the lists of the GPU, which the rest of it does not need to be made to free
     priv func gpu_drop(g: *Gpu):
@@ -1528,6 +1756,7 @@ where @windows():
         width: i32
         height: i32
         smooth: bool
+        mipped: bool # its mipmaps, if it needs any, are of the pixels it has
         live: bool
 
     priv func gpu_open(g: *Gpu, w: Window, width: i32, height: i32) -> DrawError?:
@@ -1541,7 +1770,7 @@ where @windows():
             if made == S_OK:
                 break
         if made != S_OK:
-            return DrawError{"cannot draw; Direct3D 11 failed to create a device, error " + made}
+            return DrawError{"cannot draw; Direct3D 11 failed to create a device (error " + hex(i32(made)) + ")"}
         g.width = width
         g.height = height
         back := 0 as *ID3D11Texture2D
@@ -1550,10 +1779,10 @@ where @windows():
         _ = Release(back)
         vertex := @embed("gpudraw_vertex.cso")
         pixel := @embed("gpudraw_pixel.cso")
-        _ = CreateVertexShader(g.device, ptr(vertex.*) as *bytes, vertex.len, 0 as *ID3D11ClassLinkage, ptr(g.vertex))
-        _ = CreatePixelShader(g.device, ptr(pixel.*) as *bytes, pixel.len, 0 as *ID3D11ClassLinkage, ptr(g.pixel))
+        _ = CreateVertexShader(g.device, ptr(vertex.*) as *byte, vertex.len, 0 as *ID3D11ClassLinkage, ptr(g.vertex))
+        _ = CreatePixelShader(g.device, ptr(pixel.*) as *byte, pixel.len, 0 as *ID3D11ClassLinkage, ptr(g.pixel))
         inputs: array[D3D11_INPUT_ELEMENT_DESC, 6] = [D3D11_INPUT_ELEMENT_DESC{"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0}, D3D11_INPUT_ELEMENT_DESC{"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0}, D3D11_INPUT_ELEMENT_DESC{"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0}, D3D11_INPUT_ELEMENT_DESC{"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0}, D3D11_INPUT_ELEMENT_DESC{"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0}, D3D11_INPUT_ELEMENT_DESC{"TEXCOORD", 3, DXGI_FORMAT_R32_FLOAT, 0, 44, D3D11_INPUT_PER_VERTEX_DATA, 0}]
-        _ = CreateInputLayout(g.device, ptr(inputs[0]), 6, ptr(vertex.*) as *bytes, vertex.len, ptr(g.layout))
+        _ = CreateInputLayout(g.device, ptr(inputs[0]), 6, ptr(vertex.*) as *byte, vertex.len, ptr(g.layout))
         constants := D3D11_BUFFER_DESC{ByteWidth = 16, Usage = D3D11_USAGE_DYNAMIC, BindFlags = D3D11_BIND_CONSTANT_BUFFER, CPUAccessFlags = D3D11_CPU_ACCESS_WRITE}
         _ = CreateBuffer(g.device, constants, 0 as *D3D11_SUBRESOURCE_DATA, ptr(g.constants))
         mixing: D3D11_BLEND_DESC
@@ -1562,15 +1791,14 @@ where @windows():
         raster := D3D11_RASTERIZER_DESC{FillMode = D3D11_FILL_SOLID, CullMode = D3D11_CULL_NONE, DepthClipEnable = TRUE, ScissorEnable = TRUE}
         _ = CreateRasterizerState(g.device, raster, ptr(g.raster))
         for smooth in [true, false]:
-            sampler := D3D11_SAMPLER_DESC{Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR if smooth else D3D11_FILTER_MIN_MAG_MIP_POINT, AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, ComparisonFunc = D3D11_COMPARISON_NEVER, MaxLOD = 0.0}
+            sampler := D3D11_SAMPLER_DESC{Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR if smooth else D3D11_FILTER_MIN_MAG_MIP_POINT, AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, ComparisonFunc = D3D11_COMPARISON_NEVER, MaxLOD = f32(D3D11_FLOAT32_MAX) if smooth else 0.0}
             _ = CreateSamplerState(g.device, sampler, ptr(g.smooth) if smooth else ptr(g.sharp))
         return null
 
-    priv func gpu_texture(g: *Gpu, width: i32, height: i32, pixels: *u8, target: bool, smooth: bool) -> i32:
-        desc := D3D11_TEXTURE2D_DESC{Width = u32(width), Height = u32(height), MipLevels = 1, ArraySize = 1, Format = DXGI_FORMAT_R8G8B8A8_UNORM, Usage = D3D11_USAGE_DEFAULT, BindFlags = D3D11_BIND_SHADER_RESOURCE}
+    priv func gpu_texture(g: *Gpu, width: i32, height: i32, pixels: *u8, smaller: &listview[u8], target: bool, smooth: bool) -> i32:
+        desc := D3D11_TEXTURE2D_DESC{Width = u32(width), Height = u32(height), MipLevels = u32(0) if smaller.len > 0 else 1, ArraySize = 1, Format = DXGI_FORMAT_R8G8B8A8_UNORM, Usage = D3D11_USAGE_DEFAULT, BindFlags = D3D11_BIND_SHADER_RESOURCE} # 0 is every level
         desc.SampleDesc.Count = 1
-        data := D3D11_SUBRESOURCE_DATA{pSysMem = pixels as *bytes, SysMemPitch = u32(width) * 4}
-        t := GpuTexture{width = width, height = height, smooth = smooth, live = true}
+        t := GpuTexture{width = width, height = height, smooth = smooth, mipped = smooth, live = true}
         if pixels as u64 == 0: # starts transparent, cleared by the GPU
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE or D3D11_BIND_RENDER_TARGET
             _ = CreateTexture2D(g.device, desc, 0 as *D3D11_SUBRESOURCE_DATA, ptr(t.texture))
@@ -1578,33 +1806,63 @@ where @windows():
             transparent: array[f32, 4] = [0.0, 0.0, 0.0, 0.0]
             ClearRenderTargetView(g.context, t.target, ptr(transparent[0]))
         else:
-            _ = CreateTexture2D(g.device, desc, data, ptr(t.texture))
+            _ = CreateTexture2D(g.device, desc, 0 as *D3D11_SUBRESOURCE_DATA, ptr(t.texture))
         _ = CreateShaderResourceView(g.device, t.texture as *ID3D11Resource, 0 as *D3D11_SHADER_RESOURCE_VIEW_DESC, ptr(t.view))
+        slot := g.textures.len
         for k, old in g.textures:
             if not old.live:
-                g.textures[k] = t
-                return i32(k)
-        append(g.textures, t)
-        return i32(g.textures.len - 1)
+                slot = k
+                break
+        if slot == g.textures.len:
+            append(g.textures, t)
+        else:
+            g.textures[slot] = t
+        if pixels as u64 != 0:
+            gpu_update(g, i32(slot), 0, 0, width, height, pixels, smaller)
+        return i32(slot)
 
-    priv func gpu_update(g: *Gpu, slot: i32, x: i32, y: i32, width: i32, height: i32, pixels: *u8):
+    priv func gpu_update(g: *Gpu, slot: i32, x: i32, y: i32, width: i32, height: i32, pixels: *u8, smaller: &listview[u8]):
         region := D3D11_BOX{u32(x), u32(y), 0, u32(x + width), u32(y + height), 1}
-        UpdateSubresource(g.context, g.textures[slot].texture as *ID3D11Resource, 0, region, pixels as *bytes, u32(width) * 4, 0)
+        texture := g.textures[slot].texture as *ID3D11Resource
+        UpdateSubresource(g.context, texture, 0, region, pixels as *byte, u32(width) * 4, 0)
+        at := 0
+        level: u32 = 1
+        while at < smaller.len:
+            wide := u32(max(width >> level, 1))
+            high := u32(max(height >> level, 1))
+            UpdateSubresource(g.context, texture, level, D3D11_BOX{0, 0, 0, wide, high, 1}, ptr(smaller[at:].*), wide * 4, 0)
+            at += i64(wide) * i64(high) * 4
+            level += 1
 
-    priv func gpu_read(g: *Gpu, slot: i32, into: *u8):
-        t := g.textures[slot]
-        desc := D3D11_TEXTURE2D_DESC{Width = u32(t.width), Height = u32(t.height), MipLevels = 1, ArraySize = 1, Format = DXGI_FORMAT_R8G8B8A8_UNORM, Usage = D3D11_USAGE_STAGING, CPUAccessFlags = D3D11_CPU_ACCESS_READ}
-        desc.SampleDesc.Count = 1
+    # true when the pixels come with blue first
+    priv func gpu_read(g: *Gpu, slot: i32, width: i32, height: i32, into: *u8) -> bool:
+        texture := 0 as *ID3D11Texture2D
+        if slot < 0:
+            _ = GetBuffer(g.swap, 0, IID_ID3D11Texture2D, ptr(texture) as *LPVOID)
+        else:
+            texture = g.textures[slot].texture
+        desc: D3D11_TEXTURE2D_DESC
+        GetDesc(texture, ptr(desc))
+        desc.Width = u32(width)
+        desc.Height = u32(height)
+        desc.MipLevels = 1
+        desc.Usage = D3D11_USAGE_STAGING
+        desc.BindFlags = 0
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ
+        desc.MiscFlags = 0
         staging := 0 as *ID3D11Texture2D
         _ = CreateTexture2D(g.device, desc, 0 as *D3D11_SUBRESOURCE_DATA, ptr(staging))
-        CopyResource(g.context, staging as *ID3D11Resource, t.texture as *ID3D11Resource)
+        CopySubresourceRegion(g.context, staging as *ID3D11Resource, 0, 0, 0, 0, texture as *ID3D11Resource, 0, D3D11_BOX{0, 0, 0, u32(width), u32(height), 1})
         mapped: D3D11_MAPPED_SUBRESOURCE
         _ = Map(g.context, staging as *ID3D11Resource, 0, D3D11_MAP_READ, 0, ptr(mapped))
-        row := i64(t.width) * 4
-        for y in 0..i64(t.height):
-            _ = memcpy(into as *bytes + y * row, mapped.pData + y * i64(mapped.RowPitch), row)
+        row := i64(width) * 4
+        for y in 0..i64(height):
+            _ = memcpy(into as *byte + y * row, mapped.pData + y * i64(mapped.RowPitch), row)
         Unmap(g.context, staging as *ID3D11Resource, 0)
         _ = Release(staging)
+        if slot < 0:
+            _ = Release(texture)
+        return desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
 
     priv func gpu_free(g: *Gpu, slot: i32):
         t := g.textures[slot]
@@ -1651,7 +1909,7 @@ where @windows():
         mapped: D3D11_MAPPED_SUBRESOURCE
         _ = Map(g.context, g.constants as *ID3D11Resource, 0, D3D11_MAP_WRITE_DISCARD, 0, ptr(mapped))
         size: array[f32, 4] = [f32(width), f32(height), 0.0, 0.0]
-        _ = memcpy(mapped.pData, ptr(size[0]) as *bytes, 16)
+        _ = memcpy(mapped.pData, ptr(size[0]) as *byte, 16)
         Unmap(g.context, g.constants as *ID3D11Resource, 0)
         IASetInputLayout(g.context, g.layout)
         IASetPrimitiveTopology(g.context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
@@ -1672,7 +1930,7 @@ where @windows():
             _ = CreateBuffer(g.device, desc, 0 as *D3D11_SUBRESOURCE_DATA, ptr(g.buffer))
         mapped: D3D11_MAPPED_SUBRESOURCE
         _ = Map(g.context, g.buffer as *ID3D11Resource, 0, D3D11_MAP_WRITE_DISCARD, 0, ptr(mapped))
-        _ = memcpy(mapped.pData, vertices as *bytes, size)
+        _ = memcpy(mapped.pData, vertices as *byte, size)
         Unmap(g.context, g.buffer as *ID3D11Resource, 0)
         stride: u32 = @sizeof(Vertex)
         offset: u32 = 0
@@ -1738,10 +1996,10 @@ where @macos():
         width: i32
         height: i32
         smooth: bool
-        target: bool
+        mipped: bool # its mipmaps, if it needs any, are of the pixels it has
         live: bool
 
-    SHADER = "
+    priv SHADER = "
 #include <metal_stdlib>
 using namespace metal;
 struct In { float2 position [[attribute(0)]]; float2 uv [[attribute(1)]]; float4 color [[attribute(2)]]; float2 local [[attribute(3)]]; float4 shape [[attribute(4)]]; float soft [[attribute(5)]]; };
@@ -1778,6 +2036,7 @@ fragment float4 pixel_main(Out i [[stage_in]], texture2d<float> image [[texture(
         g.layer = retain(layer(CAMetalLayer))
         setDevice(g.layer, g.device)
         setPixelFormat(g.layer, MTLPixelFormatBGRA8Unorm)
+        setFramebufferOnly(g.layer, false) # read_screen copies from it
         setDrawableSize(g.layer, CGSize{f64(width), f64(height)})
         (objc_msgSend as extern func(*CAMetalLayer, SEL, f64))(g.layer, sel_registerName("setContentsScale:"), scale(w)) # its pixels are the pixels of the screen
         view := native(w).view
@@ -1823,6 +2082,7 @@ fragment float4 pixel_main(Out i [[stage_in]], texture2d<float> image [[texture(
             filter: MTLSamplerMinMagFilter = MTLSamplerMinMagFilterLinear if smooth else MTLSamplerMinMagFilterNearest
             setMinFilter(sampler, filter)
             setMagFilter(sampler, filter)
+            setMipFilter(sampler, MTLSamplerMipFilterLinear if smooth else MTLSamplerMipFilterNotMipmapped)
             setSAddressMode(sampler, MTLSamplerAddressModeClampToEdge)
             setTAddressMode(sampler, MTLSamplerAddressModeClampToEdge)
             made := newSamplerStateWithDescriptor(g.device, sampler)
@@ -1838,53 +2098,65 @@ fragment float4 pixel_main(Out i [[stage_in]], texture2d<float> image [[texture(
         if g.last as u64 != 0:
             waitUntilCompleted(g.last)
 
-    priv func gpu_texture(g: *Gpu, width: i32, height: i32, pixels: *u8, target: bool, smooth: bool) -> i32:
+    priv func gpu_texture(g: *Gpu, width: i32, height: i32, pixels: *u8, smaller: &listview[u8], target: bool, smooth: bool) -> i32:
         format: MTLPixelFormat = MTLPixelFormatBGRA8Unorm if target else MTLPixelFormatRGBA8Unorm # a target is drawn into with the pipeline of the window
-        desc := texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLTextureDescriptor, format, u64(width), u64(height), false)
+        desc := texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLTextureDescriptor, format, u64(width), u64(height), smaller.len > 0)
         usage: MTLTextureUsage = MTLTextureUsageShaderRead
         if target:
             usage = MTLTextureUsageShaderRead or MTLTextureUsageRenderTarget
         setUsage(desc, usage)
         setStorageMode(desc, MTLStorageModeShared if g.unified else MTLStorageModeManaged)
-        t := GpuTexture{texture = newTextureWithDescriptor(g.device, desc), width = width, height = height, smooth = smooth, target = target, live = true}
-        given := pixels as *bytes
-        if pixels as u64 == 0: # starts transparent
-            given = calloc(i64(width) * i64(height), 4)
-        replaceRegion_mipmapLevel_withBytes_bytesPerRow(t.texture, MTLRegion{MTLOrigin{0, 0, 0}, MTLSize{u64(width), u64(height), 1}}, 0, given, u64(width) * 4)
-        if pixels as u64 == 0:
-            free(given)
+        t := GpuTexture{texture = newTextureWithDescriptor(g.device, desc), width = width, height = height, smooth = smooth, mipped = smooth, live = true}
+        slot := g.textures.len
         for k, old in g.textures:
             if not old.live:
-                g.textures[k] = t
-                return i32(k)
-        append(g.textures, t)
-        return i32(g.textures.len - 1)
+                slot = k
+                break
+        if slot == g.textures.len:
+            append(g.textures, t)
+        else:
+            g.textures[slot] = t
+        if pixels as u64 == 0: # starts transparent
+            clear := calloc(i64(width) * i64(height), 4)
+            gpu_update(g, i32(slot), 0, 0, width, height, clear as *u8, smaller)
+            free(clear)
+        else:
+            gpu_update(g, i32(slot), 0, 0, width, height, pixels, smaller)
+        return i32(slot)
 
-    priv func gpu_update(g: *Gpu, slot: i32, x: i32, y: i32, width: i32, height: i32, pixels: *u8):
+    priv func gpu_update(g: *Gpu, slot: i32, x: i32, y: i32, width: i32, height: i32, pixels: *u8, smaller: &listview[u8]):
         settled(g)
+        texture := g.textures[slot].texture
         region := MTLRegion{MTLOrigin{u64(x), u64(y), 0}, MTLSize{u64(width), u64(height), 1}}
-        replaceRegion_mipmapLevel_withBytes_bytesPerRow(g.textures[slot].texture, region, 0, pixels as *bytes, u64(width) * 4)
+        replaceRegion_mipmapLevel_withBytes_bytesPerRow(texture, region, 0, pixels as *byte, u64(width) * 4)
+        at := 0
+        level: u64 = 1
+        while at < smaller.len:
+            wide := u64(max(width >> level, 1))
+            high := u64(max(height >> level, 1))
+            replaceRegion_mipmapLevel_withBytes_bytesPerRow(texture, MTLRegion{MTLOrigin{0, 0, 0}, MTLSize{wide, high, 1}}, level, ptr(smaller[at:].*), wide * 4)
+            at += i64(wide * high) * 4
+            level += 1
 
-    priv func gpu_read(g: *Gpu, slot: i32, into: *u8):
+    # true when the pixels come with blue first
+    priv func gpu_read(g: *Gpu, slot: i32, width: i32, height: i32, into: *u8) -> bool:
         settled(g)
-        t := g.textures[slot]
-        if not g.unified: # the copy that the CPU sees comes back from the GPU
-            pool := init(alloc(NSAutoreleasePool))
-            commands := commandBuffer(g.queue)
-            copier := blitCommandEncoder(commands)
-            synchronizeResource(copier, t.texture as *MTLResource)
-            endEncoding(copier)
-            commit(commands)
-            waitUntilCompleted(commands)
-            drain(pool)
-        region := MTLRegion{MTLOrigin{0, 0, 0}, MTLSize{u64(t.width), u64(t.height), 1}}
-        getBytes_bytesPerRow_fromRegion_mipmapLevel(t.texture, into as *bytes, u64(t.width) * 4, region, 0)
-        if t.target:
-            for k in 0..i64(t.width) * i64(t.height):
-                at := into as *bytes + k * 4
-                blue := (at as *u8).*
-                (at as *u8).* = ((at + 2) as *u8).*
-                ((at + 2) as *u8).* = blue
+        pool := init(alloc(NSAutoreleasePool))
+        texture := texture(g.drawable) if slot < 0 else g.textures[slot].texture
+        size := MTLSize{u64(width), u64(height), 1}
+        row := size.width * 4
+        buffer := newBufferWithLength_options(g.device, row * size.height, MTLResourceStorageModeShared)
+        commands := commandBuffer(g.queue)
+        copier := blitCommandEncoder(commands)
+        copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(copier, texture, 0, 0, MTLOrigin{0, 0, 0}, size, buffer, 0, row, row * size.height)
+        endEncoding(copier)
+        commit(commands)
+        waitUntilCompleted(commands)
+        _ = memcpy(into as *byte, contents(buffer), i64(row * size.height))
+        release(buffer)
+        blue := pixelFormat(texture) == MTLPixelFormatBGRA8Unorm
+        drain(pool)
+        return blue
 
     priv func gpu_free(g: *Gpu, slot: i32):
         settled(g)
@@ -1934,10 +2206,10 @@ fragment float4 pixel_main(Out i [[stage_in]], texture2d<float> image [[texture(
         setRenderPipelineState(g.encoder, g.pipeline)
         setViewport(g.encoder, MTLViewport{0.0, 0.0, f64(width), f64(height), 0.0, 1.0})
         size: array[f32, 2] = [f32(width), f32(height)]
-        setVertexBytes_length_atIndex(g.encoder, ptr(size[0]) as *bytes, 8, 1)
+        setVertexBytes_length_atIndex(g.encoder, ptr(size[0]) as *byte, 8, 1)
 
     priv func gpu_draw(g: *Gpu, vertices: *Vertex, count: i64, texture: i32, clip: Clip, width: i32, height: i32):
-        buffer := newBufferWithBytes_length_options(g.device, vertices as *bytes, u64(count * @sizeof(Vertex)), MTLResourceStorageModeShared)
+        buffer := newBufferWithBytes_length_options(g.device, vertices as *byte, u64(count * @sizeof(Vertex)), MTLResourceStorageModeShared)
         setVertexBuffer_offset_atIndex(g.encoder, buffer, 0, 0)
         release(buffer) # the command buffer keeps it until the GPU is done
         t := g.textures[texture]

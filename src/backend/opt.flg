@@ -93,6 +93,145 @@ func promote():
             else:
                 l.op = l.op - Oloadi8 + Oexti8
 
+COPIED = 12 # the instructions a block has at most for thread_jumps to copy it
+
+# what r is before the instruction k of b, when it is a constant; b is entered from the block from
+func constant_in(r: Ref, b: i64, k: i64, from: i64, steps: i64) -> Immediate|null:
+    if ref_kind(r) == RefConstant:
+        return fn.constants[ref_value(r)]
+    if ref_kind(r) != RefTemp or steps == 0:
+        return null
+    for j in reverse 0..k:
+        i := fn.blocks[b].ins[j]
+        if i.to != r:
+            continue
+        op := i64(i.op)
+        left: Immediate|null
+        if is_load(op):
+            left = constant_at(i.arg[0], 0, load_size(i), b, j, from, steps - 1)
+            op += Oexti8 - Oloadi8
+        else:
+            left = constant_in(i.arg[0], b, j, from, steps - 1)
+        if left is null or i.op == Ocopy or i.op == Oload:
+            return left
+        right := constant_in(ZERO if i.arg[1] == EMPTY else i.arg[1], b, j, from, steps - 1)
+        if right is null or not OPERATIONS[op].folds or bank(i.cls) != 0:
+            return null
+        out: Immediate
+        if not fold_int(ptr(out), op, i.cls == Int64, left, right):
+            return null
+        if i.cls == Int32:
+            out.bits = out.bits and 0xffff_ffff
+        return out
+    if from == 0:
+        return null
+    return constant_in(r, from, fn.blocks[from].ins.len, fn.blocks[from].preds[0] if fn.blocks[from].preds.len == 1 else 0, steps - 1)
+
+# the slot that r points into and how far from its start, 0 when that is not known
+func slot_place(r: Ref) -> (i64, i64):
+    off := 0
+    while ref_kind(r) == RefTemp and fn.temps[r].defs == 1 and fn.temps[r].def != 0:
+        i := instr_at(fn.temps[r].def).*
+        if is_alloc(i.op):
+            return i64(r), off
+        if i.op != Oadd or ref_kind(i.arg[1]) != RefConstant or fn.constants[ref_value(i.arg[1])].type != Numeric:
+            break
+        off += fn.constants[ref_value(i.arg[1])].bits
+        r = i.arg[0]
+    return 0, 0
+
+# what the size bytes at off from r hold before the instruction k of b, when it is a constant
+func constant_at(r: Ref, off: i64, size: i64, b: i64, k: i64, from: i64, steps: i64) -> Immediate|null:
+    slot, start := slot_place(r)
+    start += off
+    if slot == 0 or steps == 0:
+        return null
+    for j in reverse 0..k:
+        i := fn.blocks[b].ins[j]
+        a := access_of(b, j)
+        if i.op == Ocall or is_atomic(i.op):
+            return null
+        if a.count == 0 or not a.writes[a.count - 1]:
+            continue
+        into, first := slot_place(a.refs[a.count - 1])
+        if into != 0 and (into != slot or first + a.sizes[0] <= start or start + size <= first):
+            continue
+        if into == 0 or start < first or start + size > first + a.sizes[0]:
+            return null
+        if i.op == Oblit:
+            return constant_at(a.refs[0], start - first, size, b, j, from, steps - 1)
+        given := constant_in(i.arg[0], b, j, from, steps - 1)
+        if given is null or given.type != Numeric or a.sizes[0] > 8:
+            return null
+        return Immediate{type = Numeric, bits = i64(u64(given.bits) >> 8 * (start - first) and mask_of(size))}
+    if from == 0:
+        return null
+    return constant_at(r, off, size, from, fn.blocks[from].ins.len, fn.blocks[from].preds[0] if fn.blocks[from].preds.len == 1 else 0, steps - 1)
+
+# a small block that only chooses where to go is copied into the ways to it that know where it goes, which go there
+# directly. With turn, the test of a loop is copied into the end of the loop, which then runs one jump per turn
+func thread_jumps(turn: bool):
+    inside: &list[i64] = heap([]) # the blocks of the loop that starts at b
+    defer free(inside)
+    for n in 0..fn.ordered:
+        fn.blocks[fn.order[n]].visit = 0
+    for n in 0..fn.ordered:
+        b := fn.order[n]
+        if fn.blocks[b].exit.type != Jbranch:
+            continue
+        count := 0
+        for i in fn.blocks[b].ins:
+            count += i64(i.op != Onop and i.op != Ocopy and i.op != Odebugline) + COPIED * i64(i.op == Ocall or is_param(i.op) or is_alloc(i.op))
+        if count > COPIED:
+            continue
+        fn.blocks[b].visit = b
+        inside.len = 0
+        entered := true # every block that enters the loop can take a copy
+        for from in fn.blocks[b].preds:
+            if fn.blocks[from].id >= n:
+                append(inside, from)
+            elif fn.blocks[from].exit.type != Jjump:
+                entered = false
+        if turn != (inside.len > 0) or turn and not entered:
+            continue
+        while inside.len > 0:
+            within := trust pop(inside)
+            if fn.blocks[within].visit != b:
+                fn.blocks[within].visit = b
+                append(inside, fn.blocks[within].preds)
+        if turn and (fn.blocks[fn.blocks[b].yes].visit == b) == (fn.blocks[fn.blocks[b].no].visit == b):
+            continue # it does not leave the loop
+        for k in 0..fn.blocks[b].preds.len: # a loop of one block gives itself one more
+            from := fn.blocks[b].preds[k]
+            known := constant_in(fn.blocks[b].exit.arg, b, fn.blocks[b].ins.len, from, COPIED)
+            if fn.blocks[from].exit.type != Jjump and (turn or fn.blocks[from].exit.type != Jbranch) or not turn and (known is null or known.type != Numeric):
+                continue
+            if fn.blocks[from].exit.type == Jbranch: # its way to b becomes a block, that takes the copy
+                way := new_block()
+                fn.blocks[way].exit.type = Jjump
+                fn.blocks[way].loop = fn.blocks[b].loop
+                fn.blocks[way].next = fn.blocks[from].next
+                append(fn.blocks[way].preds, from)
+                p := ptr(fn.blocks[from])
+                p.next = way
+                if p.yes == b:
+                    p.yes = way
+                if p.no == b:
+                    p.no = way
+                from = way
+            append(fn.blocks[from].ins, fn.blocks[b].ins)
+            p := ptr(fn.blocks[from])
+            p.yes = fn.blocks[b].yes
+            if turn:
+                p.exit = fn.blocks[b].exit
+                p.no = fn.blocks[b].no
+            elif known is Immediate and known.bits == 0:
+                p.yes = fn.blocks[b].no
+            pair: array[i64, 2]
+            for to in successors(from, ptr(pair)):
+                append(fn.blocks[to].preds, from)
+    order_blocks()
+
 type Range: # [from, to) with 0 <= from
     from: i64
     to: i64
@@ -250,9 +389,9 @@ func coalesce():
             i := fn.blocks[b].ins[k]
             if i.op == Ocall:
                 pad = fn.temps[i.to].result_slot
-            if i.op == Oargaggregate:
+            if i.op == Oargaggregate or i.op == Oarg and i.arg[1] != EMPTY:
                 ip -= 1
-                spot_load(i.arg[1], 0xffff_ffff_ffff_ffff, ip, sl)
+                spot_load(i.arg[i64(i.op == Oargaggregate)], 0xffff_ffff_ffff_ffff, ip, sl)
             if is_load(i.op):
                 ip -= 1
                 spot_load(i.arg[0], (u64(1) << load_size(i)) - 1, ip, sl)
@@ -319,7 +458,7 @@ func coalesce():
             if i.to != EMPTY:
                 append(stk, i64(i.to))
             elif is_arg(i.op):
-                i.arg[1] = ZERO # the dead slot is null, which crashes where it is used
+                i.arg[i64(i.op == Oargaggregate)] = ZERO # the dead slot is null, which crashes where it is used
             else:
                 if i.op == Oblit:
                     instr_at(u.at + 1).* = Instr{op = Onop}
@@ -400,7 +539,6 @@ type Chop:
     returned: bool # so its pieces go back to it before the return
     cut: &list[u8] = heap([]) # a piece starts or ends here, 2 marks a vector piece, 4 a cut a vector piece can hold
     read: &list[bool] = heap([])
-    written: &list[bool] = heap([])
     cls: &list[i64] = heap([]) # -1 if unknown, 8 marks a class only read
     to: &list[Ref] = heap([])
     blits: &list[i64] = heap([]) # the ones that copy from or to it
@@ -432,6 +570,19 @@ func reach(t: i64, c: i64, off: i64) -> bool:
         if is_store(i.op) and i.arg[1] == tr and i.arg[0] != tr:
             continue
         if i.op == Oblit and i.arg[0] != i.arg[1]:
+            continue
+        if i.op == Ostorei64 and i.arg[0] == tr and ref_kind(i.arg[1]) == RefTemp:
+            # the address goes to a slot that nothing else writes, so what is loaded from there is the address
+            holder := ptr(fn.temps[i.arg[1]])
+            kept := holder.defs == 1 and holder.def != 0 and is_alloc(instr_at(holder.def).op)
+            for use in holder.uses[:holder.used]:
+                l := instr_at(use.at).*
+                kept = kept and use.type == ByInstr and (use.at == u.at or l.op == Oload and fn.temps[l.to].defs == 1)
+            if not kept:
+                return false
+            for use in holder.uses[:holder.used]:
+                if use.at != u.at and not reach(i64(instr_at(use.at).to), c, off):
+                    return false
             continue
         if i.op != Oadd or ref_kind(i.to) != RefTemp or fn.temps[i.to].defs != 1:
             return false
@@ -482,6 +633,18 @@ func share_classes(bl: Copied) -> i64:
             else:
                 c1.cls[q] = c.cls[p] or 8
                 grew = grew or 2
+    return grew
+
+# a piece is read when the piece it goes to is
+func share_reads(bl: Copied) -> i64:
+    c := ptr(chopping.chops[bl.from])
+    c1 := ptr(chopping.chops[bl.into])
+    grew := 0
+    for o in 0..bl.size * i64(not c.bad and not c1.bad):
+        p := bl.offset[0] + o
+        if c.cut[p] != 0 and not c.read[p] and (c1.read[bl.offset[1] + o] or c1.returned):
+            c.read[p] = true
+            grew = 1
     return grew
 
 # run f on every blit, and again on the blits of a slot that it changed, until none does
@@ -567,6 +730,10 @@ func access_of(b: i64, k: i64) -> Access:
     if i.op == Oblit:
         sz := ref_signed(fn.blocks[b].ins[k + 1].arg[0])
         return Access{2, [i.arg[0], i.arg[1]], [sz, sz], [false, true]}
+    if i.op == Oargaggregate:
+        return Access{1, [i.arg[1], EMPTY], [asm.layouts[ref_value(i.arg[0])].size, 0], [false, false]}
+    if i.op == Oarg and i.arg[1] != EMPTY: # the address of a value that the call only reads
+        return Access{1, [i.arg[0], EMPTY], [ref_signed(i.arg[1]), 0], [false, false]}
     return Access{}
 
 # where a blit reads or writes the piece at rel
@@ -586,7 +753,6 @@ func chop():
     for c in chopping.chops:
         free(c.cut)
         free(c.read)
-        free(c.written)
         free(c.cls)
         free(c.to)
         free(c.blits)
@@ -597,18 +763,17 @@ func chop():
             continue
         s := fn.constants[ref_value(i.arg[0])].bits
         t := i64(i.to)
-        if s <= 0 or s > CUT or fn.temps[t].defs != 1:
+        if s <= 0 or s > SPARSE or fn.temps[t].defs != 1:
             continue
         c := Chop{size = s}
-        for p in 0..s:
+        c.bad = not reach(t, chopping.chops.len, 0)
+        for p in 0..s * i64(not c.bad):
             append(c.cut, 0)
             append(c.read, false)
-            append(c.written, false)
             append(c.cls, -1)
             append(c.to, EMPTY)
         append(c.cut, 0)
         append(chopping.chops, c)
-        chopping.chops[-1].bad = not reach(t, chopping.chops.len - 1, 0)
     if chopping.chops.len == 0:
         return
     b := fn.start
@@ -682,6 +847,7 @@ func chop():
         for j in 0..fn.blocks[b].ins.len:
             a := access_of(b, j)
             i := fn.blocks[b].ins[j]
+            other := 0
             hard := a.count == 1 and not (a.writes[0] and ref_kind(i.arg[0]) == RefConstant and fn.constants[ref_value(i.arg[0])].type == Numeric)
             for m in 0..a.count:
                 o := 0
@@ -694,16 +860,13 @@ func chop():
                     if (o - p) % a.sizes[m] != 0:
                         c.bad = true
                     c.read[p] = true
-                    c.written[p] = c.written[p] or a.writes[m]
                     continue
                 for x in o..o + a.sizes[m]:
                     if c.cut[x] == 0:
                         continue
                     if hard and x != o:
                         c.bad = true
-                    if a.writes[m]:
-                        c.written[x] = true
-                    else:
+                    if not a.writes[m] and (a.count == 1 or chop_at(a.refs[1], ptr(other)) < 0):
                         c.read[x] = true
                 if not hard or c.bad:
                     continue
@@ -719,16 +882,34 @@ func chop():
                     c.bad = true
         b = fn.blocks[b].next
     carry(share_classes)
+    # what goes to a slot that stays whole is read, and a wide slot stays whole when many of its pieces are
+    settled := false
+    while not settled:
+        settled = true
+        for bl in chopping.blits:
+            c := ptr(chopping.chops[bl.from])
+            for p in bl.offset[0]..bl.offset[0] + bl.size * i64(not c.bad and chopping.chops[bl.into].bad):
+                c.read[p] = c.read[p] or c.cut[p] != 0
+        carry(share_reads)
+        for c in chopping.chops:
+            if c.bad or c.size <= CUT:
+                continue
+            pieces := 0
+            for p in 0..c.size:
+                pieces += i64(c.cut[p] != 0 and (c.read[p] or c.returned))
+            if pieces > FEW:
+                c.bad = true
+                settled = false
     good := false
     for k in 0..chopping.chops.len:
         c := ptr(chopping.chops[k])
         if c.bad:
             continue
         for p in 0..c.size:
-            if c.cut[p] != 0 and (c.read[p] or c.written[p]):
-                c.read[p] = c.read[p] or c.returned
+            c.read[p] = c.cut[p] != 0 and (c.read[p] or c.returned)
+            if c.read[p]:
                 c.to[p] = new_temp(Int64)
-                good = true
+            good = good or c.cut[p] != 0
     if not good:
         return
     b = fn.start
@@ -772,7 +953,8 @@ func chop():
                 pieces: &list[i64] = heap([])
                 piece := o
                 while piece < o + a.sizes[0]:
-                    append(pieces, piece)
+                    if m < 0 or c.read[piece]:
+                        append(pieces, piece)
                     piece = next_cut(c, piece)
                 for p in reverse pieces:
                     s := next_cut(c, p) - p
@@ -788,12 +970,14 @@ func chop():
                         emit(Oadd, Int64, src, a.refs[0], intern(p - o))
                 free(pieces)
                 continue
-            if is_alloc(i.op) or i.op == Oadd:
+            if is_alloc(i.op) or i.op == Oadd or i.op == Oload:
                 k = chop_at(i.to, ptr(o))
                 if k >= 0:
                     if is_alloc(i.op) and chopping.chops[k].returned:
                         emit(i)
                     continue
+            if i.op == Ostorei64 and chop_at(i.arg[0], ptr(o)) >= 0:
+                continue
             if is_load(i.op):
                 k = chop_at(i.arg[0], ptr(o))
                 if k >= 0:
@@ -822,7 +1006,8 @@ func chop():
                         emit(Oload, Vector, src, c.to[p], EMPTY)
                         continue
                     if next_cut(c, o) - o == s:
-                        emit(store_for(piece_class(c, o), s), 0, EMPTY, i.arg[0], c.to[o])
+                        if c.read[o]:
+                            emit(store_for(piece_class(c, o), s), 0, EMPTY, i.arg[0], c.to[o])
                         continue
                     bits := fn.constants[ref_value(i.arg[0])].bits
                     p = o
@@ -831,7 +1016,8 @@ func chop():
                         part := bits >> (8 * (p - o))
                         if q - p != 8:
                             part = part and (i64(1) << (8 * (q - p))) - 1
-                        emit(store_for(piece_class(c, p), q - p), 0, EMPTY, intern(part), c.to[p])
+                        if c.read[p]:
+                            emit(store_for(piece_class(c, p), q - p), 0, EMPTY, intern(part), c.to[p])
                         p = q
                     continue
             emit(i)
@@ -840,13 +1026,13 @@ func chop():
             for k2 in 0..chopping.chops.len:
                 c := ptr(chopping.chops[k2])
                 for p in 0..c.size:
-                    if not c.bad and c.cut[p] != 0 and (c.read[p] or c.written[p]):
+                    if not c.bad and c.read[p]:
                         s := next_cut(c, p) - p
-                        if c.read[p] and s == 16:
+                        if s == 16:
                             v := new_temp(Vector)
                             emit(Ostorevector, 0, EMPTY, v, c.to[p])
                             emit(Ovsplati32, Vector, v, intern(0), EMPTY)
-                        elif c.read[p]:
+                        else:
                             emit(store_for(piece_class(c, p), s), 0, EMPTY, intern(0), c.to[p])
                         emit(Oalloc4 if s <= 4 else Oalloc8 if s <= 8 else Oalloc16, Int64, c.to[p], intern(s), EMPTY)
         while j > 0:
@@ -872,7 +1058,7 @@ func alias_of(a: *Region, r: Ref):
         a.offset = c.bits
         a.slot = 0
     case:
-        panic("alias lookup on a ref that is neither a temp nor a constant in " + fn.name)
+        panic("alias lookup on a ref that is neither a temporary nor a constant in " + fn.name)
 
 func alias(p: Ref, op: i64, sp: i64, q: Ref, sq: i64, delta: *i64) -> i64:
     ap: Region
@@ -974,7 +1160,7 @@ func fill_aliases():
                     a.* = a0
                     a.offset += a1.offset
             if (i.to == EMPTY or a.type == Anywhere) and i.op != Oblit:
-                if not is_load(i.op):
+                if not is_load(i.op) and not (i.op == Oarg and i.arg[1] != EMPTY):
                     mark_escaped(i.arg[0])
                 if not is_store(i.op) and i.op != Oargaggregate:
                     mark_escaped(i.arg[1])
@@ -998,12 +1184,7 @@ func fill_aliases():
             p = fn.phis[p].next
         b = fn.blocks[b].next
 
-AtLoad = 0 # right above the original load
-LoadAllowed = 1 # inserting a load is allowed
-NoLoad = 2 # only scalar operations allowed
-
-type Site:
-    type: i64
+type Site: # where new instructions go
     at: i64
     block: i64
 
@@ -1070,40 +1251,14 @@ func clobbers(r: Ref, sl: Slice) -> bool:
         return false
     panic("unexpected alias kind " + a.type + " in " + fn.name)
 
-func reload(sl: Slice, msk: u64, il: Site, oldl: i64, oldt: i64) -> Ref:
+func give_up(oldl: i64, oldt: i64) -> Ref:
     fn.temp_count = oldt
     fn.inserts.len = oldl
-    if il.type != LoadAllowed:
-        return EMPTY
-    ld := [0, Oloadu8, Oloadu16, 0, Oloadu32, 0, 0, 0, Oload][sl.size]
-    all := msk == mask_of(sl.size)
-    cls := sl.cls if all else Int64 if sl.size > 4 else Int32
-    r := sl.ref
-    # sl.ref may be dead here, its alias base is live
-    if ref_kind(r) == RefTemp:
-        a := fn.temps[r].alias
-        switch a.type:
-        case InSlot, EscapedSlot, Anywhere:
-            r = u32(a.base)
-            if a.offset != 0:
-                r1 := intern(a.offset)
-                r = insert_instr(Int64, Oadd, r, r1, il)
-        case Absolute, AtSymbol:
-            r = intern(Immediate{type = Addressed, access = a.access, symbol = a.symbol, bits = a.offset})
-        case:
-            panic("unexpected alias kind " + a.type + " in " + fn.name)
-    r = insert_instr(cls, ld, r, EMPTY, il)
-    if not all:
-        r = mask(cls, r, msk, il)
-    return r
+    return EMPTY
 
 # a ref of the contents of the slice, all the bits set to 0 in the mask zeroed; an integer class when the mask does not
 # cover all the bits of the slice, else the class sl.cls; EMPTY when it fails
 func contents(sl: Slice, msk: u64, b: i64, i: i64, il: Site) -> Ref:
-    # invariants:
-    # -1- b dominates il.block; so we can use temporaries of b in il.block
-    # -2- if il.type != NoLoad, then il.block postdominates the original load; so it is safe to load in il.block
-    # -3- if il.type != NoLoad, then b postdominates il.block (and by 2, the original load)
     assert dominates(b, il.block), "a load of " + fn.name + " takes a value from a block that does not dominate it"
     oldl := fn.inserts.len
     oldt := fn.temp_count
@@ -1116,7 +1271,7 @@ func contents(sl: Slice, msk: u64, b: i64, i: i64, il: Site) -> Ref:
         x := fn.blocks[b].ins[i]
         # an atomic orders the memory others see, like a call
         if clobbers(x.to, sl) or (x.op == Ocall or is_atomic(x.op)) and escapes(sl.ref):
-            return reload(sl, msk, il, oldl, oldt)
+            return give_up(oldl, oldt)
         ld := is_load(x.op)
         sz := 0
         r1: Ref = EMPTY
@@ -1140,7 +1295,7 @@ func contents(sl: Slice, msk: u64, b: i64, i: i64, il: Site) -> Ref:
         if sz > 8 and x.op != Oblit:
             # lanes are not forwarded
             if alias(sl.ref, sl.offset, sl.size, r1, sz, ptr(off)) != NoAlias:
-                return reload(sl, msk, il, oldl, oldt)
+                return give_up(oldl, oldt)
             continue
         switch alias(sl.ref, sl.offset, sl.size, r1, sz, ptr(off)):
         case MustAlias:
@@ -1173,7 +1328,7 @@ func contents(sl: Slice, msk: u64, b: i64, i: i64, il: Site) -> Ref:
             if x.op == Oblit:
                 r = contents(sl1, mask_of(sz), b, i, il)
                 if r == EMPTY:
-                    return reload(sl, msk, il, oldl, oldt)
+                    return give_up(oldl, oldt)
             if off != 0:
                 cls1 := cls
                 if op == Oshr and off + sl.size > 4:
@@ -1186,14 +1341,14 @@ func contents(sl: Slice, msk: u64, b: i64, i: i64, il: Site) -> Ref:
             if (msk and not msk1) != 0:
                 r1 = contents(sl, msk and not msk1, b, i, il)
                 if r1 == EMPTY:
-                    return reload(sl, msk, il, oldl, oldt)
+                    return give_up(oldl, oldt)
                 r = insert_instr(cls, Oor, r, r1, il)
             if msk == msks:
                 r = cast(r, sl.cls, il)
             return r
         case MayAlias:
             if not ld:
-                return reload(sl, msk, il, oldl, oldt)
+                return give_up(oldl, oldt)
     for ist in fn.inserts:
         if ist.is_phi and ist.block == fn.blocks[b].id and ist.slice.ref == sl.ref and ist.slice.offset == sl.offset and ist.slice.size == sl.size:
             r := fn.phis[ist.phi].to
@@ -1204,19 +1359,16 @@ func contents(sl: Slice, msk: u64, b: i64, i: i64, il: Site) -> Ref:
     while p != 0:
         if clobbers(fn.phis[p].to, sl):
             # scanning predecessors in that case would be unsafe
-            return reload(sl, msk, il, oldl, oldt)
+            return give_up(oldl, oldt)
         p = fn.phis[p].next
     npred := fn.blocks[b].preds.len
     if npred == 0:
-        return reload(sl, msk, il, oldl, oldt)
+        return give_up(oldl, oldt)
     if npred == 1:
         bp := fn.blocks[b].preds[0]
-        l := il
-        if fn.blocks[bp].no != 0 or fn.blocks[bp].targets.len > 1:
-            l.type = NoLoad
-        r1 := contents(sl, msk, bp, -1, l)
+        r1 := contents(sl, msk, bp, -1, il)
         if r1 == EMPTY:
-            return reload(sl, msk, il, oldl, oldt)
+            return give_up(oldl, oldt)
         return r1
     r := new_temp(sl.cls)
     p = new_phi(r, sl.cls)
@@ -1226,12 +1378,9 @@ func contents(sl: Slice, msk: u64, b: i64, i: i64, il: Site) -> Ref:
         append(fn.phis[p].blocks, 0)
     for np in 0..npred:
         bp := fn.blocks[b].preds[np]
-        l := Site{NoLoad, fn.blocks[bp].ins.len, bp}
-        if fn.blocks[bp].no == 0 and fn.blocks[bp].targets.len <= 1 and il.type != NoLoad and fn.blocks[bp].loop < fn.blocks[il.block].loop:
-            l.type = LoadAllowed
-        r1 := contents(sl, msks, bp, -1, l)
+        r1 := contents(sl, msks, bp, -1, Site{fn.blocks[bp].ins.len, bp})
         if r1 == EMPTY:
-            return reload(sl, msk, il, oldl, oldt)
+            return give_up(oldl, oldt)
         fn.phis[p].arg[np] = r1
         fn.phis[p].blocks[np] = bp
     if msk != msks:
@@ -1257,48 +1406,269 @@ func forward_loads():
             i := fn.blocks[b].ins[k]
             if not is_load(i.op) or i.cls == Vector:
                 continue
+            # the pointer and the length of the text of a literal, which nothing writes, are known
+            place: Region
+            alias_of(ptr(place), i.arg[0])
+            if place.type == AtSymbol and i.op == Oload and i.cls == Int64 and starts_with(asm.symbols[place.symbol], "flag.sv."):
+                id := asm.symbols[place.symbol][8:]
+                if place.offset == 8:
+                    fn.blocks[b].ins[k].arg[1] = intern(comp.texts[i64(trust parse_int(id))])
+                else:
+                    fn.blocks[b].ins[k].arg[1] = intern(Immediate{type = Addressed, access = place.access, symbol = i32(intern("flag.str." + id))})
+                continue
             sl := Slice{i.arg[0], 0, load_size(i), i64(i.cls)}
             if ref_kind(sl.ref) == RefTemp:
                 a := fn.temps[sl.ref].alias
                 if a.offset == a.offset << 48 >> 48 and (a.type == InSlot or a.type == EscapedSlot or a.type == Anywhere):
                     sl.ref = u32(a.base)
                     sl.offset = a.offset
-            r := contents(sl, mask_of(sl.size), b, k, Site{AtLoad, k, b})
+            r := contents(sl, mask_of(sl.size), b, k, Site{k, b})
             fn.blocks[b].ins[k].arg[1] = r
         b = fn.blocks[b].next
+    for n in 0..fn.ordered:
+        for i in ptr(fn.blocks[fn.order[n]].ins):
+            if is_load(i.op) and i.arg[1] != EMPTY:
+                if i.op == Oload or (i.op == Oloadi32 or i.op == Oloadu32) and i.cls != Int64:
+                    i.op = Ocopy
+                else:
+                    i.op = Oexti8 + i.op - Oloadi8
+                i.arg = [i.arg[1], EMPTY]
+    place_inserts()
+
+func place_inserts():
     sort(fn.inserts, before_insert)
     append(fn.inserts, Insert{block = fn.ordered}) # a sentinel
     ib: &list[Instr] = heap([])
     defer free(ib)
     x := 0
     for n in 0..fn.ordered:
-        b = fn.order[n]
+        b := fn.order[n]
         while fn.inserts[x].block == n and fn.inserts[x].is_phi:
             p := fn.inserts[x].phi
             fn.phis[p].next = fn.blocks[b].phi
             fn.blocks[b].phi = p
             x += 1
-        ni := 0
         ib.len = 0
-        while true:
-            i: Instr
-            if fn.inserts[x].block == n and fn.inserts[x].at == ni:
-                i = fn.inserts[x].ins
+        for k in 0..=fn.blocks[b].ins.len:
+            while fn.inserts[x].block == n and fn.inserts[x].at == k:
+                append(ib, fn.inserts[x].ins)
                 x += 1
-            else:
-                if ni == fn.blocks[b].ins.len:
-                    break
-                i = fn.blocks[b].ins[ni]
-                ni += 1
-                if is_load(i.op) and i.arg[1] != EMPTY:
-                    if i.op == Oload or (i.op == Oloadi32 or i.op == Oloadu32) and i.cls != Int64:
-                        i.op = Ocopy
-                    else:
-                        i.op = Oexti8 + i.op - Oloadi8
-                    i.arg[0] = i.arg[1]
-                    i.arg[1] = EMPTY
-            append(ib, i)
+            if k < fn.blocks[b].ins.len:
+                append(ib, fn.blocks[b].ins[k])
         fn.blocks[b].ins = ib[:]
+
+# what reads a copy reads the original, when nothing changes the original between the copy and the read
+
+SCANNED = 2000 # the instructions looked at, at most, between the two
+
+type Stretch: # the instructions [from, to) of a block
+    block: i64
+    from: i64
+    to: i64
+
+context copying:
+    slot_of: &list[Ref] = heap([]) # of each temp that points into a slot whose address goes nowhere else, that slot
+    filled: &list[bool] = heap([]) # of each slot, whether a copy goes to it
+    crossed: &list[Stretch] = heap([]) # what runs between a copy and a read of it
+
+func confined(t: i64, slot: Ref) -> bool:
+    copying.slot_of[t] = slot
+    for u in fn.temps[t].uses[:fn.temps[t].used]:
+        if u.type == ByExit and fn.blocks[fn.order[u.block]].exit.type == Jreturnaggregate:
+            continue
+        if u.type != ByInstr:
+            return false
+        i := instr_at(u.at).*
+        if i.op == Oadd or i.op == Ocopy:
+            if not confined(i64(i.to), slot):
+                return false
+        elif is_store(i.op) and i.arg[0] == u32(t) or access_of(u.at >> 32, u.at and 0xffff_ffff).count == 0:
+            return false
+    return true
+
+# whether the instruction k of b can change the size bytes at off from r
+func changes(b: i64, k: i64, r: Ref, off: i64, size: i64) -> bool:
+    i := fn.blocks[b].ins[k]
+    slot := copying.slot_of[r] if ref_kind(r) == RefTemp else EMPTY
+    if i.op == Ocall or is_atomic(i.op) or i.op == Ovastart or i.op == Ovaarg:
+        return slot == EMPTY or i.op == Ocall and fn.temps[i.to].result_slot == slot
+    a := access_of(b, k)
+    if a.count == 0 or not a.writes[a.count - 1]:
+        return false
+    to := a.refs[a.count - 1]
+    delta := 0
+    return slot == (copying.slot_of[to] if ref_kind(to) == RefTemp else EMPTY) and alias(r, off, size, to, abs(a.sizes[0]), ptr(delta)) != NoAlias
+
+# the blit that every way to the instruction k of b takes the size bytes at off from r out of, or -1
+func copied_by(r: Ref, off: i64, size: i64, b: i64, k: i64, round: i64) -> i64:
+    copying.crossed.len = 0
+    append(copying.crossed, Stretch{b, 0, k})
+    found := -1
+    seen := 0
+    n := 0
+    while n < copying.crossed.len:
+        s := copying.crossed[n]
+        j := s.to - 1
+        while j >= 0 and not changes(s.block, j, r, off, size):
+            j -= 1
+        seen += s.to - j
+        if seen > SCANNED:
+            return -1
+        if j >= 0:
+            i := fn.blocks[s.block].ins[j]
+            if i.op != Oblit or found >= 0 and found != at(s.block, j) or (fn.temps[i.arg[1]].alias.type and 1) == 0:
+                return -1
+            into := 0
+            _ = alias(r, off, size, i.arg[1], 1, ptr(into))
+            if into < 0 or into + size > access_of(s.block, j).sizes[0]:
+                return -1
+            found = at(s.block, j)
+            copying.crossed[n].from = j + 2
+        elif fn.blocks[s.block].preds.len == 0:
+            return -1
+        for p in fn.blocks[s.block].preds[:fn.blocks[s.block].preds.len * i64(j < 0)]:
+            if fn.blocks[p].visit != round:
+                fn.blocks[p].visit = round
+                append(copying.crossed, Stretch{p, 0, fn.blocks[p].ins.len})
+        n += 1
+    return found
+
+# r, which points into a slot, moved to what is at the same distance from base
+func moved(r: Ref, base: Ref, shift: i64, l: Site) -> Ref:
+    a := fn.temps[r].alias
+    i := instr_at(fn.temps[r].def).*
+    if (a.type and 1) == 0:
+        if i.op == Ocopy:
+            return moved(i.arg[0], base, shift, l)
+        side := i64(ref_kind(i.arg[1]) == RefTemp and copying.slot_of[i.arg[1]] != EMPTY)
+        return insert_instr(Int64, Oadd, moved(i.arg[side], base, shift, l), i.arg[1 - side], l)
+    if a.offset + shift == 0:
+        return base
+    if ref_kind(base) == RefConstant:
+        c := fn.constants[ref_value(base)]
+        c.bits += a.offset + shift
+        return intern(c)
+    return insert_instr(Int64, Oadd, base, intern(a.offset + shift), l)
+
+func is_read(t: i64) -> bool:
+    for u in fn.temps[t].uses[:fn.temps[t].used]:
+        if u.type == ByExit:
+            return true
+        i := instr_at(u.at).*
+        a := access_of(u.at >> 32, u.at and 0xffff_ffff)
+        if a.count > 0 and not a.writes[0] and a.refs[0] == u32(t) or (i.op == Oadd or i.op == Ocopy) and is_read(i64(i.to)):
+            return true
+    return false
+
+func drop_writes(t: i64):
+    for u in fn.temps[t].uses[:fn.temps[t].used]:
+        i := instr_at(u.at)
+        if i.op == Oadd or i.op == Ocopy:
+            drop_writes(i64(i.to))
+        elif i.op == Oblit:
+            instr_at(u.at + 1).* = Instr{op = Onop}
+        if i.op != Oadd and i.op != Ocopy:
+            i.* = Instr{op = Onop}
+
+func skip_copies():
+    copying.slot_of.len = 0
+    copying.filled.len = 0
+    for t in 0..fn.temp_count:
+        append(copying.slot_of, EMPTY)
+        append(copying.filled, false)
+    for i in fn.blocks[fn.start].ins:
+        if is_alloc(i.op) and not confined(i64(i.to), i.to):
+            _ = confined(i64(i.to), EMPTY)
+    for n in 0..fn.ordered:
+        fn.blocks[fn.order[n]].visit = 0
+        for i in fn.blocks[fn.order[n]].ins:
+            if i.op == Oblit and ref_kind(i.arg[1]) == RefTemp and copying.slot_of[i.arg[1]] != EMPTY:
+                copying.filled[copying.slot_of[i.arg[1]]] = true
+    fn.inserts.len = 0
+    fn.insert_count = 0
+    round := 0
+    changed := false
+    for n in 0..fn.ordered:
+        b := fn.order[n]
+        for k in 0..=fn.blocks[b].ins.len:
+            a: Access
+            if k < fn.blocks[b].ins.len:
+                a = access_of(b, k)
+            elif fn.blocks[b].exit.type == Jreturnaggregate:
+                a = Access{1, [fn.blocks[b].exit.arg, EMPTY], [asm.layouts[fn.ret_layout].size, 0], [false, false]}
+            r := a.refs[0]
+            if a.count == 0 or a.writes[0] or ref_kind(r) != RefTemp or copying.slot_of[r] == EMPTY or not copying.filled[copying.slot_of[r]]:
+                continue
+            slot := copying.slot_of[r]
+            first := fn.temps[r].alias.offset
+            size := abs(a.sizes[0])
+            if (fn.temps[r].alias.type and 1) == 0: # it can read any of the slot
+                first = 0
+                size = fn.constants[ref_value(instr_at(fn.temps[slot].def).arg[0])].bits
+            base := slot
+            shift := 0
+            while true:
+                round += 1
+                from := copied_by(base, first + shift, size, b, k, round) if ref_kind(base) == RefTemp and copying.slot_of[base] != EMPTY and copying.filled[copying.slot_of[base]] else -1
+                if from < 0:
+                    break
+                i := instr_at(from).*
+                off := 0
+                _ = alias(base, first + shift, size, i.arg[1], 1, ptr(off))
+                stale := changes(from >> 32, from and 0xffff_ffff, i.arg[0], off, size)
+                if k < fn.blocks[b].ins.len and fn.blocks[b].ins[k].op == Oblit: # it writes some of what it has yet to read, when its sides overlap
+                    stale = stale or changes(b, k, i.arg[0], off, size)
+                for s in copying.crossed:
+                    for j in s.from..s.to:
+                        stale = stale or changes(s.block, j, i.arg[0], off, size)
+                if stale:
+                    break
+                base = i.arg[0]
+                shift = off - first
+            if base == slot:
+                continue
+            changed = true
+            place := k
+            while place > 0 and k < fn.blocks[b].ins.len and is_arg(fn.blocks[b].ins[k].op) and is_arg(fn.blocks[b].ins[place - 1].op):
+                place -= 1
+            to := moved(r, base, shift, Site{place, b})
+            for t in copying.slot_of.len..fn.temp_count:
+                append(copying.slot_of, copying.slot_of[base] if ref_kind(base) == RefTemp else EMPTY)
+                append(copying.filled, false)
+                alias_of(ptr(fn.temps[t].alias), base)
+                fn.temps[t].alias.offset += first + shift
+                if (fn.temps[r].alias.type and 1) == 0:
+                    fn.temps[t].alias = Region{type = Anywhere, base = i32(t)}
+            if k == fn.blocks[b].ins.len:
+                fn.blocks[b].exit.arg = to
+            else:
+                fn.blocks[b].ins[k].arg[i64(fn.blocks[b].ins[k].op == Oargaggregate)] = to
+    if changed:
+        place_inserts()
+        fill_uses()
+    dropped := true
+    while dropped: # a slot that is only written, and then those that were only copied to it
+        dropped = false
+        for i in fn.blocks[fn.start].ins:
+            if is_alloc(i.op) and copying.slot_of[i.to] == i.to and not is_read(i64(i.to)):
+                drop_writes(i64(i.to))
+                copying.slot_of[i.to] = EMPTY
+                dropped = true
+                changed = true
+    if not changed:
+        return
+    fill_uses()
+    for n in reverse 0..fn.ordered: # an address that nothing uses now would keep its slot whole
+        for i in reverse ptr(fn.blocks[fn.order[n]].ins):
+            if i.op == Ocall and fn.temps[i.to].result_slot != EMPTY:
+                fn.temps[fn.temps[i.to].result_slot].used += 1
+            if (i.op == Oadd or i.op == Ocopy or is_alloc(i.op)) and fn.temps[i.to].used == 0:
+                for r in i.arg:
+                    if ref_kind(r) == RefTemp:
+                        fn.temps[r].used -= 1
+                i = Instr{op = Onop}
+    fill_uses()
+    fill_aliases()
 
 type Extension:
     zero: bool
@@ -1744,10 +2114,16 @@ func zero_after_branch(bif: i64, s0: i64, snon0: i64, r: Ref, cls: i64):
             if fn.phis[u.at].to != EMPTY:
                 k = i64(fn.phis[u.at].cls)
         case ByExit:
-            k = Int32
+            j := fn.blocks[fn.order[u.block]].exit.type
+            k = Int64 if j == Jreturni64 or j == Jreturnaggregate else Int32
         # an i64 temp can be compared as an i32, the use must not read its high bits
         if (k == Unknown or k == cls) and only_through(bif, s0, snon0, fn.order[u.block]):
             replace_use(u, r, ZERO)
+
+func copied_from(r: Ref) -> Ref:
+    while ref_kind(r) == RefTemp and fn.temps[r].def != 0 and instr_at(fn.temps[r].def).op == Ocopy:
+        r = instr_at(fn.temps[r].def).arg[0]
+    return r
 
 # move_code fixes the ssa it breaks
 func number_values():
@@ -1820,7 +2196,15 @@ func number_values():
                 while p1 != p and r == EMPTY:
                     same := fn.phis[p1].cls == ph.cls
                     for j in 0..fn.phis[p1].arg.len:
-                        same = same and fn.phis[p1].arg[j] == phi_arg(p, fn.phis[p1].blocks[j])
+                        a1 := copied_from(fn.phis[p1].arg[j])
+                        a2 := copied_from(phi_arg(p, fn.phis[p1].blocks[j]))
+                        # two that start alike and take the same step are one
+                        if a1 != a2 and ref_kind(a1) == RefTemp and ref_kind(a2) == RefTemp and fn.temps[a1].def != 0 and fn.temps[a2].def != 0:
+                            i1 := instr_at(fn.temps[a1].def).*
+                            i2 := instr_at(fn.temps[a2].def).*
+                            same = same and i1.op == Oadd and i2.op == Oadd and i1.cls == i2.cls and copied_from(i1.arg[0]) == fn.phis[p1].to and copied_from(i2.arg[0]) == ph.to and i1.arg[1] == i2.arg[1]
+                        else:
+                            same = same and a1 == a2
                     if same:
                         r = fn.phis[p1].to
                     p1 = fn.phis[p1].next
@@ -1926,7 +2310,7 @@ func number_values():
                     if i1.cls == Int32 or i1.cls == Int64:
                         folded = fold_int(ptr(c), i64(i1.op), i1.cls == Int64, cl, cr)
                     elif cl.type != Numeric or cr.type != Numeric:
-                        panic("invalid address operand for '" + o.name + "' in " + fn.name)
+                        panic("invalid address operand for " + o.name + " in " + fn.name)
                     elif i1.cls == Float64:
                         ld := cl.bits as f64
                         rd := cr.bits as f64
@@ -2376,6 +2760,26 @@ func is_power_of_2(v: u64) -> bool:
 
 # a division by a power of 2 becomes shifts; with flatten a blit becomes loads and stores, and a jump table loads the
 # address that its entry gives, which wasm leaves to memory.copy and br_table
+# a copy of many bytes is a call of memcpy, or of memmove when its two sides overlap
+func call_copies():
+    b := fn.start
+    while b != 0:
+        k := fn.blocks[b].ins.len
+        while k > 0:
+            k -= 1
+            i := fn.blocks[b].ins[k]
+            size := ref_signed(i.arg[0]) if i.op == Oblitsize else 0
+            if abs(size) <= INLINED:
+                continue
+            fn.leaf = false
+            sides := fn.blocks[b].ins[k - 1].arg
+            copier := intern(Immediate{type = Addressed, symbol = i32(intern("memcpy" if size > 0 else "memmove"))})
+            fn.blocks[b].ins[k - 1] = Instr{op = Oarg, cls = Int64, arg = [sides[1], EMPTY]}
+            fn.blocks[b].ins[k] = Instr{op = Oarg, cls = Int64, arg = [sides[0], EMPTY]}
+            insert(fn.blocks[b].ins, k + 1, Instr{op = Oarg, cls = Int64, arg = [intern(abs(size)), EMPTY]})
+            insert(fn.blocks[b].ins, k + 2, Instr{op = Ocall, cls = Int64, to = new_temp(Int64), arg = [copier, EMPTY]})
+        b = fn.blocks[b].next
+
 func simplify(flatten: bool):
     b := fn.start
     while b != 0:

@@ -1,0 +1,1440 @@
+module image
+
+type Image:
+    width: i32
+    height: i32
+    pixels: &list[u8] # 8-bit RGBA, rows from top to bottom (the image owns it)
+
+type Animation:
+    width: i32
+    height: i32
+    pixels: &list[u8] # of every frame, one after another (the animation owns both lists)
+    seconds: &list[f64] # that each frame shows
+
+type error ImageError:
+    reason: &strview
+
+operator +=(s: *&str, e: ImageError):
+    s.* += e.reason
+
+func free(picture: Image):
+    free(picture.pixels)
+
+func free(a: Animation):
+    free(a.pixels)
+    free(a.seconds)
+
+func frame_pixels(a: Animation, frame: i64) -> &listview[u8]:
+    size := i64(a.width) * a.height * 4
+    return a.pixels[frame * size:(frame + 1) * size]
+
+# ---------- png ----------
+
+priv type Pass:
+    x: i64
+    y: i64
+    dx: i64
+    dy: i64
+
+priv type Bits:
+    data: &bytesview = []
+    at: i64
+    buffer: u64
+    count: i64
+
+priv type Code:
+    fast: array[u16, 512] # by the next 9 bits: size << 9 or symbol, or 0 for a longer code
+    counts: array[u16, 16]
+    symbols: array[u16, 288]
+
+priv PNG_SIGNATURE = "\x89PNG\r\n\x1a\n"
+priv PASSES: array[Pass, 8] = [{0, 0, 1, 1}, {0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}] # the whole image, then the seven of Adam7
+priv CHANNELS: array[i64, 7] = [1, 0, 3, 1, 2, 0, 4]
+priv SIZE_CODE_ORDER: array[i64, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+priv LENGTHS: array[u32, 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv LENGTH_BITS: array[i64, 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv DISTANCES: array[u32, 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv DISTANCE_BITS: array[i64, 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv PNG_DAMAGED = "cannot read png; compressed image data is damaged"
+priv PNG_TRUNCATED = "cannot read png; compressed image data ends early"
+priv PNG_OVERFLOWING = "cannot read png; image data has more bytes than the image needs"
+
+func decode_png(data: &bytesview) -> Image|ImageError:
+    if not starts_with(view(data), PNG_SIGNATURE):
+        return ImageError{"cannot read png; the file does not start with the png signature"}
+    zlib: &bytes = heap([])
+    defer free(zlib)
+    width := 0
+    height := 0
+    depth := 0
+    color := 0
+    interlaced := false
+    palette: array[u8, 1024]
+    colors := 0
+    key: array[u16, 3]
+    keyed := false
+    at := PNG_SIGNATURE.len
+    while true:
+        if at + 12 > data.len:
+            return ImageError{"cannot read png; the file ends before chunk IEND"}
+        size := big(data, at, 4)
+        name := view(data[at + 4:at + 8])
+        if size > data.len - at - 12:
+            return ImageError{"cannot read png; the file ends inside chunk " + name}
+        body := data[at + 8:at + 8 + size]
+        if crc(data[at + 4:at + 8 + size]) != big(data, at + 8 + size, 4):
+            return ImageError{"cannot read png; chunk " + name + " does not match its crc"}
+        at += 12 + size
+        if (width == 0) != (name == "IHDR"):
+            return ImageError{"cannot read png; chunk IHDR must appear first and only once"}
+        switch name:
+        case "IHDR":
+            if size != 13:
+                return ImageError{"cannot read png; chunk IHDR must be 13 bytes"}
+            width = big(body, 0, 4)
+            height = big(body, 4, 4)
+            depth = i64(body[8])
+            color = i64(body[9])
+            if width == 0 or height == 0 or width > 0x7fff_ffff or height > 0x7fff_ffff:
+                return ImageError{"cannot read png; width and height must be between 1 and 2^31 - 1"}
+            small := depth == 1 or depth == 2 or depth == 4
+            if color > 6 or CHANNELS[color] == 0 or not (depth == 8 or depth == 16 and color != 3 or small and (color == 0 or color == 3)):
+                return ImageError{"cannot read png; color type " + color + " with bit depth " + depth + " is not allowed"}
+            if body[10] != 0 or body[11] != 0 or body[12] > 1:
+                return ImageError{"cannot read png; compression and filter methods must be 0, and interlace method must be 0 or 1"}
+            interlaced = body[12] == 1
+        case "PLTE":
+            colors = size / 3
+            if size % 3 != 0 or colors == 0 or colors > 256:
+                return ImageError{"cannot read png; chunk PLTE must hold 1 to 256 3-byte colors"}
+            for k in 0..colors:
+                for c in 0..3:
+                    palette[4 * k + c] = u8(body[3 * k + c])
+                palette[4 * k + 3] = 255
+        case "tRNS":
+            if color == 3 and size <= colors:
+                for k in 0..size:
+                    palette[4 * k + 3] = u8(body[k])
+            elif color == 0 and size == 2 or color == 2 and size == 6:
+                for c in 0..3:
+                    from := 2 * c if color == 2 else 0
+                    key[c] = u16(body[from]) << 8 or body[from + 1]
+                keyed = true
+            else:
+                return ImageError{"cannot read png; chunk tRNS does not match color type " + color + " or appears before PLTE"}
+        case "IDAT":
+            append(zlib, body)
+        case "IEND":
+            break
+        case:
+            if (name[0] and 0x20) == 0:
+                return ImageError{"cannot read png; critical chunk " + name + " is unknown"}
+    if color == 3 and colors == 0:
+        return ImageError{"cannot read png; color type 3 requires chunk PLTE"}
+    passes := PASSES[1:] if interlaced else PASSES[:1]
+    channels := CHANNELS[color]
+    pixel_bits := channels * depth
+    pixel_bytes := (pixel_bits + 7) / 8
+    size := 0
+    for p in passes:
+        columns := (width - p.x + p.dx - 1) / p.dx
+        rows := (height - p.y + p.dy - 1) / p.dy
+        stride := (columns * pixel_bits + 7) / 8
+        if columns == 0:
+            continue
+        if rows > (zlib.len * 1032 - size) / (stride + 1): # deflate grows data at most 1032 times
+            return ImageError{"cannot read png; image data is too short for a " + width + "x" + height + " image"}
+        size += rows * (stride + 1)
+    if zlib.len < 2 or (zlib[0] and 15) != 8 or zlib[0] >> 4 > 7 or (u32(zlib[0]) << 8 or zlib[1]) % 31 != 0 or (zlib[1] and 0x20) != 0:
+        return ImageError{"cannot read png; zlib header is damaged or unsupported"}
+    raw: &bytes = heap([])
+    defer free(raw)
+    reserve(raw, size)
+    stream := Bits{data = zlib[2:]}
+    litlen: Code
+    distances: Code
+    final := false
+    while not final:
+        final = take(stream, 1) == 1
+        kind := take(stream, 2)
+        if kind == 0:
+            _ = take(stream, stream.count % 8)
+            length := take(stream, 16)
+            if length != (take(stream, 16) xor 0xffff):
+                return ImageError{PNG_DAMAGED}
+            from := stream.at - stream.count / 8
+            if from + length > stream.data.len:
+                return ImageError{PNG_TRUNCATED}
+            if raw.len + length > size:
+                return ImageError{PNG_OVERFLOWING}
+            append(raw, stream.data[from:from + length])
+            stream = Bits{data = stream.data, at = from + length}
+            continue
+        if kind == 3:
+            return ImageError{PNG_DAMAGED}
+        sizes: array[u8, 320]
+        litlen_codes := 288
+        distance_codes := 32
+        if kind == 1:
+            for s in 0..320:
+                sizes[s] = 8
+            for s in 144..256:
+                sizes[s] = 9
+            for s in 256..280:
+                sizes[s] = 7
+            for s in 288..320:
+                sizes[s] = 5
+        else:
+            litlen_codes = take(stream, 5) + 257
+            distance_codes = take(stream, 5) + 1
+            for k in 0..take(stream, 4) + 4:
+                sizes[SIZE_CODE_ORDER[k]] = u8(take(stream, 3))
+            try build(litlen, sizes[0:19])
+            n := 0
+            while n < litlen_codes + distance_codes:
+                symbol := decode(litlen, stream) ifnull return ImageError{PNG_DAMAGED}
+                value := u8(symbol)
+                repeat: u32 = 1
+                switch symbol:
+                case 16:
+                    if n == 0:
+                        return ImageError{PNG_DAMAGED}
+                    value = sizes[n - 1]
+                    repeat = 3 + take(stream, 2)
+                case 17:
+                    value = 0
+                    repeat = 3 + take(stream, 3)
+                case 18:
+                    value = 0
+                    repeat = 11 + take(stream, 7)
+                if n + repeat > litlen_codes + distance_codes:
+                    return ImageError{PNG_DAMAGED}
+                for k in 0..repeat:
+                    sizes[n] = value
+                    n += 1
+        try build(litlen, sizes[0:litlen_codes])
+        try build(distances, sizes[litlen_codes:litlen_codes + distance_codes])
+        while true:
+            symbol := decode(litlen, stream) ifnull return ImageError{PNG_DAMAGED}
+            if symbol < 256:
+                if raw.len == size:
+                    return ImageError{PNG_OVERFLOWING}
+                append(raw, byte(symbol))
+                continue
+            if symbol == 256:
+                break
+            k := symbol - 257
+            if k >= 29:
+                return ImageError{PNG_DAMAGED}
+            length := LENGTHS[k] + take(stream, LENGTH_BITS[k])
+            d := decode(distances, stream) ifnull return ImageError{PNG_DAMAGED}
+            if d >= 30:
+                return ImageError{PNG_DAMAGED}
+            distance := DISTANCES[d] + take(stream, DISTANCE_BITS[d])
+            if distance > raw.len:
+                return ImageError{PNG_DAMAGED}
+            if raw.len + length > size:
+                return ImageError{PNG_OVERFLOWING}
+            for n in 0..length:
+                append(raw, raw[raw.len - distance])
+    _ = take(stream, stream.count % 8)
+    check: u32 = 0
+    for k in 0..4:
+        check = check << 8 or take(stream, 8)
+    if stream.at * 8 - stream.count > stream.data.len * 8:
+        return ImageError{PNG_TRUNCATED}
+    if raw.len < size:
+        return ImageError{"cannot read png; image data has fewer bytes than the image needs"}
+    if adler(raw) != check:
+        return ImageError{"cannot read png; image data does not match its adler-32 checksum"}
+    pixels: &list[u8] = heap([])
+    reserve(pixels, width * height * 4)
+    pixels.len = width * height * 4
+    largest := u16((1 << depth) - 1)
+    scale := 255 / largest
+    start := 0
+    for p in passes:
+        columns := (width - p.x + p.dx - 1) / p.dx
+        rows := (height - p.y + p.dy - 1) / p.dy
+        stride := (columns * pixel_bits + 7) / 8
+        if columns == 0:
+            continue
+        for y in 0..rows:
+            filter := raw[start]
+            if filter > 4:
+                free(pixels)
+                return ImageError{"cannot read png; row filter type is " + filter + ", must be 0 to 4"}
+            row := raw[start + 1:start + 1 + stride]
+            prior: &bytesview = []
+            if y > 0:
+                prior = raw[start - stride:start]
+            for i in 0..stride:
+                row[i] += predict(filter, row, prior, i, pixel_bytes)
+            for x in 0..columns:
+                to := ((p.y + y * p.dy) * width + p.x + x * p.dx) * 4
+                samples: array[u16, 4]
+                for c in 0..channels:
+                    n := x * channels + c
+                    if depth == 16:
+                        samples[c] = u16(row[2 * n]) << 8 or row[2 * n + 1]
+                    else:
+                        samples[c] = row[n * depth / 8] >> (8 - depth - n * depth % 8) and largest
+                if color == 3:
+                    if samples[0] >= colors:
+                        free(pixels)
+                        return ImageError{"cannot read png; palette index " + samples[0] + " is out of range for " + colors + " colors"}
+                    for c in 0..4:
+                        pixels[to + c] = palette[4 * samples[0] + c]
+                    continue
+                rgba: array[u16, 4] = [samples[0], samples[0], samples[0], samples[channels - 1]]
+                if (color and 2) != 0:
+                    rgba[1] = samples[1]
+                    rgba[2] = samples[2]
+                if (color and 4) == 0:
+                    rgba[3] = largest
+                    if keyed and rgba[0] == key[0] and rgba[1] == key[1] and rgba[2] == key[2]:
+                        rgba[3] = 0
+                for c in 0..4:
+                    pixels[to + c] = u8(rgba[c] >> 8) if depth == 16 else u8(rgba[c] * scale)
+            start += stride + 1
+    return Image{i32(width), i32(height), pixels}
+
+func encode_png(picture: Image) -> &bytes:
+    width := i64(picture.width)
+    height := i64(picture.height)
+    stride := width * 4
+    if width < 1 or height < 1:
+        panic("cannot encode a " + width + "x" + height + " png; width and height must be at least 1")
+    if picture.pixels.len != height * stride:
+        panic("cannot encode png; a " + width + "x" + height + " image needs " + height * stride + " bytes of pixels, not " + picture.pixels.len)
+    raw: &bytes = heap([])
+    defer free(raw)
+    reserve(raw, height * (stride + 1))
+    for y in 0..height:
+        row := picture.pixels[y * stride:(y + 1) * stride]
+        prior: &listview[u8] = []
+        if y > 0:
+            prior = picture.pixels[(y - 1) * stride:y * stride]
+        best: byte = 0
+        least := 0
+        for filter in byte(0)..5:
+            cost := 0
+            for i in 0..stride:
+                cost += abs(i64(i8(row[i] - predict(filter, row, prior, i, 4))))
+            if filter == 0 or cost < least:
+                best = filter
+                least = cost
+        append(raw, best)
+        for i in 0..stride:
+            append(raw, byte(row[i] - predict(best, row, prior, i, 4)))
+    out: &bytes = heap([])
+    append(out, PNG_SIGNATURE)
+    start := out.len
+    append(out, "\0\0\0\0IHDR")
+    add_u32(out, u32(width))
+    add_u32(out, u32(height))
+    append(out, "\x08\x06\0\0\0")
+    seal(out, start)
+    start = out.len
+    append(out, "\0\0\0\0IDAT\x78\x01") # and the zlib header of deflate with a 32 KiB window
+    stream: Bits
+    put(out, stream, 3, 3) # the last block, with fixed codes
+    seen: &list[i64] = heap([]) # by a hash of 3 bytes: 1 + where they were last, or 0
+    defer free(seen)
+    for k in 0..32768:
+        append(seen, 0)
+    at := 0
+    while at < raw.len:
+        length := 0
+        distance := 0
+        if at + 3 <= raw.len:
+            hash := ((u32(raw[at]) << 16 or u32(raw[at + 1]) << 8 or raw[at + 2]) * 0x9e37_79b1) >> 17
+            before := seen[hash] - 1
+            seen[hash] = at + 1
+            if before >= 0 and at - before <= 32768:
+                while length < 258 and at + length < raw.len and raw[before + length] == raw[at + length]:
+                    length += 1
+                distance = at - before
+        if length < 3:
+            put_fixed(out, stream, u32(raw[at]))
+            at += 1
+            continue
+        k := 28
+        while LENGTHS[k] > length:
+            k -= 1
+        put_fixed(out, stream, u32(257 + k))
+        put(out, stream, u32(length) - LENGTHS[k], LENGTH_BITS[k])
+        k = 29
+        while DISTANCES[k] > distance:
+            k -= 1
+        put(out, stream, reversed(u32(k), 5), 5)
+        put(out, stream, u32(distance) - DISTANCES[k], DISTANCE_BITS[k])
+        at += length
+    put_fixed(out, stream, 256)
+    if stream.count > 0:
+        append(out, byte(stream.buffer))
+    add_u32(out, adler(raw))
+    seal(out, start)
+    start = out.len
+    append(out, "\0\0\0\0IEND")
+    seal(out, start)
+    return out
+
+priv inline func predict(filter: byte, row: &listview[$T], prior: &listview[$T], i: i64, pixel_bytes: i64) -> $T:
+    left: $T = 0
+    up: $T = 0
+    corner: $T = 0
+    if i >= pixel_bytes:
+        left = row[i - pixel_bytes]
+    if prior.len > 0:
+        up = prior[i]
+        if i >= pixel_bytes:
+            corner = prior[i - pixel_bytes]
+    switch filter:
+    case 1:
+        return left
+    case 2:
+        return up
+    case 3:
+        return $T((u16(left) + up) / 2)
+    case 4:
+        guess := i16(left) + up - corner
+        to_left := abs(guess - left)
+        to_up := abs(guess - up)
+        to_corner := abs(guess - corner)
+        if to_left <= to_up and to_left <= to_corner:
+            return left
+        if to_up <= to_corner:
+            return up
+        return corner
+    return 0
+
+# past the end of the data it reads zeros, and the decoder checks how far it went
+priv inline func fill(stream: *Bits):
+    while stream.count <= 56:
+        if stream.at < stream.data.len:
+            stream.buffer = stream.buffer or u64(stream.data[stream.at]) << stream.count
+        stream.at += 1
+        stream.count += 8
+
+priv inline func take(stream: *Bits, size: i64) -> u32:
+    fill(stream)
+    value := u32(stream.buffer and (u64(1) << size) - 1)
+    stream.buffer = stream.buffer >> size
+    stream.count -= size
+    return value
+
+priv func put(out: *&bytes, stream: *Bits, value: u32, size: i64):
+    stream.buffer = stream.buffer or u64(value) << stream.count
+    stream.count += size
+    while stream.count >= 8:
+        append(out, byte(stream.buffer))
+        stream.buffer = stream.buffer >> 8
+        stream.count -= 8
+
+priv func put_fixed(out: *&bytes, stream: *Bits, symbol: u32):
+    if symbol < 144:
+        put(out, stream, reversed(0x30 + symbol, 8), 8)
+    elif symbol < 256:
+        put(out, stream, reversed(0x190 + symbol - 144, 9), 9)
+    elif symbol < 280:
+        put(out, stream, reversed(symbol - 256, 7), 7)
+    else:
+        put(out, stream, reversed(0xc0 + symbol - 280, 8), 8)
+
+priv func reversed(word: u32, size: i64) -> u32:
+    out: u32 = 0
+    for k in 0..size:
+        out = out << 1 or (word >> k) and 1
+    return out
+
+priv func build(code: *Code, sizes: &listview[u8]) -> ImageError?:
+    code.* = Code{}
+    for n in sizes:
+        code.counts[n] += 1
+    left := 1
+    for size in 1..16:
+        left = left * 2 - code.counts[size]
+        if left < 0:
+            return ImageError{PNG_DAMAGED}
+    starts: array[u16, 16]
+    for size in 1..15:
+        starts[size + 1] = starts[size] + code.counts[size]
+    for symbol, n in sizes:
+        if n > 0:
+            code.symbols[starts[n]] = u16(symbol)
+            starts[n] += 1
+    word: u32 = 0
+    index := 0
+    for size in 1..10:
+        for k in 0..code.counts[size]:
+            entry := u16(size << 9) or code.symbols[index]
+            slot := reversed(word, size)
+            while slot < 512:
+                code.fast[slot] = entry
+                slot += u32(1) << size
+            word += 1
+            index += 1
+        word = word << 1
+    return null
+
+priv inline func decode(code: *Code, stream: *Bits) -> u16|null:
+    fill(stream)
+    entry := code.fast[stream.buffer and 511]
+    if entry != 0:
+        stream.buffer = stream.buffer >> (entry >> 9)
+        stream.count -= entry >> 9
+        return entry and 511
+    word := 0
+    first := 0
+    index := 0
+    for size in 1..16:
+        word = word or i64(stream.buffer >> (size - 1)) and 1
+        count := i64(code.counts[size])
+        if word < first + count:
+            stream.buffer = stream.buffer >> size
+            stream.count -= size
+            return code.symbols[index + word - first]
+        index += count
+        first = (first + count) << 1
+        word = word << 1
+    return null
+
+priv func crc(bytes: &bytesview) -> u32:
+    table: array[u32, 256]
+    for n in 0..256:
+        entry := u32(n)
+        for k in 0..8:
+            entry = (entry >> 1) xor 0xedb8_8320 if (entry and 1) != 0 else entry >> 1
+        table[n] = entry
+    c: u32 = 0xffff_ffff
+    for x in bytes:
+        c = table[(c xor x) and 255] xor c >> 8
+    return c xor 0xffff_ffff
+
+priv func adler(bytes: &bytesview) -> u32:
+    low: u32 = 1
+    high: u32 = 0
+    for block in 0..(bytes.len + 5551) / 5552: # 5552 bytes cannot overflow the sums
+        for x in bytes[block * 5552:min(block * 5552 + 5552, bytes.len)]:
+            low += x
+            high += low
+        low %= 65521
+        high %= 65521
+    return high << 16 or low
+
+priv func add_u32(out: *&bytes, value: u32):
+    for k in 0..4:
+        append(out, byte(value >> (24 - 8 * k)))
+
+priv func seal(out: *&bytes, start: i64):
+    size := u32(out.len - start - 8)
+    for k in 0..4:
+        out[start + k] = byte(size >> (24 - 8 * k))
+    add_u32(out, crc(out[start + 4:]))
+
+# ---------- jpg ----------
+
+priv type Component:
+    id: byte
+    h: i64 # its blocks in each group of the image, across and down
+    v: i64
+    table: i64
+    width: i64 # in samples
+    height: i64
+    stride: i64 # its width, up to the end of the last group
+    plane: &list[u8] = heap([])
+    coefs: &list[i16] = heap([]) # of every block, in a progressive image
+    quant: array[i32, 64]
+    sent: array[i64, 64] # by coefficient: 0 before its first scan, then 1 + the bits left for other scans
+    dc: i64 # the codes of the scan
+    ac: i64
+    last: i32 # the dc of the block before
+    near: &listview[u8] = [] # the samples of a row of pixels
+    far: &listview[u8] = [] # the ones of the next row, when it blends two
+    near_line: &list[u8] = heap([])
+    far_line: &list[u8] = heap([])
+    wide: bool # a sample covers two pixels across
+    tall: bool # and down
+    round: simd[i32, 4]
+
+priv type Huffman:
+    fast: array[u16, 512] # by the next 9 bits: size << 8 or symbol, or 0 for a longer code
+    ends: array[u64, 17] # by size: the end of its codes, as 16 bits
+    moves: array[i64, 17] # by size: from a code to the index of its symbol
+    symbols: array[u8, 256]
+
+priv type Scan:
+    data: &bytesview = []
+    at: i64
+    buffer: u64 # the next bits, from the top
+    count: i64
+
+priv type Block:
+    rows: array[simd[i32, 8], 8]
+    cells: array[i32, 64] @rows
+
+priv SOF0 = 0xc0
+priv SOF1 = 0xc1
+priv SOF2 = 0xc2
+priv DHT = 0xc4
+priv RST0 = 0xd0
+priv SOI = 0xd8
+priv EOI = 0xd9
+priv SOS = 0xda
+priv DQT = 0xdb
+priv DRI = 0xdd
+priv APP0 = 0xe0
+priv APP14 = 0xee
+priv ZIGZAG: array[u8, 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+priv EACH: simd[u32, 4] = [0x100_0000, 0x1_0000, 0x100, 1] # a product takes one of 4 bytes to the top of a lane
+priv MIDDLE: simd[u32, 4] = [0x1_0000, 0x1_0000, 0x100, 0x100] # of 4 samples, the nearest to each of 4 pixels
+priv SIDE: simd[u32, 4] = [0x100_0000, 0x100, 0x1_0000, 1] # and the second nearest
+priv JPG_DAMAGED = "cannot read jpg; compressed image data is damaged"
+
+func decode_jpg(data: &bytesview) -> Image|ImageError:
+    if not starts_with(view(data), "\xff\xd8"):
+        return ImageError{"cannot read jpg; the file does not start with the jpg signature"}
+    width := 0
+    height := 0
+    h := 0
+    v := 0
+    progressive := false
+    parts: &list[Component] = heap([])
+    defer free(parts)
+    defer for p in parts:
+        free(p.plane)
+        free(p.coefs)
+        free(p.near_line)
+        free(p.far_line)
+    quants: array[array[i32, 64], 4]
+    codes: array[Huffman, 8] # 4 for dc, then 4 for ac
+    interval := 0 # from a restart to the next, or 0
+    visits := 0 # to a block, or to a group of them, in all the scans
+    jfif := false
+    transform := -1 # of segment Adobe, when the file has it
+    at := 2
+    while true:
+        at = next_marker(data, at)
+        if at == data.len:
+            return ImageError{"cannot read jpg; the file ends before marker EOI"}
+        marker := data[at + 1]
+        at += 2
+        if marker == EOI:
+            break
+        if marker >= RST0 and marker <= SOI or marker == 1: # no segment follows
+            continue
+        size := big(data, at, 2)
+        if size < 2 or at + size > data.len:
+            return ImageError{"cannot read jpg; the file ends inside segment " + hex(marker)}
+        body := data[at + 2:at + size]
+        at += size
+        switch marker:
+        case APP0:
+            jfif = jfif or starts_with(view(body), "JFIF\0")
+        case APP14:
+            if starts_with(view(body), "Adobe") and body.len >= 12:
+                transform = i64(body[11])
+        case DRI:
+            interval = big(body, 0, 2)
+        case DQT:
+            k := 0
+            while k < body.len:
+                wide := i64(body[k] >> 4) + 1
+                table := i64(body[k] and 15)
+                k += 1
+                if wide > 2 or table > 3 or k + 64 * wide > body.len:
+                    return ImageError{"cannot read jpg; segment DQT is damaged"}
+                for z in ZIGZAG:
+                    quants[table][z] = i32(big(body, k, wide))
+                    k += wide
+        case DHT:
+            k := 0
+            while k < body.len:
+                if k + 17 > body.len or (body[k] and 0xec) != 0:
+                    return ImageError{"cannot read jpg; segment DHT is damaged"}
+                code := ptr(codes[i64((body[k] >> 4) * 4 + (body[k] and 3))])
+                code.* = Huffman{}
+                counts := body[k + 1:k + 17]
+                k += 17
+                index := 0
+                word := 0
+                for length in 1..17:
+                    count := counts[length - 1]
+                    if k + count > body.len or index + count > 256 or word + count > 1 << length:
+                        return ImageError{"cannot read jpg; segment DHT is damaged"}
+                    code.moves[length] = index - word
+                    for n in 0..count:
+                        code.symbols[index] = u8(body[k])
+                        if length <= 9:
+                            for slot in (word << (9 - length))..((word + 1) << (9 - length)):
+                                code.fast[slot] = u16(length << 8) or body[k]
+                        index += 1
+                        word += 1
+                        k += 1
+                    code.ends[length] = u64(word) << (16 - length)
+                    word = word << 1
+        case SOF0, SOF1, SOF2:
+            if parts.len > 0:
+                return ImageError{"cannot read jpg; the file has more than one frame"}
+            progressive = marker == SOF2
+            height = big(body, 1, 2)
+            width = big(body, 3, 2)
+            count := big(body, 5, 1)
+            if body.len != 6 + 3 * count:
+                return ImageError{"cannot read jpg; segment SOF is damaged"}
+            if body[0] != 8:
+                return ImageError{"cannot read jpg; " + body[0] + "-bit samples are not supported, only 8-bit"}
+            if width == 0 or height == 0:
+                return ImageError{"cannot read jpg; width and height must be at least 1"}
+            if count != 1 and count != 3 and count != 4:
+                return ImageError{"cannot read jpg; " + count + " components are not supported, only 1, 3, or 4"}
+            for k in 0..count:
+                part := body[6 + 3 * k:9 + 3 * k]
+                p := Component{id = part[0], h = i64(part[1] >> 4), v = i64(part[1] and 15), table = i64(part[2])}
+                if p.h < 1 or p.h > 4 or p.v < 1 or p.v > 4 or p.table > 3:
+                    return ImageError{"cannot read jpg; segment SOF is damaged"}
+                h = max(h, p.h)
+                v = max(v, p.v)
+                append(parts, p)
+            blocks := 0
+            for p in parts:
+                p.width = (width * p.h + h - 1) / h
+                p.height = (height * p.v + v - 1) / v
+                blocks += (p.width + 7) / 8 * ((p.height + 7) / 8)
+            if blocks > 8 * data.len: # each one takes at least a bit
+                return ImageError{"cannot read jpg; image data is too short for a " + width + "x" + height + " image"}
+            for p in parts:
+                p.stride = (width + 8 * h - 1) / (8 * h) * p.h * 8
+                area := (height + 8 * v - 1) / (8 * v) * p.v * 8 * p.stride
+                p.plane = zeros(u8, area)
+                if progressive:
+                    p.coefs = zeros(i16, area)
+        case 0xc3, 0xc5..=0xc7, 0xc9..=0xcb, 0xcd..=0xcf:
+            return ImageError{"cannot read jpg; frame type SOF" + (marker - SOF0) + " is not supported, only SOF0, SOF1, and SOF2"}
+        case SOS:
+            count := big(body, 0, 1)
+            if count < 1 or count > parts.len or body.len != 4 + 2 * count:
+                return ImageError{"cannot read jpg; segment SOS is damaged"}
+            from := 0
+            to := 63
+            high: u8 = 0
+            low: u8 = 0
+            if progressive:
+                from = i64(body[1 + 2 * count])
+                to = i64(body[2 + 2 * count])
+                high = u8(body[3 + 2 * count] >> 4)
+                low = u8(body[3 + 2 * count] and 15)
+                if to > 63 or from > to or from == 0 and to > 0 or from > 0 and count > 1 or low > 13 or high > 0 and high != low + 1:
+                    return ImageError{"cannot read jpg; segment SOS is damaged"}
+            scanned: array[i64, 4]
+            for n in 0..count:
+                k := 0
+                while k < parts.len and parts[k].id != body[1 + 2 * n]:
+                    k += 1
+                if k == parts.len or (body[2 + 2 * n] and 0xcc) != 0:
+                    return ImageError{"cannot read jpg; segment SOS is damaged"}
+                scanned[n] = k
+                p := ptr(parts[k])
+                p.dc = i64(body[2 + 2 * n] >> 4)
+                p.ac = i64(4 + (body[2 + 2 * n] and 3))
+                p.last = 0
+                for c in from..=to:
+                    if p.sent[c] != (i64(high) + 1 if high > 0 else 0):
+                        return ImageError{"cannot read jpg; a scan repeats or skips earlier coefficients"}
+                    p.sent[c] = i64(low) + 1
+                if from == 0 and high == 0:
+                    p.quant = quants[p.table]
+                    if p.quant[0] == 0:
+                        return ImageError{"cannot read jpg; quantization table " + p.table + " is missing"}
+            first := ptr(parts[scanned[0]])
+            across := (first.width + 7) / 8
+            down := (first.height + 7) / 8
+            if count > 1:
+                across = first.stride / (8 * first.h)
+                down = first.plane.len / first.stride / (8 * first.v)
+            visits += across * down
+            if visits > 128 * data.len: # an image of one color comes to it with 16 scans, any other with far more
+                return ImageError{"cannot read jpg; the file has too many scans for its size"}
+            end := next_marker(data, at)
+            scan := Scan{data = data[at:end]}
+            run := 0 # blocks left without coefficients
+            groups := 0
+            restarts: u8 = 0
+            for y in 0..down:
+                for x in 0..across:
+                    if interval > 0 and groups == interval:
+                        if end == data.len or data[end + 1] != RST0 + restarts % 8:
+                            return ImageError{"cannot read jpg; a restart marker is missing or out of order"}
+                        at = end + 2
+                        end = next_marker(data, at)
+                        scan = Scan{data = data[at:end]}
+                        for n in 0..count:
+                            parts[scanned[n]].last = 0
+                        run = 0
+                        groups = 0
+                        restarts += 1
+                    groups += 1
+                    for n in 0..count:
+                        p := ptr(parts[scanned[n]])
+                        dc := ptr(codes[p.dc])
+                        ac := ptr(codes[p.ac])
+                        tall := p.v if count > 1 else 1
+                        wide := p.h if count > 1 else 1
+                        for b in 0..tall:
+                            for a in 0..wide:
+                                row := y * tall + b
+                                column := x * wide + a
+                                if not progressive:
+                                    block: Block
+                                    category := decode(dc, scan) ifnull return ImageError{JPG_DAMAGED}
+                                    p.last += take_signed(scan, category and 15)
+                                    block.cells[0] = p.last * p.quant[0]
+                                    k := 1
+                                    while k < 64:
+                                        symbol := decode(ac, scan) ifnull return ImageError{JPG_DAMAGED}
+                                        skipped := symbol >> 4
+                                        if (symbol and 15) == 0 and skipped < 15:
+                                            break
+                                        k += skipped
+                                        if k > 63:
+                                            return ImageError{JPG_DAMAGED}
+                                        z := ZIGZAG[k]
+                                        block.cells[z] = take_signed(scan, symbol and 15) * p.quant[z]
+                                        k += 1
+                                    inverse(block, p, row, column)
+                                    continue
+                                cells := block_of(p, row, column)
+                                bit := i16(1) << low
+                                if from == 0:
+                                    if high == 0:
+                                        category := decode(dc, scan) ifnull return ImageError{JPG_DAMAGED}
+                                        p.last += take_signed(scan, category and 15)
+                                        cells[0] = i16(p.last << low)
+                                    elif take(scan, 1) == 1:
+                                        cells[0] = cells[0] or bit
+                                    continue
+                                k := from
+                                while run == 0 and k <= to:
+                                    symbol := decode(ac, scan) ifnull return ImageError{JPG_DAMAGED}
+                                    skipped := symbol >> 4
+                                    category := symbol and 15
+                                    if category == 0 and skipped < 15:
+                                        run = (1 << skipped) + i64(take(scan, skipped))
+                                        break
+                                    if high == 0:
+                                        k += skipped
+                                        if k > to:
+                                            return ImageError{JPG_DAMAGED}
+                                        cells[ZIGZAG[k]] = i16(take_signed(scan, category) << low)
+                                        k += 1
+                                        continue
+                                    value: i16 = 0
+                                    if category > 0:
+                                        value = bit if take(scan, 1) == 1 else -bit
+                                    while k <= to:
+                                        cell := ptr(cells[ZIGZAG[k]])
+                                        k += 1
+                                        if cell.* != 0:
+                                            refine(cell, bit, scan)
+                                        elif skipped > 0:
+                                            skipped -= 1
+                                        else:
+                                            cell.* = value
+                                            break
+                                if run > 0:
+                                    run -= 1
+                                    if high > 0:
+                                        for z in k..=to:
+                                            cell := ptr(cells[ZIGZAG[z]])
+                                            if cell.* != 0:
+                                                refine(cell, bit, scan)
+                    if scan.at * 8 - scan.count > scan.data.len * 8:
+                        return ImageError{"cannot read jpg; compressed image data ends early"}
+            at = end
+    if parts.len == 0:
+        return ImageError{"cannot read jpg; the file has no frame"}
+    for p in parts:
+        if p.sent[0] == 0:
+            return ImageError{"cannot read jpg; a component has no scan"}
+        if progressive:
+            for row in 0..(p.height + 7) / 8:
+                for column in 0..(p.width + 7) / 8:
+                    block: Block
+                    for c, n in block_of(p, row, column):
+                        block.cells[c] = i32(n) * p.quant[c]
+                    inverse(block, p, row, column)
+    ycc := transform > 0 or parts.len == 3 and jfif
+    if parts.len == 3 and transform < 0 and not jfif:
+        ycc = parts[0].id != 'R' or parts[1].id != 'G' or parts[2].id != 'B'
+    picture := blank(width, height)
+    pixels := whole_pixels(picture.pixels)
+    for p in parts:
+        p.near_line = zeros(u8, width + 8)
+        p.far_line = zeros(u8, width + 8)
+    for y in 0..height:
+        for p in parts:
+            row := y * p.v / v
+            p.near = p.plane[row * p.stride:(row + 1) * p.stride]
+            if h > 2 * p.h or h % p.h > 0 or v > 2 * p.v or v % p.v > 0:
+                for x in 0..width:
+                    p.near_line[x] = p.near[x * p.h / h]
+                p.near = p.near_line[:]
+                continue
+            p.wide = p.h < h
+            p.tall = p.v < v
+            p.round = simd[i32, 4](1 + i32(y % 2))
+            if p.tall:
+                row = clamp(row - 1 + y % 2 * 2, 0, p.height - 1)
+            p.far = p.plane[row * p.stride:(row + 1) * p.stride]
+            if p.wide:
+                p.near = repeat_ends(p.near[:p.width], p.near_line)
+                p.far = repeat_ends(p.far[:p.width], p.far_line)
+                p.round = [4, 8, 4, 8]
+                if p.tall:
+                    p.round = [8, 7, 8, 7]
+        paint(parts, ycc, pixels[y * width:(y + 1) * width])
+    return picture
+
+# a function of its own, since the loop does not fit in the registers that decode_jpg leaves
+priv func paint(parts: &list[Component], ycc: bool, pixels: &listslice[u32]):
+    for k in 0..(pixels.len + 3) / 4:
+        x := 4 * k
+        r := samples(ptr(parts[0]), x)
+        g := r
+        b := r
+        if parts.len > 1:
+            g = samples(ptr(parts[1]), x)
+            b = samples(ptr(parts[2]), x)
+            if ycc:
+                luma := r
+                blue := g - 128
+                red := b - 128
+                r = min(max(luma + ((red * 91881 + 32768) >> 16), 0), 255)
+                g = min(max(luma + ((32768 - blue * 22554 - red * 46802) >> 16), 0), 255)
+                b = min(max(luma + ((blue * 116130 + 32768) >> 16), 0), 255)
+        if parts.len == 4:
+            black := samples(ptr(parts[3]), x)
+            if ycc:
+                r = 255 - r
+                g = 255 - g
+                b = 255 - b
+            r = (r * black * 257 + 32896) >> 16
+            g = (g * black * 257 + 32896) >> 16
+            b = (b * black * 257 + 32896) >> 16
+        four := (r or g << 8 or b << 16 or -0x100_0000) as simd[u32, 4]
+        if x + 4 <= pixels.len:
+            pixels[x:x + 4] = four
+        else:
+            rest := array[u32, 4](four)
+            for n in 0..pixels.len % 4:
+                pixels[x + n] = rest[n]
+
+priv inline func samples(p: *Component, x: i64) -> simd[i32, 4]:
+    if p.wide:
+        at := x >> 1
+        middle := spread(p.near, at, MIDDLE) * 3 + spread(p.far, at, MIDDLE)
+        side := spread(p.near, at, SIDE) * 3 + spread(p.far, at, SIDE)
+        return (middle * 3 + side + p.round) >> 4
+    if p.tall:
+        return (spread(p.near, x, EACH) * 3 + spread(p.far, x, EACH) + p.round) >> 2
+    return spread(p.near, x, EACH)
+
+priv inline func spread(row: &listview[u8], at: i64, tops: simd[u32, 4]) -> simd[i32, 4]:
+    return (tops * (ptr(row[at:].*) as *u32).* >> 24) as simd[i32, 4]
+
+priv func repeat_ends(row: &listview[u8], into: &listslice[u8]) -> &listview[u8]:
+    into[0] = row[0]
+    memcpy(ptr(into[1]) as *byte, ptr(row.*), row.len)
+    into[row.len + 1] = row[row.len - 1]
+    into[row.len + 2] = row[row.len - 1]
+    return into
+
+priv inline func block_of(p: *Component, row: i64, column: i64) -> &listslice[i16]:
+    start := (row * p.stride / 8 + column) * 64
+    return p.coefs[start:start + 64]
+
+priv func next_marker(bytes: &bytesview, from: i64) -> i64:
+    at := from
+    while at + 1 < bytes.len:
+        if bytes[at] == 0xff and bytes[at + 1] != 0 and bytes[at + 1] != 0xff:
+            return at
+        at += 1
+    return bytes.len
+
+priv inline func fill(scan: *Scan):
+    if scan.count < 32:
+        while scan.count <= 56:
+            if scan.at < scan.data.len:
+                b := scan.data[scan.at]
+                scan.buffer = scan.buffer or u64(b) << (56 - scan.count)
+                scan.at += i64(b == 0xff) # a zero follows it
+            scan.at += 1
+            scan.count += 8
+
+priv inline func take(scan: *Scan, size: i64) -> i32:
+    fill(scan)
+    value := i32(scan.buffer >> 1 >> (63 - size))
+    scan.buffer = scan.buffer << size
+    scan.count -= size
+    return value
+
+priv inline func take_signed(scan: *Scan, size: i64) -> i32: # as in F.2.2.1: the lower half of the values are negative
+    value := take(scan, size)
+    least := (i32(1) << size) >> 1
+    return value + ((value - least) >> 31 and 1 - 2 * least)
+
+priv inline func decode(code: *Huffman, scan: *Scan) -> i64|null:
+    fill(scan)
+    entry := code.fast[scan.buffer >> 55]
+    size := i64(entry >> 8)
+    symbol := i64(entry and 255)
+    if entry == 0:
+        word := scan.buffer >> 48
+        size = 10
+        while size < 17 and word >= code.ends[size]:
+            size += 1
+        if size == 17:
+            return null
+        symbol = code.symbols[i64(word >> (16 - size)) + code.moves[size]]
+    scan.buffer = scan.buffer << size
+    scan.count -= size
+    return symbol
+
+priv inline func refine(cell: *i16, bit: i16, scan: *Scan):
+    if take(scan, 1) == 1 and (cell.* and bit) == 0:
+        cell.* += bit if cell.* > 0 else -bit
+
+priv func inverse(block: *Block, p: *Component, row: i64, column: i64):
+    transform(block, 1024, 11)
+    turned: Block
+    for y in 0..8:
+        for x in 0..8:
+            turned.cells[x * 8 + y] = block.cells[y * 8 + x]
+    transform(turned, (128 << 18) + (1 << 17), 18)
+    at := row * 8 * p.stride + column * 8
+    for half in 0..2:
+        a := min(max(turned.rows[half * 4], 0), 255)
+        b := min(max(turned.rows[half * 4 + 1], 0), 255)
+        c := min(max(turned.rows[half * 4 + 2], 0), 255)
+        d := min(max(turned.rows[half * 4 + 3], 0), 255)
+        words := array[i32, 8](a or b << 8 or c << 16 or d << 24)
+        for y in 0..8:
+            (ptr(p.plane[at + y * p.stride + half * 4]) as *i32).* = words[y]
+
+# the inverse of the dct of 8 numbers, by Loeffler, Ligtenberg and Moschytz, with 13 bits after the point
+priv inline func transform(block: *Block, round: i32, shift: i32):
+    r := ptr(block.rows)
+    z := (r[2] + r[6]) * 4433
+    e2 := z - r[6] * 15137
+    e3 := z + r[2] * 6270
+    e0 := ((r[0] + r[4]) << 13) + round
+    e1 := ((r[0] - r[4]) << 13) + round
+    a0 := e0 + e3
+    a1 := e1 + e2
+    a2 := e1 - e2
+    a3 := e0 - e3
+    z5 := (r[7] + r[3] + r[5] + r[1]) * 9633
+    z1 := (r[7] + r[1]) * -7373
+    z2 := (r[5] + r[3]) * -20995
+    z3 := (r[7] + r[3]) * -16069 + z5
+    z4 := (r[5] + r[1]) * -3196 + z5
+    b0 := r[7] * 2446 + z1 + z3
+    b1 := r[5] * 16819 + z2 + z4
+    b2 := r[3] * 25172 + z2 + z3
+    b3 := r[1] * 12299 + z1 + z4
+    r[0] = (a0 + b3) >> shift
+    r[7] = (a0 - b3) >> shift
+    r[1] = (a1 + b2) >> shift
+    r[6] = (a1 - b2) >> shift
+    r[2] = (a2 + b1) >> shift
+    r[5] = (a2 - b1) >> shift
+    r[3] = (a3 + b0) >> shift
+    r[4] = (a3 - b0) >> shift
+
+# ---------- bmp ----------
+
+priv BMP_TRUNCATED = "cannot read bmp; compressed image data ends early"
+
+func decode_bmp(data: &bytesview) -> Image|ImageError:
+    if not starts_with(view(data), "BM"):
+        return ImageError{"cannot read bmp; the file does not start with the bmp signature"}
+    header := little(data, 14, 4)
+    if header != 12 and header < 16 or header > data.len - 14:
+        return ImageError{"cannot read bmp; the file ends inside its header"}
+    width: i64 = i32(little(data, 18, 4))
+    height: i64 = i32(little(data, 22, 4))
+    bits := little(data, 28, 2)
+    entry := 4
+    if header == 12:
+        width = little(data, 18, 2)
+        height = little(data, 20, 2)
+        bits = little(data, 24, 2)
+        entry = 3
+    if width < 1 or height == 0:
+        return ImageError{"cannot read bmp; width and height must be at least 1"}
+    compression := little(data, 30, 4) if header >= 20 else 0
+    masks: array[i64, 4] = [0xff_0000, 0xff00, 0xff, 0]
+    if bits == 16:
+        masks = [0x7c00, 0x3e0, 0x1f, 0]
+    known := false
+    switch compression:
+    case 0:
+        known = bits == 1 or bits == 2 or bits == 4 or bits == 8 or bits == 16 or bits == 24 or bits == 32
+    case 1:
+        known = bits == 8
+    case 2:
+        known = bits == 4
+    case 3, 6:
+        known = (bits == 16 or bits == 32) and header != 64
+        for k in 0..4:
+            if k < 3 or compression == 6 or header >= 56:
+                masks[k] = little(data, 54 + 4 * k, 4)
+    if not known:
+        return ImageError{"cannot read bmp; compression " + compression + " with " + bits + " bits per pixel is not supported"}
+    palette: array[u32, 256]
+    colors := 0
+    if bits <= 8:
+        colors = 1 << bits
+        used := little(data, 46, 4) if header >= 36 else 0
+        if used > 0:
+            colors = min(colors, used)
+        if 14 + header + colors * entry > data.len:
+            return ImageError{"cannot read bmp; the file ends inside its color table"}
+        for k in 0..colors:
+            at := 14 + header + k * entry
+            palette[k] = rgba(data[at + 2], data[at + 1], data[at], 255)
+    start := little(data, 10, 4)
+    runs := compression == 1 or compression == 2
+    row := (width * bits + 7) / 8
+    stride := (row + 3) / 4 * 4
+    down := height < 0
+    height = abs(height)
+    short := width * height > data.len * 128 # two bytes make a run of at most 255
+    if not runs:
+        short = start + row > data.len or height > (data.len - start - row) / stride + 1
+    if short:
+        return ImageError{"cannot read bmp; image data is too short for a " + width + "x" + height + " image"}
+    picture := blank(width, height)
+    pixels := whole_pixels(picture.pixels)
+    x := 0
+    y := 0
+    at := start
+    while bits <= 8 and y < height:
+        line := y if down else height - 1 - y
+        count := width
+        value: byte = 0 # of each pixel, unless all of them follow
+        follow := true
+        if runs:
+            if at + 2 > data.len:
+                free(picture)
+                return ImageError{BMP_TRUNCATED}
+            count = little(data, at, 1)
+            value = byte(little(data, at + 1, 1))
+            at += 2
+            follow = count == 0
+            if follow:
+                switch value:
+                case 0:
+                    x = 0
+                    y += 1
+                    continue
+                case 1:
+                    break
+                case 2:
+                    x += little(data, at, 1)
+                    y += little(data, at + 1, 1)
+                    at += 2
+                    continue
+                count = i64(value)
+        if x + count > width:
+            free(picture)
+            return ImageError{"cannot read bmp; a run goes past the end of its row"}
+        if follow and at + (count * bits + 7) / 8 > data.len:
+            free(picture)
+            return ImageError{BMP_TRUNCATED}
+        for k in 0..count:
+            bit := k * bits
+            index := i64(data[at + bit / 8] if follow else value) >> (8 - bits - bit % 8) and (1 << bits) - 1
+            if index >= colors:
+                free(picture)
+                return ImageError{"cannot read bmp; palette index " + index + " is out of range for " + colors + " colors"}
+            pixels[line * width + x + k] = palette[index]
+        if runs:
+            x += count
+            at += (count * bits + 15) / 16 * 2 if follow else 0
+        else:
+            y += 1
+            at += stride
+    scales: array[f64, 4]
+    for k in 0..4:
+        scales[k] = 255.0 / f64(masks[k])
+    while bits > 8 and y < height:
+        line := y if down else height - 1 - y
+        for column in 0..width:
+            pixel := little(data, at + column * bits / 8, bits / 8)
+            channels: array[u8, 4] = [0, 0, 0, 255]
+            for c in 0..4:
+                if masks[c] != 0:
+                    channels[c] = u8(f64(pixel and masks[c]) * scales[c] + 0.5)
+            pixels[line * width + column] = channels as u32
+        y += 1
+        at += stride
+    return picture
+
+# ---------- gif ----------
+
+priv type Part: # what a frame changes
+    left: i64
+    top: i64
+    width: i64
+    height: i64
+    interlaced: bool
+    table: i64 # where its colors are in the file
+    transparent: i64 = -1
+    dispose: i64
+    delay: i64
+
+priv GIF_PASSES: array[Pass, 5] = [{0, 0, 1, 1}, {0, 0, 1, 8}, {0, 4, 1, 8}, {0, 2, 1, 4}, {0, 1, 1, 2}] # all the rows, then the four passes of an interlaced frame
+priv GIF_PIXELS = 1 << 28
+
+func decode_gif(data: &bytesview) -> Animation|ImageError:
+    if not starts_with(view(data), "GIF87a") and not starts_with(view(data), "GIF89a"):
+        return ImageError{"cannot read gif; the file does not start with the gif signature"}
+    width := little(data, 6, 2)
+    height := little(data, 8, 2)
+    if width == 0 or height == 0:
+        return ImageError{"cannot read gif; width and height must be at least 1"}
+    at := 13
+    global := at
+    colors := try skip_colors(data, at, little(data, 10, 1))
+    parts: &list[Part] = heap([])
+    defer free(parts)
+    part: Part
+    blocks: &bytes = heap([])
+    defer free(blocks)
+    indexes: &list[u8] = heap([]) # of the pixels of every part
+    defer free(indexes)
+    while true:
+        kind := little(data, at, 1)
+        at += 1
+        switch kind:
+        case ';':
+            break
+        case '!':
+            label := little(data, at, 1)
+            at += 1
+            try read_blocks(data, at, blocks)
+            if label == 0xf9:
+                flags := little(blocks, 0, 1)
+                part.dispose = (flags >> 2) and 7
+                part.delay = little(blocks, 1, 2)
+                part.transparent = little(blocks, 3, 1) if (flags and 1) != 0 else -1
+        case ',':
+            part.left = little(data, at, 2)
+            part.top = little(data, at + 2, 2)
+            part.width = little(data, at + 4, 2)
+            part.height = little(data, at + 6, 2)
+            flags := little(data, at + 8, 1)
+            part.interlaced = (flags and 0x40) != 0
+            at += 9
+            if part.left + part.width > width or part.top + part.height > height:
+                return ImageError{"cannot read gif; a frame goes past the edges of the image"}
+            if (parts.len + 1) * width * height > GIF_PIXELS:
+                return ImageError{"cannot read gif; the frames have more than 2^28 pixels"}
+            part.table = at
+            own := try skip_colors(data, at, flags)
+            if own == 0:
+                part.table = global
+                own = colors
+            bits := little(data, at, 1)
+            at += 1
+            if bits < 2 or bits > 8:
+                return ImageError{"cannot read gif; first code size is " + bits + ", must be 2 to 8"}
+            try read_blocks(data, at, blocks)
+            stream := Bits{data = blocks[:]}
+            starts: array[i64, 4096] # by code: where its pixels are in indexes
+            lengths: array[i64, 4096]
+            reset := i64(1) << bits
+            size := bits + 1
+            next := reset + 2
+            before := 0 # the pixels of the code before
+            first := indexes.len
+            end := first + part.width * part.height
+            while indexes.len < end:
+                code := i64(take(stream, size))
+                if stream.at * 8 - stream.count > blocks.len * 8 or code == reset + 1:
+                    return ImageError{"cannot read gif; compressed image data ends early"}
+                if code == reset:
+                    size = bits + 1
+                    next = reset + 2
+                    before = 0
+                    continue
+                if before > 0 and next < 4096:
+                    starts[next] = indexes.len - before
+                    lengths[next] = before + 1
+                    next += 1
+                    if next == 1 << size and size < 12:
+                        size += 1
+                if code >= next:
+                    return ImageError{"cannot read gif; compressed image data is damaged"}
+                before = 1
+                if code < reset:
+                    append(indexes, u8(code))
+                else:
+                    before = lengths[code]
+                    for k in starts[code]..starts[code] + before:
+                        append(indexes, indexes[k])
+            indexes.len = end
+            for index in indexes[first:]:
+                if index >= own and index != part.transparent:
+                    return ImageError{"cannot read gif; palette index " + index + " is out of range for " + own + " colors"}
+            append(parts, part)
+            part = Part{}
+        case:
+            return ImageError{"cannot read gif; the file ends before its trailer" if at > data.len else "cannot read gif; block " + hex(kind) + " is unknown"}
+    if parts.len == 0:
+        return ImageError{"cannot read gif; the file has no frames"}
+    size := width * height * 4
+    film := Animation{i32(width), i32(height), zeros(u8, parts.len * size), heap([])}
+    canvas := zeros(u32, width * height)
+    defer free(canvas)
+    used := 0
+    for k, p in parts:
+        append(film.seconds, f64(p.delay) / 100.0 if p.delay > 1 else 0.1)
+        pixels := whole_pixels(film.pixels[k * size:(k + 1) * size])
+        memcpy(ptr(pixels.*), ptr(canvas.*), size)
+        for rows in (GIF_PASSES[1:] if p.interlaced else GIF_PASSES[:1]):
+            y := p.top + rows.y
+            while y < p.top + p.height:
+                for n in y * width + p.left..y * width + p.left + p.width:
+                    if indexes[used] != p.transparent:
+                        c := p.table + 3 * i64(indexes[used])
+                        pixels[n] = rgba(data[c], data[c + 1], data[c + 2], 255)
+                    if p.dispose != 3:
+                        canvas[n] = 0 if p.dispose == 2 else pixels[n]
+                    used += 1
+                y += rows.dy
+    return film
+
+priv func skip_colors(bytes: &bytesview, at: *i64, flags: i64) -> i64|ImageError:
+    if (flags and 0x80) == 0:
+        return 0
+    count := 2 << (flags and 7)
+    at.* += 3 * count
+    if at.* > bytes.len:
+        return ImageError{"cannot read gif; the file ends inside a color table"}
+    return count
+
+priv func read_blocks(bytes: &bytesview, at: *i64, into: *&bytes) -> ImageError?:
+    clear(into)
+    while true:
+        size := little(bytes, at.*, 1)
+        at.* += 1
+        if at.* + size > bytes.len:
+            return ImageError{"cannot read gif; the file ends inside a block"}
+        if size == 0:
+            return null
+        append(into, bytes[at.*:at.* + size])
+        at.* += size
+
+# ---------- qoi ----------
+
+func decode_qoi(data: &bytesview) -> Image|ImageError:
+    if not starts_with(view(data), "qoif"):
+        return ImageError{"cannot read qoi; the file does not start with the qoi signature"}
+    width := big(data, 4, 4)
+    height := big(data, 8, 4)
+    if width == 0 or height == 0 or width > 0x7fff_ffff or height > 0x7fff_ffff:
+        return ImageError{"cannot read qoi; width and height must be between 1 and 2^31 - 1"}
+    channels := big(data, 12, 1)
+    if channels < 3 or channels > 4 or big(data, 13, 1) > 1:
+        return ImageError{"cannot read qoi; channels must be 3 or 4, and color space must be 0 or 1"}
+    if height > data.len * 62 / width: # a byte makes at most 62 pixels
+        return ImageError{"cannot read qoi; image data is too short for a " + width + "x" + height + " image"}
+    picture := blank(width, height)
+    pixels := whole_pixels(picture.pixels)
+    seen: array[u32, 64]
+    r: u8 = 0
+    g: u8 = 0
+    b: u8 = 0
+    a: u8 = 255
+    at := 14
+    run := 0
+    for p in pixels:
+        if run > 0:
+            run -= 1
+        else:
+            tag := big(data, at, 1)
+            at += 1
+            low := u8(tag) and 63
+            switch tag:
+            case 0xfe, 0xff:
+                r = u8(big(data, at, 1))
+                g = u8(big(data, at + 1, 1))
+                b = u8(big(data, at + 2, 1))
+                at += 3
+                if tag == 0xff:
+                    a = u8(big(data, at, 1))
+                    at += 1
+            case 0..64:
+                color := seen[low]
+                r = u8(color)
+                g = u8(color >> 8)
+                b = u8(color >> 16)
+                a = u8(color >> 24)
+            case 64..128:
+                r += (low >> 4) - 2
+                g += ((low >> 2) and 3) - 2
+                b += (low and 3) - 2
+            case 128..192:
+                next := u8(big(data, at, 1))
+                at += 1
+                g += low - 32
+                r += low - 40 + (next >> 4)
+                b += low - 40 + (next and 15)
+            case:
+                run = low
+            seen[(r * 3 + g * 5 + b * 7 + a * 11) and 63] = rgba(r, g, b, a)
+        p = rgba(r, g, b, a)
+    if big(data, at, 8) != 1:
+        free(picture)
+        return ImageError{"cannot read qoi; the end marker does not follow the last pixel"}
+    return picture
+
+# ---------- every format ----------
+
+priv func zeros(kind: type $T, count: i64) -> &list[$T]:
+    out: &list[$T] = heap([])
+    out = calloc(count, @sizeof($T))
+    if ptr(out.*) as u64 == 0:
+        out_of_memory()
+    out.len = count
+    out.cap = count
+    return out
+
+priv func blank(width: i64, height: i64) -> Image:
+    return Image{i32(width), i32(height), zeros(u8, width * height * 4)}
+
+priv func whole_pixels(pixels: &listslice[u8]) -> &listslice[u32]:
+    out: &listslice[u32]
+    out = ptr(pixels.*) as *byte
+    out.len = pixels.len / 4
+    return out
+
+priv inline func rgba(r: $T, g: $T, b: $T, a: $T) -> u32:
+    return u32(r) or u32(g) << 8 or u32(b) << 16 or u32(a) << 24
+
+priv func big(bytes: &bytesview, at: i64, size: i64) -> i64: # 0 past the end
+    n := 0
+    if at + size <= bytes.len:
+        for k in at..at + size:
+            n = n << 8 or bytes[k]
+    return n
+
+priv func little(bytes: &bytesview, at: i64, size: i64) -> i64: # 0 past the end
+    n := 0
+    if at + size <= bytes.len:
+        for k in reverse at..at + size:
+            n = n << 8 or bytes[k]
+    return n

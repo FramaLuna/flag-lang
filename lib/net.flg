@@ -2,37 +2,41 @@ module net
 
 priv extern "c":
     func socket(family: i32, kind: i32, protocol: i32) -> i32
-    func connect(fd: i64, address: *bytes, size: u32) -> i32
-    func bind(fd: i64, address: *bytes, size: u32) -> i32
+    func connect(fd: i64, address: *byte, size: u32) -> i32
+    func bind(fd: i64, address: *byte, size: u32) -> i32
     func listen(fd: i64, backlog: i32) -> i32
-    func accept(fd: i64, address: *bytes, size: *u32) -> i32
-    func accept4(fd: i64, address: *bytes, size: *u32, flags: i32) -> i32
-    func getsockname(fd: i64, address: *bytes, size: *u32) -> i32
-    func setsockopt(fd: i64, level: i32, name: i32, value: *bytes, size: u32) -> i32
-    func getaddrinfo(host: cstr, service: cstr, hints: *bytes, found: **bytes) -> i32
-    func freeaddrinfo(found: *bytes)
-    func sendto(fd: i64, data: *bytes, size: i64, flags: i32, address: *bytes, address_size: u32) -> i32
-    func recvfrom(fd: i64, into: *bytes, size: i64, flags: i32, address: *bytes, address_size: *u32) -> i32
-    func inet_ntop(family: i32, address: *bytes, into: *u8, size: i64) -> cstr
+    func accept(fd: i64, address: *byte, size: *u32) -> i32
+    func send(fd: i64, data: *byte, size: i64, flags: i32) -> i32
+    func recv(fd: i64, into: *byte, size: i64, flags: i32) -> i32
+    func accept4(fd: i64, address: *byte, size: *u32, flags: i32) -> i32
+    func getsockname(fd: i64, address: *byte, size: *u32) -> i32
+    func setsockopt(fd: i64, level: i32, name: i32, value: *byte, size: u32) -> i32
+    func getaddrinfo(host: cstr, service: cstr, hints: *byte, found: **byte) -> i32
+    func freeaddrinfo(found: *byte)
+    func sendto(fd: i64, data: *byte, size: i64, flags: i32, address: *byte, address_size: u32) -> i32
+    func recvfrom(fd: i64, into: *byte, size: i64, flags: i32, address: *byte, address_size: *u32) -> i32
+    func inet_ntop(family: i32, address: *byte, into: *byte, size: i64) -> cstr
     func fcntl(fd: i64, command: i32, ...) -> i32
     func close(fd: i64) -> i32
     func shutdown(fd: i64, how: i32) -> i32
     func SetHandleInformation(handle: i64, mask: u32, flags: u32) -> i32
 
 priv extern "ws2_32" where @windows():
-    func WSAStartup(version: u16, into: *bytes) -> i32
+    func WSAStartup(version: u16, into: *byte) -> i32
     func WSAGetLastError() -> i32
-    func WSAIoctl(fd: i64, code: u32, given: *bytes, given_size: u32, into: *bytes, into_size: u32, returned: *u32, overlapped: *bytes, done: *bytes) -> i32
+    func WSAIoctl(fd: i64, code: u32, given: *byte, given_size: u32, into: *byte, into_size: u32, returned: *u32, overlapped: *byte, done: *byte) -> i32
+    func WSAPoll(polled: *byte, count: u32, timeout: i32) -> i32
+    func ioctlsocket(fd: i64, command: i32, value: *u32) -> i32
     func closesocket(fd: i64) -> i32
 
-type Socket:
+type TcpConn:
     fd: i32
     peer: Address # who is on the other side
 
-type Server:
+type TcpServer:
     fd: i32
 
-type Udp:
+type UdpSocket:
     fd: i32
 
 type Address:
@@ -47,23 +51,24 @@ type error NetError:
 operator +=(s: *&str, e: NetError):
     s.* += FsError{e.code, e.action, e.address} # a connection fails in the words of a file
 
-func connect(host: &strview, port: u16) -> Socket|NetError:
+func connect_tcp(host: &strview, port: u16) -> TcpConn|NetError:
     return opened(host, port, false)
 
-func listen(port: u16, host: &strview = "0.0.0.0") -> Server|NetError:
+func open_tcp_server(host: &strview, port: u16) -> TcpServer|NetError:
     s := try opened(host, port, true)
-    return Server{s.fd}
+    set_blocking(i64(s.fd), false)
+    return TcpServer{s.fd}
 
 # a socket on the first address of the host that takes it, connected to it or listening on it
-priv func opened(host: &strview, port: u16, listening: bool) -> Socket|NetError:
+priv func opened(host: &strview, port: u16, listening: bool) -> TcpConn|NetError:
     start()
     action: &strview = "listen on" if listening else "connect to"
     hints: array[i32, 12]
     hints[2] = 1 # SOCK_STREAM
-    found: *bytes
+    found: *byte
     code: i32 = 0
     with scratch():
-        code = getaddrinfo(cstr(host), cstr("" + port), ptr(hints) as *bytes, ptr(found))
+        code = getaddrinfo(cstr(host), cstr("" + port), ptr(hints) as *byte, ptr(found))
     if code != 0:
         if code > 0:
             code = 0 - code # getaddrinfo's codes go negative, apart from errno
@@ -73,73 +78,82 @@ priv func opened(host: &strview, port: u16, listening: bool) -> Socket|NetError:
     while entry as u64 != 0:
         fields := entry as *array[i32, 4]
         fd := i64(socket(fields.*[1], sealed(fields.*[2]), fields.*[3]))
-        raw := ((entry + ADDRESS_IN_INFO) as **bytes).*
+        raw := ((entry + ADDRESS_IN_INFO) as **byte).*
         size := ((entry + 16) as *u32).*
         if fd >= 0:
             prepare(fd)
         if fd >= 0 and (bind(fd, raw, size) == 0 and listen(fd, 64) == 0 if listening else connect(fd, raw, size) == 0):
-            made := Socket{i32(fd), address(raw)} # before freeaddrinfo, which frees what raw points to
+            made := TcpConn{i32(fd), address(raw)} # before freeaddrinfo, which frees what raw points to
             freeaddrinfo(found)
             return made
         failed = NetError{failure(), action, host + ":" + port}
         if fd >= 0:
             dispose(fd)
-        entry = ((entry + 40) as **bytes).*
+        entry = ((entry + 40) as **byte).*
     freeaddrinfo(found)
     return failed
 
-func accept(server: Server) -> Socket|NetError:
-    flush() # what you wrote goes out before the program waits for a connection
+func wait_conn(server: TcpServer) -> TcpConn|NetError:
+    while true:
+        client := try poll_conn(server)
+        if client != null:
+            return client
+        _ = ready(server, -1.0)
+
+func poll_conn(server: TcpServer) -> TcpConn?|NetError:
     raw: array[u8, 28]
     size: u32 = 28
-    fd := i64(accept4(i64(server.fd), ptr(raw) as *bytes, ptr(size), 0x80000) if @linux() else accept(i64(server.fd), ptr(raw) as *bytes, ptr(size))) # SOCK_CLOEXEC, see sealed
+    fd := i64(accept4(i64(server.fd), ptr(raw) as *byte, ptr(size), 0x80000) if @linux() else accept(i64(server.fd), ptr(raw) as *byte, ptr(size))) # SOCK_CLOEXEC, see sealed
     if fd < 0:
-        return NetError{failure(), "accept a connection", ""}
+        code := failure()
+        return null if code == TIMED_OUT else NetError{code, "accept a connection", ""}
+    set_blocking(fd, true) # on macOS and Windows it starts like the server
     prepare(fd)
-    return Socket{i32(fd), address(ptr(raw) as *bytes)}
+    return TcpConn{i32(fd), address(ptr(raw) as *byte)}
 
-func port(s: $T) -> u16 where $T is Server|Udp:
+func local_port(s: $T) -> u16 where $T is TcpServer|UdpSocket:
     address: array[u8, 128]
     size: u32 = 128
-    getsockname(i64(s.fd), ptr(address) as *bytes, ptr(size))
+    getsockname(i64(s.fd), ptr(address) as *byte, ptr(size))
     return u16(address[2]) << 8 or u16(address[3])
 
-func close(s: $T) where $T is Server|Udp:
+func close(s: $T) where $T is TcpConn|TcpServer|UdpSocket:
+    shutdown(i64(s.fd), 2) # both ways, so a thread that waits in receive gets the end
     dispose(i64(s.fd))
 
-operator with(s: $T) where $T is Server|Udp:
+operator with(s: $T) where $T is TcpConn|TcpServer|UdpSocket:
     close(s)
 
-func udp(port: u16) -> Udp|NetError:
+func open_udp(port: u16) -> UdpSocket|NetError:
     start()
-    fd := open_udp()
+    fd := udp_socket()
     raw := socket_address(Address{port = port})
-    if fd < 0 or bind(fd, ptr(raw) as *bytes, 28) != 0:
-        failed := NetError{failure(), "open the UDP port", "" + port}
+    if fd < 0 or bind(fd, ptr(raw) as *byte, 28) != 0:
+        failed := NetError{failure(), "open UDP port", "" + port}
         if fd >= 0:
             dispose(fd)
         return failed
-    return Udp{i32(fd)}
+    return UdpSocket{i32(fd)}
 
-func address(host: &strview, port: u16) -> Address|NetError:
+func find_address(host: &strview, port: u16) -> Address|NetError:
     start()
     hints: array[i32, 12]
     hints[2] = 2 # SOCK_DGRAM, so each address comes once
-    found: *bytes
+    found: *byte
     code: i32 = 0
     with scratch():
-        code = getaddrinfo(cstr(host), 0 as cstr, ptr(hints) as *bytes, ptr(found))
+        code = getaddrinfo(cstr(host), 0 as cstr, ptr(hints) as *byte, ptr(found))
     if code != 0:
         if code > 0:
             code = 0 - code
-        return NetError{code, "find", host}
-    out := address(((found + ADDRESS_IN_INFO) as **bytes).*)
+        return NetError{code, "resolve", host}
+    out := address(((found + ADDRESS_IN_INFO) as **byte).*)
     out.port = port
     freeaddrinfo(found)
     return out
 
 # a struct sockaddr_in or sockaddr_in6, where macOS puts its length before the family
-priv func address(raw: *bytes) -> Address:
+priv func address(raw: *byte) -> Address:
     bytes := raw as *array[u8, 24] # read in place, a sockaddr_in has only 16
     out := Address{port = u16(bytes.*[2]) << 8 or u16(bytes.*[3])}
     if bytes.*[1 if @macos() else 0] == 2: # AF_INET
@@ -152,22 +166,52 @@ priv func address(raw: *bytes) -> Address:
             out.ip[i] = bytes.*[8 + i]
     return out
 
-func send(u: Udp, to: Address, data: &strview) -> NetError?:
+func send(u: UdpSocket, to: Address, data: &bytesview) -> NetError?:
     raw := socket_address(to)
-    if sendto(i64(u.fd), ptr(data.*), data.len, 0, ptr(raw) as *bytes, 28) < 0:
+    if sendto(i64(u.fd), ptr(data.*), data.len, 0, ptr(raw) as *byte, 28) < 0:
         return NetError{failure(), "send to", "" + to}
     return null
 
-func receive(u: Udp, into: *&str) -> Address|NetError:
-    flush() # what you wrote goes out before the program waits for an answer
-    reserve(into, into.len + 65536)
+func receive(u: UdpSocket) -> (Address, &bytesview)|NetError:
     raw: array[u8, 28]
     size: u32 = 28
-    got := recvfrom(i64(u.fd), ptr(into.*.*) + into.len, 65536, 0, ptr(raw) as *bytes, ptr(size))
-    if got < 0:
-        return NetError{failure(), "receive", ""}
-    into.len += got
-    return address(ptr(raw) as *bytes)
+    data := try received(i64(u.fd), ptr(raw) as *byte, ptr(size))
+    return address(ptr(raw) as *byte), data
+
+func send(c: TcpConn, data: &bytesview) -> NetError?:
+    sent := 0
+    while sent < data.len:
+        got := send(i64(c.fd), ptr(data.*) + sent, min(data.len - sent, 1 << 30), 0x4000 if @linux() else 0) # MSG_NOSIGNAL, a closed peer is an error and not a signal
+        if got >= 0:
+            sent += got
+        elif interrupted():
+            continue
+        else:
+            return NetError{failure(), "send to", "" + c.peer}
+    return null
+
+func receive(c: TcpConn) -> &bytesview|null|NetError:
+    data := received(i64(c.fd), 0 as *byte, 0 as *u32)
+    if data is NetError:
+        return NetError{data.code, "receive from", "" + c.peer}
+    return null if data.len == 0 else data
+
+# the bytes that come next, and the address of who sent a datagram
+priv func received(fd: i64, address: *byte, size: *u32) -> &bytesview|NetError:
+    flush_all_files() # what you wrote goes out before the program waits for an answer
+    at := 0 as *byte
+    got: i32 = -1
+    with scratch():
+        at = tmp(65536)
+        while got < 0:
+            got = recvfrom(fd, at, 65536, 0, address, size)
+            if got < 0 and not interrupted():
+                return NetError{failure(), "receive", ""}
+    out: &bytesview
+    out = tmp(i64(got)) # given back, and taken again at its size
+    out.len = got
+    memmove(ptr(out.*), at, got) @trust
+    return out
 
 operator +=(s: *&str, a: Address):
     mapped := a.ip[10] == 255 and a.ip[11] == 255
@@ -175,78 +219,69 @@ operator +=(s: *&str, a: Address):
         mapped = mapped and b == 0
     text: array[u8, 64]
     if mapped:
-        inet_ntop(2, ptr(a.ip[12]) as *bytes, ptr(text) as *u8, 64)
+        inet_ntop(2, ptr(a.ip[12]) as *byte, ptr(text) as *byte, 64)
         s.* += view(ptr(text) as cstr) + ":" + a.port
     else:
-        inet_ntop(FAMILY6, ptr(a.ip) as *bytes, ptr(text) as *u8, 64)
+        inet_ntop(FAMILY6, ptr(a.ip) as *byte, ptr(text) as *byte, 64)
         s.* += "[" + view(ptr(text) as cstr) + "]:" + a.port
 
-func ready(waiting: &listview[$T], seconds: f64 = 0.0) -> &listview[i64] where @can_assign(Socket|Server|Udp, $T):
-    files: &list[File] = heap([])
-    defer free(files)
+func ready(waiting: &listview[$T], seconds: f64 = 0.0) -> &listview[i64] where @can_assign(TcpConn|TcpServer|UdpSocket, $T):
+    fds: &list[File] = heap([])
+    defer free(fds)
     for x in waiting:
-        one: Socket|Server|Udp = x
+        one: TcpConn|TcpServer|UdpSocket = x
         switch one:
-        case Socket:
-            append(files, file(one))
-        case Server:
-            append(files, file(one))
-        case Udp:
-            append(files, file(one))
-    return ready(files, seconds)
+        case TcpConn:
+            append(fds, File{one.fd})
+        case TcpServer:
+            append(fds, File{one.fd})
+        case UdpSocket:
+            append(fds, File{one.fd})
+    return poll_all(fds, seconds)
 
-func ready(x: $T, seconds: f64 = 0.0) -> bool where @can_assign(Socket|Server|Udp, $T):
+priv func poll_all(fds: &listview[File], seconds: f64) -> &listview[i64] where not @windows():
+    return ready(fds, seconds)
+
+priv func poll_all(fds: &listview[File], seconds: f64) -> &listview[i64] where @windows():
+    flush_all_files() # what you wrote goes out before the program waits for an answer
+    polled: &list[Polled] = heap([])
+    defer free(polled)
+    for f in fds:
+        append(polled, Polled{u64(f.fd), 0x100, 0}) # POLLRDNORM
+    limit: i32 = -1 if seconds < 0.0 else i32(min(seconds * 1000.0 + 0.999, 2000000000.0))
+    WSAPoll(ptr(polled.*), u32(polled.len), limit)
+    found: &list[i64] = heap([])
+    defer free(found)
+    for i, p in polled:
+        if p.found != 0:
+            append(found, i)
+    return tmp(found)
+
+priv type Polled: # a WSAPOLLFD
+    socket: u64
+    events: i16
+    found: i16
+
+func ready(x: $T, seconds: f64 = 0.0) -> bool where @can_assign(TcpConn|TcpServer|UdpSocket, $T):
     with scratch():
         return ready(ptr([x]), seconds).len > 0
 
-func write(s: Socket, value: $T, place: &strview = @here()):
-    write(file(s), value, place = place)
-
-func read(s: Socket, into: *&str, size: i64, place: &strview = @here()) -> i64|NetError:
-    got := read(file(s), into, size, place = place)
-    if got is FsError:
-        return NetError{got.code, got.action, got.path}
-    return got
-
-func read_line(s: Socket, place: &strview = @here()) -> &strview|null|NetError:
-    line := read_line(file(s), place = place)
-    if line is FsError:
-        return NetError{line.code, line.action, line.path}
-    return line
-
-func flush(s: Socket, place: &strview = @here()) -> NetError?:
-    failed := flush(file(s), place = place)
-    if failed is FsError:
-        return NetError{failed.code, failed.action, failed.path}
-    return null
-
-func close(s: Socket, place: &strview = @here()):
-    _ = flush(s)
-    shutdown(i64(s.fd), 2) # both ways: a read that another thread waits in ends, and lets close take the socket
-    close(file(s), place = place)
-
-operator with(s: Socket, place: &strview = @here()):
-    close(s, place = place)
-
-priv func file(s: $T) -> File where $T is Socket|Server|Udp:
-    return File{8192 + s.fd if @windows() else s.fd} # core reads a File past the 8192 descriptors of the C runtime of Windows as a socket
-
-func timeout(s: $T, seconds: f64) where $T is Socket|Udp and @linux():
+func set_timeout(s: $T, seconds: f64) where $T is TcpConn|UdpSocket and @linux():
     limit := timeval(seconds)
-    setsockopt(i64(s.fd), 1, 20, ptr(limit) as *bytes, 16)
-    setsockopt(i64(s.fd), 1, 21, ptr(limit) as *bytes, 16)
+    setsockopt(i64(s.fd), 1, 20, ptr(limit) as *byte, 16)
+    setsockopt(i64(s.fd), 1, 21, ptr(limit) as *byte, 16)
 
-func timeout(s: $T, seconds: f64) where $T is Socket|Udp and @macos():
+func set_timeout(s: $T, seconds: f64) where $T is TcpConn|UdpSocket and @macos():
     limit := timeval(seconds)
-    setsockopt(i64(s.fd), 65535, 0x1006, ptr(limit) as *bytes, 16)
-    setsockopt(i64(s.fd), 65535, 0x1005, ptr(limit) as *bytes, 16)
+    setsockopt(i64(s.fd), 65535, 0x1006, ptr(limit) as *byte, 16)
+    setsockopt(i64(s.fd), 65535, 0x1005, ptr(limit) as *byte, 16)
 
-func timeout(s: $T, seconds: f64) where $T is Socket|Udp and @windows():
+func set_timeout(s: $T, seconds: f64) where $T is TcpConn|UdpSocket and @windows():
     limit: u32 = 0
     if seconds > 0.0 and seconds < FOREVER:
         limit = u32(seconds * 1000.0) + 1 # in milliseconds, rounded up so it is never 0, forever
-    setsockopt(i64(s.fd), 65535, 0x1006, ptr(limit) as *bytes, 4)
-    setsockopt(i64(s.fd), 65535, 0x1005, ptr(limit) as *bytes, 4)
+    setsockopt(i64(s.fd), 65535, 0x1006, ptr(limit) as *byte, 4)
+    setsockopt(i64(s.fd), 65535, 0x1005, ptr(limit) as *byte, 4)
 
 priv FOREVER = 1000000.0 # seconds, the time from which a timeout waits forever
 
@@ -261,7 +296,7 @@ priv func start() where not @windows():
 
 priv func start() where @windows():
     data: array[u8, 408]
-    WSAStartup(514, ptr(data) as *bytes)
+    WSAStartup(514, ptr(data) as *byte)
 
 # close on exec from the start, so a program that another thread starts on Linux doesn't take it
 priv func sealed(kind: i32) -> i32:
@@ -269,20 +304,31 @@ priv func sealed(kind: i32) -> i32:
 
 priv func prepare(fd: i64) where @linux():
     yes: i32 = 1
-    setsockopt(fd, 1, 2, ptr(yes) as *bytes, 4) # SO_REUSEADDR
-    setsockopt(fd, 6, 1, ptr(yes) as *bytes, 4) # TCP_NODELAY, what you flush goes at once
+    setsockopt(fd, 1, 2, ptr(yes) as *byte, 4) # SO_REUSEADDR
+    setsockopt(fd, 6, 1, ptr(yes) as *byte, 4) # TCP_NODELAY, what you flush goes at once
 
 priv func prepare(fd: i64) where @macos():
     yes: i32 = 1
     fcntl(fd, 2, 1) # close on exec
-    setsockopt(fd, 65535, 4, ptr(yes) as *bytes, 4) # SO_REUSEADDR
-    setsockopt(fd, 65535, 0x1022, ptr(yes) as *bytes, 4) # SO_NOSIGPIPE, a closed peer is an error and not a signal
-    setsockopt(fd, 6, 1, ptr(yes) as *bytes, 4) # TCP_NODELAY
+    setsockopt(fd, 65535, 4, ptr(yes) as *byte, 4) # SO_REUSEADDR
+    setsockopt(fd, 65535, 0x1022, ptr(yes) as *byte, 4) # SO_NOSIGPIPE, a closed peer is an error and not a signal
+    setsockopt(fd, 6, 1, ptr(yes) as *byte, 4) # TCP_NODELAY
 
 priv func prepare(fd: i64) where @windows():
     yes: i32 = 1
     SetHandleInformation(fd, 1, 0) # not inherited by the programs you run
-    setsockopt(fd, 6, 1, ptr(yes) as *bytes, 4) # TCP_NODELAY
+    setsockopt(fd, 6, 1, ptr(yes) as *byte, 4) # TCP_NODELAY
+
+# whether a signal cut the call short, so it is made again
+priv func interrupted() -> bool:
+    return not @windows() and errno() == 4
+
+priv func set_blocking(fd: i64, blocking: bool) where not @windows():
+    fcntl(fd, 4, 0 if blocking else 0x800 if @linux() else 4) # F_SETFL, and O_NONBLOCK
+
+priv func set_blocking(fd: i64, blocking: bool) where @windows():
+    given := u32(not blocking)
+    ioctlsocket(fd, -2147195266, ptr(given)) # FIONBIO
 
 priv func failure() -> i32 where not @windows():
     code := errno()
@@ -291,7 +337,8 @@ priv func failure() -> i32 where not @windows():
     return code
 
 priv func failure() -> i32 where @windows():
-    return 0 - WSAGetLastError()
+    code := WSAGetLastError()
+    return TIMED_OUT if code == 10035 else 0 - code # WSAEWOULDBLOCK
 
 priv func dispose(fd: i64) where not @windows():
     close(fd)
@@ -299,35 +346,35 @@ priv func dispose(fd: i64) where not @windows():
 priv func dispose(fd: i64) where @windows():
     closesocket(fd)
 
-priv func open_udp() -> i64 where @linux():
+priv func udp_socket() -> i64 where @linux():
     fd := i64(socket(10, 0x80002, 0)) # AF_INET6, and SOCK_DGRAM with SOCK_CLOEXEC
     if fd < 0:
         return fd # with its errno
     no: i32 = 0
-    setsockopt(fd, 41, 26, ptr(no) as *bytes, 4) # IPV6_V6ONLY off, so it takes IPv4 too
+    setsockopt(fd, 41, 26, ptr(no) as *byte, 4) # IPV6_V6ONLY off, so it takes IPv4 too
     return fd
 
-priv func open_udp() -> i64 where @macos():
+priv func udp_socket() -> i64 where @macos():
     fd := i64(socket(30, 2, 0))
     if fd < 0:
         return fd
     no: i32 = 0
     fcntl(fd, 2, 1)
-    setsockopt(fd, 41, 27, ptr(no) as *bytes, 4)
+    setsockopt(fd, 41, 27, ptr(no) as *byte, 4)
     room: i32 = 262144 # the 9216 bytes that macOS gives to send and its 42 KB to receive hold no datagram of 65507
-    setsockopt(fd, 65535, 0x1001, ptr(room) as *bytes, 4) # SO_SNDBUF
-    setsockopt(fd, 65535, 0x1002, ptr(room) as *bytes, 4) # SO_RCVBUF
+    setsockopt(fd, 65535, 0x1001, ptr(room) as *byte, 4) # SO_SNDBUF
+    setsockopt(fd, 65535, 0x1002, ptr(room) as *byte, 4) # SO_RCVBUF
     return fd
 
-priv func open_udp() -> i64 where @windows():
+priv func udp_socket() -> i64 where @windows():
     fd := i64(socket(23, 2, 0))
     if fd < 0:
         return fd
     no: i32 = 0
     got: u32 = 0
     SetHandleInformation(fd, 1, 0)
-    setsockopt(fd, 41, 27, ptr(no) as *bytes, 4)
-    WSAIoctl(fd, 0x9800_000c, ptr(no) as *bytes, 4, 0 as *bytes, 0, ptr(got), 0 as *bytes, 0 as *bytes) # SIO_UDP_CONNRESET off: an old ICMP port unreachable would fail the next receive
+    setsockopt(fd, 41, 27, ptr(no) as *byte, 4)
+    WSAIoctl(fd, 0x9800_000c, ptr(no) as *byte, 4, 0 as *byte, 0, ptr(got), 0 as *byte, 0 as *byte) # SIO_UDP_CONNRESET off: an old ICMP port unreachable would fail the next receive
     return fd
 
 priv FAMILY6 = 23 if @windows() else 30 if @macos() else 10

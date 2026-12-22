@@ -1,0 +1,1634 @@
+module sound
+use math
+
+type Sound:
+    rate: i32 # frames per second, where a frame is one sample of each channel
+    channels: i32
+    samples: &list[f32] # frame by frame, from -1.0 to 1.0 (the sound owns it)
+
+type error SoundError:
+    reason: &strview
+
+operator +=(s: *&str, e: SoundError):
+    s.* += e.reason
+
+func free(s: Sound):
+    free(s.samples)
+
+priv LOOK_AHEAD = 1 << 18 # bytes that a decoder reads to find a block
+
+type SoundDecoder:
+    rate: i32
+    channels: i32
+    frames: i64 # in the whole sound; a damaged file can end before
+    data: &bytesview
+    lead: i64 # samples before the first that read_frames gives
+    at: i64 # in samples, from -lead
+    block: &listview[f32] = [] # decoded and not given yet
+    next: func(*SoundDecoder) -> &listview[f32] # decodes a block, from the start when at is there, and is empty at the end
+    state: *byte
+    floats: &list[f32] = heap([])
+    words: &list[u32] = heap([])
+
+func read_frames(d: *SoundDecoder, into: *&list[f32], frames: i64) -> i64:
+    from := max(d.at, 0)
+    to := from + clamp(frames, 0, d.frames - from / d.channels) * d.channels
+    while d.at < to:
+        if d.block.len == 0:
+            d.block = d.next(d)
+            if d.block.len == 0:
+                break
+        count := min(d.block.len, (0 if d.at < 0 else to) - d.at)
+        if d.at >= 0:
+            append(into, d.block[:count])
+        d.block = d.block[count:]
+        d.at += count
+    return (max(d.at, from) - from) / d.channels
+
+func rewind(d: *SoundDecoder):
+    d.at = -d.lead
+    d.block = []
+
+func free(d: *SoundDecoder):
+    free(d.state)
+    free(d.floats)
+    free(d.words)
+    d.* = SoundDecoder{rate = d.rate, channels = d.channels, frames = 0, data = [], next = d.next, state = 0 as *byte}
+
+priv func whole(d: SoundDecoder) -> Sound|SoundError:
+    defer free(d)
+    room := 64 * d.data.len # more than sound takes when it is not silence
+    most := max(room, 1 << 26) / d.channels
+    samples: &list[f32] = heap([])
+    reserve(samples, min(d.frames * d.channels, room))
+    if read_frames(d, samples, most) == most and most < d.frames:
+        free(samples)
+        return SoundError{"cannot decode more than " + most + " frames from " + d.data.len + " bytes; read them with a SoundDecoder"}
+    return Sound{d.rate, d.channels, samples}
+
+priv func new(kind: type $T) -> *$T:
+    p := calloc(1, @sizeof($T))
+    if p as u64 == 0:
+        out_of_memory()
+    return p as *$T
+
+priv func little(b: &bytesview, at: i64, size: i64) -> i64:
+    n := 0
+    for k in 0..size:
+        n = n or i64(b[at + k]) << 8 * k
+    return n
+
+priv PCM = 1
+priv FLOAT = 3
+priv A_LAW = 6
+priv MU_LAW = 7
+priv EXTENSIBLE = 0xfffe
+
+priv type Wav:
+    format: i64
+    size: i64 # of a sample, in bytes
+    at: i64
+    block: array[f32, 1024]
+
+func decode_wav(data: &bytesview) -> Sound|SoundError:
+    return whole(try wav_decoder(data))
+
+func wav_decoder(data: &bytesview) -> SoundDecoder|SoundError:
+    if not starts_with(view(data), "RIFF") or data.len < 12 or view(data[8:12]) != "WAVE":
+        return SoundError{"cannot read wav; the file does not start with a RIFF WAVE header"}
+    format := 0
+    channels := 0
+    rate := 0
+    size := 0
+    at := 12
+    while true:
+        if at + 8 > data.len:
+            return SoundError{"cannot read wav; the file ends before chunk data"}
+        name := view(data[at:at + 4])
+        length := min(little(data, at + 4, 4), data.len - at - 8) # a program that streams does not know the length
+        body := data[at + 8:at + 8 + length]
+        at += 8 + length + length % 2
+        switch name:
+        case "fmt ":
+            if length < 16:
+                return SoundError{"cannot read wav; chunk fmt has " + length + " bytes, needs at least 16"}
+            format = little(body, 0, 2)
+            channels = little(body, 2, 2)
+            rate = little(body, 4, 4)
+            stride := little(body, 12, 2)
+            bits := little(body, 14, 2)
+            if format == EXTENSIBLE and length >= 26:
+                format = little(body, 24, 2)
+            if channels == 0 or rate == 0 or rate > 0x7fff_ffff:
+                return SoundError{"cannot read wav; " + channels + (" channel" if channels == 1 else " channels") + " at " + rate + " Hz, expected at least 1 channel and rate 1 to 2^31 - 1"}
+            size = stride / channels
+            fits := stride % channels == 0 and bits <= size * 8
+            switch format:
+            case PCM:
+                fits = fits and size >= 1 and size <= 4
+            case FLOAT:
+                fits = fits and (size == 4 or size == 8)
+            case A_LAW, MU_LAW:
+                fits = fits and size == 1
+            case:
+                return SoundError{"cannot read wav; format " + format + " is not supported, only PCM, float, A-law, and mu-law"}
+            if not fits:
+                return SoundError{"cannot read wav; format " + format + " does not match " + channels + (" channel" if channels == 1 else " channels") + " of " + bits + "-bit samples in " + stride + "-byte frames"}
+        case "data":
+            if size == 0:
+                return SoundError{"cannot read wav; chunk fmt must appear before chunk data"}
+            w := new(Wav)
+            w.format = format
+            w.size = size
+            return SoundDecoder{rate = i32(rate), channels = i32(channels), frames = length / (channels * size), data = body, next = next_wav, state = w as *byte}
+
+priv func next_wav(d: *SoundDecoder) -> &listview[f32]:
+    w := d.state as *Wav
+    b := d.data
+    if d.at == -d.lead:
+        w.at = 0
+    count := min((b.len - w.at) / w.size, w.block.len)
+    for n in 0..count:
+        at := w.at + n * w.size
+        raw := little(b, at, w.size)
+        switch w.format:
+        case PCM:
+            if w.size == 1:
+                raw = raw xor 0x80
+            w.block[n] = f32(i32(raw << 32 - 8 * w.size)) / 2147483648.0
+        case FLOAT:
+            w.block[n] = u32(raw) as f32 if w.size == 4 else f32(raw as f64)
+        case A_LAW:
+            raw = raw xor 0x55
+            exponent := (raw >> 4) and 7
+            level := (raw and 15) * 2 + (33 if exponent > 0 else 1)
+            level = level << (max(exponent, 1) + 2)
+            w.block[n] = f32(level if raw >= 128 else -level) / 32768.0
+        case:
+            raw = raw xor 0xff
+            level := (((raw and 15) * 2 + 33) << ((raw >> 4) and 7) + 2) - 132
+            w.block[n] = f32(-level if raw >= 128 else level) / 32768.0
+    w.at += count * w.size
+    return w.block[:count]
+
+func encode_wav(s: Sound, bits: i64 = 16) -> &bytes:
+    size := bits / 8
+    channels := i64(s.channels)
+    length := s.samples.len * size
+    if bits != 16 and bits != 24 and bits != 32:
+        panic("cannot encode wav with " + bits + " bits; bit depth must be 16, 24, or 32 (float)")
+    if channels < 1 or channels * size > 0xffff or s.rate < 1 or s.samples.len % channels != 0:
+        panic("cannot encode wav with " + s.samples.len + " samples and " + channels + (" channel" if channels == 1 else " channels") + " at " + s.rate + " Hz; rate and channels must be at least 1, frame size at most 65535 bytes, and sample count a multiple of channels")
+    if length > 0xffff_ff00:
+        panic("cannot encode wav; sample data takes " + length + " bytes, must fit in 4 GiB")
+    out: &bytes = heap([])
+    reserve(out, 58 + length + length % 2)
+    append(out, "RIFF")
+    float := bits == 32
+    add_little(out, (50 if float else 36) + length + length % 2, 4)
+    append(out, "WAVEfmt ")
+    add_little(out, 18 if float else 16, 4)
+    add_little(out, FLOAT if float else PCM, 2)
+    add_little(out, channels, 2)
+    add_little(out, s.rate, 4)
+    add_little(out, s.rate * channels * size, 4)
+    add_little(out, channels * size, 2)
+    add_little(out, bits, 2)
+    if float:
+        append(out, "\0\0fact\x04\0\0\0")
+        add_little(out, s.samples.len / channels, 4)
+    append(out, "data")
+    add_little(out, length, 4)
+    largest := 1 << (bits - 1)
+    for x in s.samples:
+        if float:
+            add_little(out, x as u32, 4)
+        else:
+            add_little(out, clamp(i64(floor(f64(x) * f64(largest) + 0.5)), -largest, largest - 1), size)
+    if length % 2 == 1:
+        append(out, 0)
+    return out
+
+priv func add_little(out: *&bytes, n: i64, size: i64):
+    for k in 0..size:
+        append(out, byte(n >> 8 * k))
+
+priv KIND = 0xfffe_0c00 # the bits that the headers of one sound share: sync, version, layer and rate
+priv RATES: array[i64, 3] = [44100, 48000, 32000]
+priv KILOBITS: array[i64, 30] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] # of MPEG 2 and 2.5, then of MPEG 1
+priv LONG_BANDS: array[i64, 154] = [4, 4, 4, 4, 4, 4, 6, 6, 8, 8, 10, 12, 16, 20, 24, 28, 34, 42, 50, 54, 76, 158, 4, 4, 4, 4, 4, 4, 6, 6, 6, 8, 10, 12, 16, 18, 22, 28, 34, 40, 46, 54, 54, 192, 4, 4, 4, 4, 4, 4, 6, 6, 8, 10, 12, 16, 20, 24, 30, 38, 46, 56, 68, 84, 102, 26, 6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54, 6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 18, 22, 26, 32, 38, 46, 54, 62, 70, 76, 36, 6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54, 12, 12, 12, 12, 12, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 76, 90, 2, 2, 2, 2, 2] # widths, by rate
+priv SHORT_BANDS: array[i64, 91] = [4, 4, 4, 4, 6, 8, 10, 12, 14, 18, 22, 30, 56, 4, 4, 4, 4, 6, 6, 10, 12, 14, 16, 20, 26, 66, 4, 4, 4, 4, 6, 8, 12, 16, 20, 26, 34, 42, 12, 4, 4, 4, 6, 6, 8, 10, 14, 18, 26, 32, 42, 18, 4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 32, 44, 12, 4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 30, 40, 18, 8, 8, 8, 12, 16, 20, 24, 28, 36, 2, 2, 2, 26]
+priv SIZES: array[i64, 32] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3] # of the scale factors of MPEG 1, in bits: in the first bands, then in the rest
+priv PARTS: array[i64, 84] = [6, 5, 5, 5, 9, 9, 9, 9, 8, 9, 9, 9, 6, 5, 5, 5, 9, 9, 9, 9, 6, 9, 9, 9, 6, 5, 7, 3, 9, 9, 12, 6, 6, 9, 12, 6, 11, 10, 0, 0, 18, 18, 0, 0, 15, 18, 0, 0, 7, 7, 7, 0, 12, 12, 12, 0, 6, 15, 12, 0, 6, 6, 6, 3, 12, 9, 9, 6, 6, 12, 9, 6, 8, 8, 5, 0, 15, 12, 9, 0, 6, 18, 9, 0] # how many scale factors share a size, in long, short and mixed blocks
+priv PREEMPHASIS: array[i64, 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+priv TABLES: array[i64, 34] = [0, 64, 128, 192, 0, 256, 328, 394, 496, 598, 684, 828, 970, 1100, 0, 1536, 1918, 1918, 1918, 1918, 1918, 1918, 1918, 1918, 2352, 2352, 2352, 2352, 2352, 2352, 2352, 2352, 2726, 2790] # where the tree of each Huffman table starts, the last two for fours
+priv LINBITS: array[i64, 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11, 13]
+priv TREES: array[i16, 2854] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 785, 785, 785, 785, 785, 785, 785, 785, 784, 784, 784, 784, 784, 784, 784, 784, 513, 513, 513, 513, 513, 513, 513, 513, 513, 513, 513, 513, 513, 513, 513, 513, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 1570, 1568, 1313, 1313, 1298, 1298, 1282, 1282, 785, 785, 785, 785, 785, 785, 785, 785, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 1570, 1568, 1313, 1313, 1298, 1298, 1282, 1282, 769, 769, 769, 769, 769, 769, 769, 769, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 528, 528, 528, 528, 528, 528, 528, 528, 528, 528, 528, 528, 528, 528, 528, 528, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, -1026, 1555, -1089, -1121, 1569, 1554, 1568, 1538, 785, 785, 785, 785, 785, 785, 785, 785, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 563, 562, 291, 291, 305, 304, 259, 290, -1025, 1586, 1571, 1539, 1329, 1329, 1299, 1299, 1314, 1314, 1312, 1312, 1057, 1057, 1057, 1057, 1042, 1042, 1042, 1042, 1026, 1026, 1026, 1026, 784, 784, 784, 784, 784, 784, 784, 784, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 769, 769, 769, 769, 769, 769, 769, 769, 768, 768, 768, 768, 768, 768, 768, 768, 307, 304, -1028, -1283, -1410, -1473, -1506, -1569, -1601, 1569, 1298, 1298, 1568, 1538, 1041, 1041, 1041, 1041, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 1109, 1108, 1093, 1077, 851, 851, 836, 836, 850, 850, 805, 805, 593, 593, 593, 593, 533, 533, 848, 835, 517, 517, 820, 819, 578, 548, 321, 321, 276, 260, 576, 562, 547, 560, 305, 275, 259, 290, -1028, -1315, -1442, -1506, -1570, 1570, 1568, 1538, 1057, 1057, 1057, 1057, 1042, 1042, 1042, 1042, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 529, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, -1281, 1108, 821, 821, 1107, 1092, 850, 850, 805, 805, 848, 848, 593, 593, 593, 593, 341, 325, 533, 533, 835, 820, 773, 819, 578, 578, 548, 577, 276, 276, 576, 516, 562, 547, 561, 531, 560, 515, -1027, -1154, -1217, -1250, -1313, -1345, 1601, 1556, 1586, 1571, 1329, 1329, 1299, 1299, 1584, 1539, 1314, 1314, 1312, 1312, 1057, 1057, 1057, 1057, 1042, 1042, 1042, 1042, 1026, 1026, 1026, 1026, 785, 785, 785, 785, 785, 785, 785, 785, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 768, 768, 768, 768, 768, 768, 768, 768, 853, 852, 595, 595, 565, 565, 837, 848, 580, 594, 549, 593, 277, 323, 308, 308, 517, 576, 322, 292, 307, 260, -1028, -1412, -1668, -1923, -2051, -2178, -2241, -2273, 1569, 1554, 1568, 1538, 1041, 1041, 1041, 1041, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, -1281, -1313, -1345, 1140, 1095, 1125, 1110, 1139, 1079, 1124, -1377, 1078, 882, 882, 807, 807, 375, 374, 359, 373, 343, 358, 341, 325, 1094, 1136, 775, 775, 806, 806, 1108, 1107, 864, 864, 1077, 1092, 625, 625, 625, 625, 535, 535, 535, 535, 867, 867, 866, 866, 1106, 1061, 849, 849, 789, 789, 1091, 1076, 609, 609, 534, 534, 518, 518, 848, 773, 834, 804, 819, 832, 577, 577, 532, 532, 516, 562, 547, 560, 305, 275, 259, 290, -1028, -1316, -1570, -1635, -1763, -1890, -1954, -2019, -2146, -2209, 1585, 1555, -2241, 1570, 1298, 1298, 1057, 1057, 1057, 1057, 1312, 1312, 1282, 1282, 785, 785, 785, 785, 785, 785, 785, 785, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 1143, 1142, 1127, 1111, 1126, 1140, 1095, -1281, 1125, 1110, 883, 883, 823, 823, 868, 868, 373, 341, 1108, 1093, 1107, 1077, 626, 626, 626, 626, 551, 551, 551, 551, 838, 838, 880, 880, 279, 279, 625, 519, 611, 611, 566, 566, 518, 518, 836, 850, 805, 848, 593, 593, 294, 294, 294, 294, 610, 608, 353, 353, 278, 278, 533, 579, 517, 517, 820, 819, 578, 578, 548, 548, 577, 532, 576, 516, 306, 291, 304, 259, -1028, -1283, -1410, -1475, -1603, -1729, -1762, -1826, -1889, -1921, -1954, -2017, 1587, 1556, 1586, 1571, -2049, 1539, 1329, 1329, 1299, 1299, 1314, 1314, 1057, 1057, 1057, 1057, 1042, 1042, 1042, 1042, 1312, 1312, 1282, 1282, 1024, 1024, 1024, 1024, 785, 785, 785, 785, 785, 785, 785, 785, 784, 784, 784, 784, 784, 784, 784, 784, 769, 769, 769, 769, 769, 769, 769, 769, 1143, 1142, 871, 871, 885, 885, 855, 855, 870, 870, 884, 884, 839, 839, 854, 854, 613, 613, 627, 627, 823, 853, 626, 626, 551, 612, 582, 625, 535, 535, 880, 775, 611, 611, 566, 566, 596, 596, 581, 581, 580, 580, 864, 848, 354, 294, 278, 278, 609, 518, 595, 565, 594, 549, 337, 277, 323, 308, 517, 576, 322, 322, 292, 321, 260, 304, -1028, -4388, -5220, -5732, -6020, -6275, -6404, -6659, -6786, -6850, -6913, -6945, 1569, 1554, 1568, 1538, 1041, 1041, 1041, 1041, 1040, 1040, 1040, 1040, 769, 769, 769, 769, 769, 769, 769, 769, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, -1284, -2436, -2724, -2980, -3235, -3363, -3491, -3619, -3747, -3875, -4003, -4130, -4194, -4257, -4289, -4322, -1540, -1826, -1891, -2017, -2050, -2113, -2145, -2177, -2209, -2242, -2306, 1151, 1197, -2369, -2401, 1270, -1793, 1247, 990, 990, 767, 767, 767, 767, 766, 766, 766, 766, 765, 765, 765, 765, 495, 463, 750, 764, 749, 763, 703, 703, 748, 748, 717, 717, 1018, 926, 462, 477, 687, 732, 491, 491, 446, 505, 415, 430, 475, 445, 504, 399, 460, 460, 746, 745, 488, 488, 759, 743, 474, 459, 444, 367, 1166, 1269, 1241, 1181, 1119, 1150, 1226, 1211, 1268, 1103, -2689, 1087, 1011, 1011, 1240, 1165, 428, 366, 1010, 1010, 815, 815, 1254, 1225, 1008, 1008, 1180, 1253, 954, 954, 1239, 1149, 996, 996, 1164, 1133, 995, 995, 923, 923, 1209, 1194, 753, 753, 753, 753, 543, 543, 543, 543, 527, 527, 939, 862, 846, 968, 982, 830, 558, 558, 994, 992, 737, 737, 542, 542, 782, 981, 861, 967, 892, 980, 952, 907, 845, 937, 922, 966, 620, 620, 723, 723, 829, 951, 722, 722, 557, 557, 721, 721, 635, 635, 965, 860, 921, 935, 572, 572, 890, 889, 692, 692, 285, 285, 285, 285, 720, 525, 680, 650, 708, 588, 694, 619, 451, 450, 300, 437, 603, 664, 449, 449, -4642, -4706, -4770, -4834, -4898, -4962, -5026, 1067, 1201, 1051, -5089, -5121, -5153, -5185, 1186, 1066, 284, 284, 649, 704, 268, 268, 587, 678, 618, 663, 435, 435, 315, 315, 648, 677, 434, 434, 602, 662, 330, 330, 647, 632, 329, 329, 631, 615, 432, 267, 361, 420, 419, 314, 405, 345, 1185, 1050, -5473, 1034, -5505, 1081, -5537, -5569, 1170, 1065, -5601, 1155, 1080, -5633, -5665, -5697, 416, 390, 360, 404, 403, 389, 344, 374, 373, 343, 358, 372, 327, 357, 342, 311, 913, 913, 793, 793, 1168, 1033, 1156, 1096, 1063, -5985, 898, 898, 808, 808, 897, 897, 356, 326, 1139, 1138, 881, 881, 791, 791, 1109, 1136, 1031, 1123, 1078, 1108, 1093, 1122, 1062, 1107, 536, 536, 896, 776, 865, 790, 864, 774, 1077, 1092, 850, 850, 805, 805, 848, 848, 593, 593, 593, 593, 533, 533, 533, 533, 835, 820, 773, 834, 804, 819, 577, 577, 276, 276, 576, 516, 562, 547, 305, 305, 275, 304, 259, 290, -1028, -2308, -3140, -3620, -3940, -4196, -4452, -4708, -4963, -5091, -5218, -5283, -5410, -5475, -5602, -5667, -5794, -5857, -5889, -5922, -5985, -6017, 1556, -6049, 1586, 1571, -6081, 1585, 1555, 1539, 1314, 1314, 1313, 1313, 1298, 1298, 1312, 1312, 1282, 1282, 785, 785, 785, 785, 785, 785, 785, 785, 1040, 1040, 1040, 1040, 1025, 1025, 1025, 1025, 768, 768, 768, 768, 768, 768, 768, 768, -1283, -1411, -1538, -1602, -1666, -1730, -1794, -1859, -1985, -2018, -2081, -2113, -2145, -2178, -2241, -2273, 1023, 1022, 1007, 1021, 750, 750, 991, 1020, 975, 1005, 990, 1019, 703, 703, 1004, 974, 733, 762, 687, 747, 702, 732, 717, 761, 671, 686, 731, 701, 760, 655, 716, 745, 670, 759, 639, 730, 685, 685, 715, 715, 758, 758, 1002, 1008, 444, 367, 744, 654, 757, 729, 351, 487, 382, 458, 428, 443, 669, 728, 500, 500, 335, 499, 319, 397, -2561, -2594, -2657, -2689, -2721, -2753, -2785, -2817, -2849, -2881, -2913, -2945, -2977, -3009, -3042, -3105, 366, 498, 303, 303, 742, 527, 497, 287, 457, 412, 485, 442, 427, 350, 471, 381, 484, 334, 456, 396, 483, 470, 365, 318, 441, 411, 482, 426, 302, 481, 286, 286, 736, 526, 469, 349, -3393, -3425, 1101, -3457, -3489, -3521, 1085, 1069, -3553, 1233, 1207, 1147, 1053, -3585, 1116, 1192, 455, 380, 468, 440, 395, 425, 410, 454, 364, 467, 466, 464, 453, 269, 1162, 1220, 1100, 1206, 1131, -3873, 1219, 1084, 1191, 1146, 1130, -3905, 812, 812, 1218, 1205, 409, 448, 268, 432, 1115, 1217, 1176, 1161, 1052, 1204, 1099, 1190, 1203, 1175, 827, 827, 1145, 1160, 1202, 1189, 811, 811, 1114, 1201, 795, 795, 1035, 1174, 1129, 1188, 1098, 1159, 1144, 1187, 826, 826, 917, 917, 857, 857, 930, 930, 810, 810, 929, 929, 794, 794, 1184, 1034, 902, 902, 872, 872, 916, 916, 841, 841, 915, 915, 825, 825, 1143, 1168, 901, 901, 856, 856, 914, 886, 871, 809, 537, 537, 913, 777, 900, 840, 885, 855, 899, 824, 870, 884, 642, 552, 641, 536, 839, 896, 776, 869, 854, 883, 823, 868, 626, 551, 582, 625, 597, 597, 535, 535, 880, 775, 611, 611, 566, 596, 581, 610, 550, 550, 609, 609, 864, 774, 595, 595, 278, 278, 565, 580, 338, 293, 337, 277, 592, 517, 323, 323, 308, 322, 292, 307, 321, 320, 260, 304, -1028, -1476, -2340, -3492, -4996, -5668, -6084, -6340, -6595, -6723, -6849, -6882, 1569, 1554, 1568, 1538, 1041, 1041, 1041, 1041, 1040, 1040, 1040, 1040, 769, 769, 769, 769, 769, 769, 769, 769, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, -1281, -1313, -1345, -1377, 1274, -1409, -1441, 1272, 1271, 1151, 1270, 1135, 767, 767, 767, 767, 510, 495, 509, 479, 508, 463, 507, 447, 431, 505, 415, 399, 1269, 1119, 1012, 1012, 847, 847, 831, 831, 783, 783, 1267, -1732, 559, 559, 559, 559, -1987, -2114, 1262, -2177, 1259, 1244, -2209, 1258, 1228, -2241, -2273, 1196, -2305, 1253, 987, 987, 748, 748, 974, 989, 493, 493, 493, 493, 414, 414, 686, 669, 478, 446, 461, 445, 474, 429, 487, 458, 412, 471, 1010, 1010, 1008, 1008, 753, 753, 753, 753, 543, 543, 543, 543, -2596, -2852, -3108, -3363, 1001, 1001, 1227, 1212, 1256, 1166, 1241, 1150, 1211, 1240, 1165, 1254, 878, 878, 969, 969, 1210, 1195, 1118, 1149, 996, 996, 1102, 1224, 908, 908, 995, 995, 982, 982, 1133, 1209, 1179, 1194, 798, 798, 845, 845, 1163, 1178, 951, 951, 1147, 1037, 574, 574, 574, 574, 992, 782, 981, 861, 967, 892, 980, 952, -3747, -3875, -4003, -4130, -4194, -4259, -4386, -4450, -4514, -4578, -4642, -4705, -4738, -4802, -4866, -4930, 937, 966, 876, 979, 965, 860, 720, 720, 936, 906, 921, 964, 875, 935, 707, 707, 949, 920, 705, 705, 524, 524, 905, 919, 302, 302, 738, 737, 573, 722, 557, 541, 691, 691, 889, 904, 465, 465, 465, 465, 588, 694, 572, 634, 450, 450, 556, 603, 540, 704, 692, 587, 678, 618, 315, 315, 677, 602, 434, 434, 299, 433, 283, 283, 688, 523, 662, 617, 676, 586, 647, 632, 314, 314, 675, 661, 418, 418, -5250, -5314, -5378, 1066, 1185, -5441, -5473, -5505, 1170, 1065, -5537, 1169, 1049, -5569, -5601, -5633, 601, 646, 282, 282, 616, 631, 329, 329, 660, 629, 374, 374, 416, 266, 403, 313, 389, 344, 359, 400, 265, 388, 328, 343, 387, 312, -5921, 1064, -5953, 1153, 1048, 1032, -5985, 1139, 1079, -6017, 1138, 1063, -6049, 1136, 881, 881, 358, 386, 372, 327, 384, 357, 342, 356, 326, 341, 791, 791, 1031, 1123, 1078, 1108, 1093, 1122, 806, 806, 865, 865, 790, 790, 1120, 1030, 821, 821, 1107, 1092, 850, 850, 805, 805, 533, 533, 533, 533, 849, 849, 848, 848, 835, 820, 773, 834, 804, 819, 577, 577, 532, 532, 832, 772, 562, 562, 547, 547, 305, 275, 560, 515, 290, 290, -1026, -1090, -1154, -1217, -1250, -1313, -1345, -1377, -1409, -1441, -1474, -1540, 1279, 1279, 1279, 1279, -2244, -2724, -2980, -3236, -3524, -3876, -4132, -4387, -4515, -4643, -4772, -5028, -5282, -5346, -5410, -5475, -5603, -5730, -5793, -5825, -5858, -5921, 1585, 1555, -5953, 1570, 1313, 1313, 1298, 1298, 1568, 1538, 1041, 1041, 1041, 1041, 1040, 1040, 1040, 1040, 1025, 1025, 1025, 1025, 1024, 1024, 1024, 1024, 766, 751, 765, 735, 764, 719, 763, 703, 431, 431, 762, 761, 415, 399, 760, 759, 383, 383, 502, 367, 501, 351, 500, 335, 499, 319, 498, 303, 287, 287, 753, 527, 1008, 1008, -1793, -1825, -1857, -1889, -1921, -1953, -1985, -2017, -2049, -2081, -2113, -2145, -2177, -2209, 494, 493, 478, 492, 462, 477, 491, 446, 476, 461, 490, 430, 475, 445, 460, 489, 414, 474, 429, 459, 444, 488, 398, 473, 413, 487, 382, 458, -2497, -2529, -2562, 1134, -2625, 1180, 1253, 1195, 1118, -2657, 1149, 1102, 1224, 1164, -2689, 1251, 428, 443, 472, 397, 736, 526, 464, 464, 486, 457, 442, 471, 484, 482, 1238, 1133, 1086, 1209, 1179, 1194, 1070, 1249, 1054, 1237, 1117, 1223, 1148, 1236, 1208, 1163, 1101, 1193, 1178, 1222, 1132, 1235, 1085, 1234, 1069, 1233, 1207, 1147, 1053, 1221, 1116, 1192, 1162, 1177, 1220, 1100, 1206, 1131, -3489, 1219, 1084, 1191, 1146, 1218, 1068, 1205, 1115, 1217, 269, 448, 1176, 1161, 1052, 1204, -3777, 1203, -3809, 1185, 843, 843, 1190, 1130, 1175, 1145, -3841, 1033, 268, 432, 267, 416, 266, 400, 827, 827, 904, 904, 1202, 1189, 811, 811, 1114, 1201, 1051, 1174, 873, 873, 842, 842, 1188, 1159, 888, 888, 931, 931, 826, 826, 917, 917, 857, 857, 930, 930, 810, 810, 794, 902, 872, 887, 916, 841, 915, 825, 901, 856, 914, 886, 871, 809, 913, 793, 900, 840, 885, 855, 899, 824, 870, 898, 808, 808, 897, 897, 884, 884, 839, 839, 792, 792, 1152, 1032, 869, 869, 854, 854, 881, 881, 1136, 1031, 567, 567, 567, 567, 883, 883, 882, 882, 551, 551, 551, 551, 612, 582, 597, 535, 611, 566, 596, 581, 610, 550, 609, 534, 864, 774, 595, 595, 565, 565, 580, 580, 594, 594, 549, 549, 593, 593, 848, 773, 277, 277, 579, 564, 322, 292, 307, 321, 276, 276, 576, 516, 306, 291, 304, 259, 1547, 1551, 1549, 1550, 1543, 1541, 1289, 1289, 1286, 1286, 1283, 1283, 1290, 1290, 1292, 1292, 1026, 1026, 1026, 1026, 1025, 1025, 1025, 1025, 1028, 1028, 1028, 1028, 1032, 1032, 1032, 1032, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 1039, 1039, 1039, 1039, 1038, 1038, 1038, 1038, 1037, 1037, 1037, 1037, 1036, 1036, 1036, 1036, 1035, 1035, 1035, 1035, 1034, 1034, 1034, 1034, 1033, 1033, 1033, 1033, 1032, 1032, 1032, 1032, 1031, 1031, 1031, 1031, 1030, 1030, 1030, 1030, 1029, 1029, 1029, 1029, 1028, 1028, 1028, 1028, 1027, 1027, 1027, 1027, 1026, 1026, 1026, 1026, 1025, 1025, 1025, 1025, 1024, 1024, 1024, 1024] # by the next 6 bits: size << 8 or symbol, or -(place << 4 or bits) of more entries
+priv ALIAS: array[f64, 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+priv WINDOW: array[i32, 257] = [0, -1, -1, -1, -1, -1, -1, -2, -2, -2, -2, -3, -3, -4, -4, -5, -5, -6, -7, -7, -8, -9, -10, -11, -13, -14, -16, -17, -19, -21, -24, -26, -29, -31, -35, -38, -41, -45, -49, -53, -58, -63, -68, -73, -79, -85, -91, -97, -104, -111, -117, -125, -132, -139, -147, -154, -161, -169, -176, -183, -190, -196, -202, -208, -213, -218, -222, -225, -227, -228, -228, -227, -224, -221, -215, -208, -200, -189, -177, -163, -146, -127, -106, -83, -57, -29, 2, 36, 72, 111, 153, 197, 244, 294, 347, 401, 459, 519, 581, 645, 711, 779, 848, 919, 991, 1064, 1137, 1210, 1283, 1356, 1428, 1498, 1567, 1634, 1698, 1759, 1817, 1870, 1919, 1962, 2001, 2032, 2057, 2075, 2085, 2087, 2080, 2063, 2037, 2000, 1952, 1893, 1822, 1739, 1644, 1535, 1414, 1280, 1131, 970, 794, 605, 402, 185, -45, -288, -545, -814, -1095, -1388, -1692, -2006, -2330, -2663, -3004, -3351, -3705, -4063, -4425, -4788, -5153, -5517, -5879, -6237, -6589, -6935, -7271, -7597, -7910, -8209, -8491, -8755, -8998, -9219, -9416, -9585, -9727, -9838, -9916, -9959, -9966, -9935, -9863, -9750, -9592, -9389, -9139, -8840, -8492, -8092, -7640, -7134, -6574, -5959, -5288, -4561, -3776, -2935, -2037, -1082, -70, 998, 2122, 3300, 4533, 5818, 7154, 8540, 9975, 11455, 12980, 14548, 16155, 17799, 19478, 21189, 22929, 24694, 26482, 28289, 30112, 31947, 33791, 35640, 37489, 39336, 41176, 43006, 44821, 46617, 48390, 50137, 51853, 53534, 55178, 56778, 58333, 59838, 61289, 62684, 64019, 65290, 66494, 67629, 68692, 69679, 70590, 71420, 72169, 72835, 73415, 73908, 74313, 74630, 74856, 74992, 75038] # of the synthesis in 1 / 65536, whose second half mirrors the first
+
+priv type Frame:
+    word: u32 # its header
+    mpeg1: bool
+    rate: i64
+    channels: i64
+    at: i64
+    side: i64
+    body: i64
+    end: i64
+
+priv type Granule:
+    size: i64 # of its scale factors and lines, in bits
+    pairs: i64 # of lines, before the small values
+    gain: i64
+    packed: i64 # the sizes of its scale factors
+    block: i64 # 0 long, 1 start, 2 short, 3 stop
+    mixed: bool
+    tables: array[i64, 3]
+    subgains: array[i64, 3]
+    stops: array[i64, 3] # where each table stops
+    emphasis: bool
+    coarse: bool
+    fours: i64 # the table of the small values
+    plain: i64 # subbands of the long part of a mixed block
+    longs: i64 # its long bands
+    bands: i64
+    ends: array[i64, 39]
+
+priv type Mp3:
+    start: i64 # of the first frame with sound
+    like: u32
+    free_size: i64 # of a frame in a stream of free format
+    at: i64
+    main: array[byte, 4608] # of a frame, after what it takes from past frames
+    kept: i64
+    rings: array[f32, 2048]
+    slots: array[i64, 2]
+    overlaps: array[f32, 1152]
+    block: array[f32, 2304]
+    powers: array[f32, 8208] # n ^ (4 / 3)
+    gains: array[f32, 512] # 2 ^ (n / 4 - 100)
+    keeps: array[f32, 8]
+    leaks: array[f32, 8]
+    slopes: array[f32, 144] # by the type of the block
+    long: array[f32, 432]
+    short: array[f32, 48]
+    even: array[f32, 256]
+    odd: array[f32, 256]
+    window: array[f32, 512]
+
+priv type Bits:
+    data: &bytesview
+    at: i64 = 0
+    buffer: u64 = 0
+    count: i64 = 0
+
+func decode_mp3(data: &bytesview) -> Sound|SoundError:
+    return whole(try mp3_decoder(data))
+
+func mp3_decoder(data: &bytesview) -> SoundDecoder|SoundError:
+    start := 0
+    while tag_size(data, start) > 0:
+        start += tag_size(data, start)
+    free_size := 0
+    if start + 4 <= data.len and data[start + 2] < 16: # without a bit rate, only the next headers tell the size
+        for size in 24..4096:
+            one := frame_at(data, start, size, 0) ifnull continue
+            two := frame_at(data, one.end, size, one.word) ifnull continue
+            if frame_at(data, two.end, size, one.word) is Frame:
+                free_size = size
+                break
+    f := next_frame(data, start, free_size, 0) ifnull return SoundError{"cannot read mp3; the file has no MPEG layer III frames"}
+    start = f.at
+    claimed := 0
+    delay := -1
+    padding := 0
+    tag := data[f.at + 4 + f.body - f.side:f.end]
+    if starts_with(view(tag), "Xing") or starts_with(view(tag), "Info"):
+        start = f.end
+        at := 8
+        for k in 0..4:
+            if tag.len >= 12 and ((tag[7] >> k) and 1) != 0:
+                if k == 0:
+                    claimed = big(tag, 8, 4)
+                at += 100 if k == 2 else 4
+        if at + 24 <= tag.len and (starts_with(view(tag[at:]), "LAME") or starts_with(view(tag[at:]), "Lav")):
+            delay = big(tag, at + 21, 3) >> 12
+            padding = big(tag, at + 21, 3) and 0xfff
+    elif f.at + 40 <= f.end and view(data[f.at + 36:f.at + 40]) == "VBRI":
+        start = f.end
+    count := 0
+    at := start
+    while true:
+        next := next_frame(data, at, free_size, f.word) ifnull break
+        count += 1
+        at = next.end
+    frames := count * (1152 if f.mpeg1 else 576)
+    lead := 0
+    if delay >= 0:
+        lead = min(delay + 529, frames) # a decoder is 529 frames late
+        frames -= clamp(delay + padding, lead, frames) if claimed == count else lead
+    m := new(Mp3)
+    m.start = start
+    m.like = f.word
+    m.free_size = free_size
+    for n in 0..8208:
+        m.powers[n] = f32(pow(f64(n), 4.0 / 3.0))
+    for n in 0..512:
+        m.gains[n] = f32(pow(2.0, f64(n) / 4.0 - 100.0))
+        k := min(n, 512 - n)
+        mirrored := n > 256 and n % 64 != 0
+        m.window[n] = f32(-WINDOW[k] if mirrored != (k / 64 % 2 == 1) else WINDOW[k]) / 65536.0
+    for k in 0..8:
+        m.keeps[k] = f32(1.0 / hypot(1.0, ALIAS[k]))
+        m.leaks[k] = f32(ALIAS[k] / hypot(1.0, ALIAS[k]))
+    for n in 0..36:
+        angle := PI / 36.0 * (f64(n) + 0.5)
+        start_slope := f32(sin(angle) if n < 18 else 1.0 if n < 24 else max(sin(3.0 * angle - 1.5 * PI), 0.0))
+        m.slopes[n] = f32(sin(angle))
+        m.slopes[36 + n] = start_slope
+        m.slopes[72 + n] = f32(sin(3.0 * angle))
+        m.slopes[143 - n] = start_slope
+    cosines(m.long[:], 18, 72.0, 1)
+    cosines(m.short[:], 6, 24.0, 1)
+    cosines(m.even[:], 16, 64.0, 0)
+    cosines(m.odd[:], 16, 64.0, 1)
+    return SoundDecoder{rate = i32(f.rate), channels = i32(f.channels), frames = frames, data = data, lead = lead * f.channels, at = -lead * f.channels, next = next_mp3, state = m as *byte}
+
+priv func next_mp3(d: *SoundDecoder) -> &listview[f32]:
+    m := d.state as *Mp3
+    b := d.data
+    if d.at == -d.lead:
+        m.at = m.start
+        m.kept = 0
+        m.rings = []
+        m.overlaps = []
+    f := next_frame(b, m.at, m.free_size, m.like) ifnull return []
+    m.at = f.end
+    channels := f.channels
+    parts := 2 if f.mpeg1 else 1
+    row := i64((f.word >> 10) and 3)
+    if f.rate < 16000:
+        row = 6 if f.rate == 8000 else 5 # 11025 and 12000 Hz have the bands of 16000
+    elif not f.mpeg1:
+        row += 3
+    joint := ((f.word >> 6) and 3) == 1
+    intensity := joint and (f.word and 0x10) != 0
+    mid_side := joint and (f.word and 0x20) != 0
+    side := Bits{data = b[f.side:f.body]}
+    from := m.kept - take(side, 9 if f.mpeg1 else 8)
+    _ = take(side, (5 if channels == 1 else 3) if f.mpeg1 else channels)
+    shared: array[i64, 2]
+    for c in 0..channels:
+        shared[c] = take(side, 4 if f.mpeg1 else 0)
+    intact := from >= 0
+    size := 0
+    granules: array[Granule, 4]
+    for n in 0..parts * channels:
+        g := ptr(granules[n])
+        g.size = take(side, 12)
+        g.pairs = take(side, 9)
+        g.gain = take(side, 8)
+        g.packed = take(side, 4 if f.mpeg1 else 9)
+        switched := take(side, 1) == 1
+        first_bands := 0
+        next_bands := 0
+        if switched:
+            g.block = take(side, 2)
+            g.mixed = take(side, 1) == 1
+            g.tables = [take(side, 5), take(side, 5), 0]
+            g.subgains = [take(side, 3), take(side, 3), take(side, 3)]
+        else:
+            g.tables = [take(side, 5), take(side, 5), take(side, 5)]
+            first_bands = take(side, 4)
+            next_bands = take(side, 3)
+        g.emphasis = take(side, 1 if f.mpeg1 else 0) == 1
+        g.coarse = take(side, 1) == 1
+        g.fours = 32 + take(side, 1)
+        size += g.size
+        intact = intact and g.pairs <= 288 and not (switched and g.block == 0)
+        if g.mixed:
+            g.plain = 4 if row == 6 else 2
+        g.longs = 22
+        if g.block == 2:
+            g.longs = (8 if f.mpeg1 else 6) if g.mixed else 0
+        end := 0
+        for k in 0..g.longs:
+            end += LONG_BANDS[row * 22 + k]
+            g.ends[k] = end
+        g.bands = g.longs
+        while end < 576:
+            for w in 0..3:
+                end += SHORT_BANDS[row * 13 + (3 if g.mixed else 0) + (g.bands - g.longs) / 3]
+                g.ends[g.bands] = end
+                g.bands += 1
+        g.stops = [576, 576, 576]
+        if not switched:
+            g.stops = [g.ends[first_bands], g.ends[min(first_bands + next_bands + 1, 21)], 576]
+        elif g.block != 2:
+            g.stops[0] = g.ends[7]
+        else:
+            g.stops[0] = g.plain * 18 if g.mixed else g.ends[8]
+    for x in b[f.body:f.end]:
+        m.main[m.kept] = x
+        m.kept += 1
+    intact = intact and from * 8 + size <= m.kept * 8
+    bits := Bits{data = m.main[:m.kept], at = from}
+    scales: array[array[i64, 39], 2]
+    limits: array[i64, 39]
+    for part in 0..parts:
+        lines: array[f32, 1152]
+        for c in 0..channels:
+            if not intact:
+                break
+            g := ptr(granules[part * channels + c])
+            x := lines[576 * c:576 * c + 576]
+            stop := bits.at * 8 - bits.count + g.size
+            n := g.packed
+            kind := 0
+            sizes: array[i64, 4]
+            if f.mpeg1:
+                sizes = [SIZES[n], SIZES[n], SIZES[16 + n], SIZES[16 + n]]
+            elif c == 1 and intensity:
+                n = n / 2
+                if n < 180:
+                    kind = 4
+                    sizes = [n / 36, n % 36 / 6, n % 6, 0]
+                elif n < 244:
+                    kind = 5
+                    n -= 180
+                    sizes = [n >> 4, (n >> 2) and 3, n and 3, 0]
+                else:
+                    kind = 6
+                    n -= 244
+                    sizes = [n / 3, n % 3, 0, 0]
+            elif n < 400:
+                kind = 1
+                sizes = [(n >> 4) / 5, (n >> 4) % 5, (n >> 2) and 3, n and 3]
+            elif n < 500:
+                kind = 2
+                n -= 400
+                sizes = [(n >> 2) / 5, (n >> 2) % 5, n and 3, 0]
+            else:
+                kind = 3
+                n -= 500
+                sizes = [n / 3, n % 3, 0, 0]
+                g.emphasis = true
+            shape := (2 if g.mixed else 1) if g.block == 2 else 0
+            band := 0
+            for k in 0..4:
+                for i in 0..PARTS[(kind * 3 + shape) * 4 + k]:
+                    if part == 0 or shape > 0 or ((shared[c] << k) and 8) == 0:
+                        scales[c][band] = take(bits, sizes[k])
+                        limits[band] = 7 if f.mpeg1 else (1 << sizes[k]) - 1
+                    band += 1
+            for k in band..39:
+                scales[c][k] = 0
+            at := 0
+            for k in 0..3:
+                while at < min(g.stops[k], 2 * g.pairs):
+                    pair := symbol(bits, TABLES[g.tables[k]])
+                    for i in 0..2:
+                        value := (pair >> 4 * i) and 15
+                        if value == 15:
+                            value += take(bits, LINBITS[g.tables[k]])
+                        if value > 0:
+                            x[at + i] = -m.powers[value] if take(bits, 1) == 1 else m.powers[value]
+                    at += 2
+            while at <= 572 and bits.at * 8 - bits.count < stop:
+                four := symbol(bits, TABLES[g.fours])
+                for i in 0..4:
+                    if ((four << i) and 8) != 0:
+                        x[at + i] = -1.0 if take(bits, 1) == 1 else 1.0
+                if bits.at * 8 - bits.count > stop:
+                    x[at:at + 4] = simd[f32, 4](0.0)
+                at += 4
+            line := 0
+            for k in 0..g.bands:
+                scale := scales[c][k]
+                power := 400 + g.gain - 210
+                if k >= g.longs:
+                    power -= 8 * g.subgains[(k - g.longs) % 3]
+                elif g.emphasis:
+                    scale += PREEMPHASIS[k]
+                power -= scale * (4 if g.coarse else 2)
+                while line < min(g.ends[k], at):
+                    x[line] *= m.gains[power]
+                    line += 1
+            bits = Bits{data = bits.data, at = stop / 8}
+            _ = take(bits, stop % 8)
+        g := ptr(granules[part * channels + channels - 1])
+        left := lines[:576]
+        right := lines[576:]
+        last: array[i64, 3] = [-1, -1, -1] # by window, the last band of the right with sound; the rest only have a place
+        line := 0
+        for k in 0..g.bands:
+            while intensity and line < g.ends[k]:
+                if right[line] != 0.0:
+                    last[(k - g.longs) % 3 if k >= g.longs else 0] = k
+                line += 1
+        step := 3 if g.block == 2 else 1
+        for k in g.bands - step..g.bands: # the last band is where the one before is, or in the middle
+            before := k - step
+            placed := before > last[(before - g.longs) % 3 if step == 3 else 0]
+            scales[1][k] = scales[1][before] if placed else 3 if f.mpeg1 else 0
+            limits[k] = limits[before] if placed else 7
+        line = 0
+        for k in 0..g.bands:
+            place := scales[1][k]
+            spread := intensity and place < limits[k] and k > (last[(k - g.longs) % 3] if k >= g.longs else max(last[0], max(last[1], last[2])))
+            to_left: f32 = 1.0
+            to_right: f32 = 1.0
+            if spread and f.mpeg1:
+                angle := PI / 12.0 * f64(place)
+                to_left = f32(sin(angle) / (sin(angle) + cos(angle)))
+                to_right = 1.0 - to_left
+            elif spread:
+                to_right = m.gains[400 - (place + 1) / 2 * (1 + (g.packed and 1))]
+                if place % 2 == 1:
+                    to_left, to_right = to_right, to_left
+            while (intensity or mid_side) and line < g.ends[k]:
+                x := left[line]
+                y := right[line]
+                if spread:
+                    left[line] = x * to_left
+                    right[line] = x * to_right
+                elif mid_side:
+                    left[line] = (x + y) * 0.70710678
+                    right[line] = (x - y) * 0.70710678
+                line += 1
+        for c in 0..channels:
+            z := ptr(granules[part * channels + c])
+            x := lines[576 * c:576 * c + 576]
+            for k in z.longs..z.bands:
+                start := z.ends[k - 1] if k > 0 else 0
+                width := z.ends[k] - start
+                if (k - z.longs) % 3 == 0: # the three windows of a band, that are now one after the other
+                    woven: array[f32, 576]
+                    for i in 0..3 * width:
+                        woven[i % width * 3 + i / width] = x[start + i]
+                    for i in 0..3 * width:
+                        x[start + i] = woven[i]
+            top := 576
+            while top > 0 and x[top - 1] == 0.0:
+                top -= 1
+            edges := min((top + 17) / 18, max(z.plain - 1, 0) if z.block == 2 else 31)
+            for k in 1..edges + 1:
+                for i in 0..8:
+                    low := x[18 * k - 1 - i]
+                    high := x[18 * k + i]
+                    x[18 * k - 1 - i] = low * m.keeps[i] - high * m.leaks[i]
+                    x[18 * k + i] = high * m.keeps[i] + low * m.leaks[i]
+            times: array[f32, 576]
+            for s in 0..32:
+                kind := 0 if s < z.plain else z.block
+                wave: array[f32, 36]
+                if 18 * s >= top and s > edges:
+                    pass
+                elif kind == 2:
+                    for w in 0..3:
+                        third: array[f32, 6]
+                        for i in 0..6:
+                            third[i] = x[18 * s + 3 * i + w]
+                        inverse(m.short[:], third[:], m.slopes[72:84], wave[6 + 6 * w:18 + 6 * w])
+                else:
+                    inverse(m.long[:], x[18 * s:18 * s + 18], m.slopes[36 * kind:36 * kind + 36], wave[:])
+                overlap := m.overlaps[(32 * c + s) * 18:(32 * c + s) * 18 + 18]
+                for i in 0..18:
+                    y := wave[i] + overlap[i]
+                    times[32 * i + s] = -y if s % 2 == 1 and i % 2 == 1 else y
+                    overlap[i] = wave[18 + i]
+            ring := m.rings[1024 * c:1024 * c + 1024]
+            for i in 0..18:
+                sums: array[f32, 16]
+                differences: array[f32, 16]
+                for k in 0..16:
+                    sums[k] = times[32 * i + k] + times[32 * i + 31 - k]
+                    differences[k] = times[32 * i + k] - times[32 * i + 31 - k]
+                evens: array[f32, 16]
+                odds: array[f32, 16]
+                combine(m.even[:], sums[:], evens[:])
+                combine(m.odd[:], differences[:], odds[:])
+                slot := (m.slots[c] + 15) % 16
+                m.slots[c] = slot
+                v := ring[64 * slot:64 * slot + 64]
+                for k in 0..32:
+                    y := odds[k / 2] if k % 2 == 1 else evens[k / 2]
+                    v[48 - k] = -y
+                    v[48 + k if k < 16 else k - 16] = -y if k < 16 else y
+                pcm: array[f32, 32]
+                for j in 0..4:
+                    sum := simd[f32, 8](0.0)
+                    for k in 0..16:
+                        past := ptr(ring[((slot + k) and 15) * 64 + (k and 1) * 32 + 8 * j]) as *simd[f32, 8]
+                        sum = sum + past.* * (ptr(m.window[32 * k + 8 * j]) as *simd[f32, 8]).*
+                    pcm[8 * j:8 * j + 8] = sum
+                at := (18 * part + i) * 32
+                for k, y in pcm: # a file can change its channels, the decoder cannot
+                    if channels == d.channels:
+                        m.block[(at + k) * channels + c] = y
+                    elif channels == 1:
+                        m.block[2 * (at + k)] = y
+                        m.block[2 * (at + k) + 1] = y
+                    else:
+                        m.block[at + k] = 0.5 * y + (m.block[at + k] if c == 1 else 0.0)
+    kept := min(m.kept, 511)
+    for k in 0..kept:
+        m.main[k] = m.main[m.kept - kept + k]
+    m.kept = kept
+    return m.block[:576 * parts * i64(d.channels)]
+
+priv func cosines(matrix: &listslice[f32], size: i64, period: f64, first: i64):
+    for n in 0..size:
+        for k in 0..size:
+            matrix[(n / 8 * size + k) * 8 + n % 8] = f32(cos(PI / period * f64((2 * n + first) * (2 * k + 1))))
+
+priv func combine(matrix: &listview[f32], x: &listview[f32], into: &listslice[f32]):
+    for j in 0..matrix.len / x.len / 8:
+        rows := matrix[8 * j * x.len:8 * (j + 1) * x.len]
+        sum := simd[f32, 8](0.0)
+        for k, y in x:
+            sum = sum + (ptr(rows[8 * k:].*) as *simd[f32, 8]).* * y
+        into[8 * j:8 * j + 8] = sum
+
+# the inverse of the transform, where the halves of a block mirror themselves, under its window
+priv func inverse(matrix: &listview[f32], x: &listview[f32], slope: &listview[f32], into: &listslice[f32]):
+    half: array[f32, 24]
+    combine(matrix, x, half[:])
+    quarter := x.len / 2
+    for i in 0..quarter:
+        near := half[quarter + i]
+        far := half[quarter - 1 - i]
+        into[i] += near * slope[i]
+        into[2 * quarter - 1 - i] -= near * slope[2 * quarter - 1 - i]
+        into[2 * quarter + i] -= far * slope[2 * quarter + i]
+        into[4 * quarter - 1 - i] -= far * slope[4 * quarter - 1 - i]
+
+priv inline func symbol(bits: *Bits, tree: i64) -> i64:
+    fill(bits)
+    width := 6
+    entry := i64(TREES[tree + i64(bits.buffer >> 58)])
+    while entry < 0:
+        bits.buffer = bits.buffer << width
+        bits.count -= width
+        width = -entry and 15
+        entry = TREES[tree + (-entry >> 4) + i64(bits.buffer >> (64 - width))]
+    bits.buffer = bits.buffer << (entry >> 8)
+    bits.count -= entry >> 8
+    return entry and 255
+
+priv inline func take(bits: *Bits, size: i64) -> i64:
+    fill(bits)
+    value := i64(bits.buffer >> 1 >> (63 - size))
+    bits.buffer = bits.buffer << size
+    bits.count -= size
+    return value
+
+# past the end of the data it reads zeros
+priv inline func fill(bits: *Bits):
+    if bits.count < 48:
+        more(bits)
+
+priv func more(bits: *Bits):
+    while bits.count <= 56:
+        if bits.at < bits.data.len:
+            bits.buffer = bits.buffer or u64(bits.data[bits.at]) << (56 - bits.count)
+        bits.at += 1
+        bits.count += 8
+
+# the frame at that place, or the first one after it that another frame follows
+priv func next_frame(b: &bytesview, from: i64, free_size: i64, like: u32) -> Frame?:
+    start := from
+    while tag_size(b, start) > 0:
+        start += tag_size(b, start)
+    for at in start..min(start + LOOK_AHEAD, b.len):
+        f := frame_at(b, at, free_size, like) ifnull continue
+        if at == start and like != 0 or f.end + 4 > b.len or tag_size(b, f.end) > 0 or frame_at(b, f.end, free_size, f.word) is Frame:
+            return f
+    return null
+
+priv func frame_at(b: &bytesview, at: i64, free_size: i64, like: u32) -> Frame?:
+    if at + 4 > b.len or b[at] != 0xff:
+        return null
+    word := u32(big(b, at, 4))
+    version := (word >> 19) and 3
+    speed := (word >> 12) and 15
+    rate := (word >> 10) and 3
+    if word >> 21 != 0x7ff or version == 1 or ((word >> 17) and 3) != 1 or speed == 15 or rate == 3:
+        return null
+    if like != 0 and (word and KIND) != (like and KIND):
+        return null
+    f := Frame{word, version == 3, RATES[rate] >> (4 - version) / 2, 1 if ((word >> 6) and 3) == 3 else 2, at, at, at, at}
+    f.side = at + (4 if (word and 0x1_0000) != 0 else 6)
+    f.body = f.side + ((17 if f.channels == 1 else 32) if f.mpeg1 else 9 if f.channels == 1 else 17)
+    size := free_size
+    if speed > 0:
+        size = (144_000 if f.mpeg1 else 72_000) * KILOBITS[speed + (15 if f.mpeg1 else 0)] / f.rate
+    f.end = at + size + ((word >> 9) and 1)
+    if f.body > f.end or f.end > b.len:
+        return null
+    return f
+
+priv func tag_size(b: &bytesview, at: i64) -> i64:
+    if at + 32 > b.len:
+        return 0
+    start := view(b[at:at + 8])
+    if starts_with(start, "TAG"):
+        return 128
+    if starts_with(start, "ID3"):
+        size := 0
+        for k in 6..10:
+            size = size << 7 or (b[at + k] and 127)
+        return size + (20 if (b[at + 5] and 16) != 0 else 10)
+    if start == "APETAGEX":
+        return 32 + little(b, at + 12, 4)
+    return 0
+
+priv func big(b: &bytesview, at: i64, size: i64) -> i64:
+    n := 0
+    for k in 0..size:
+        n = n << 8 or b[at + k]
+    return n
+
+priv QUICK_BITS = 10 # of a code word, that find its entry at once
+priv QUICKS = 1 << QUICK_BITS
+priv MOST_VALUES = 1 << 20 # in the code books of a file
+priv DAMAGED = "cannot read ogg; the Vorbis setup header is damaged"
+priv RANGES: array[i64, 4] = [256, 128, 86, 64] # of the heights of a floor, by its multiplier
+priv RANGE_BITS: array[i64, 4] = [8, 7, 7, 6]
+priv PLACES: array[i64, 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 2, 1, 3, 4, 0, 0, 0, 0, 2, 1, 4, 5, 3, 0, 0, 0, 2, 1, 5, 6, 4, 3, 0, 0, 2, 1, 6, 7, 4, 5, 3] # of the channels of 1 to 8, in the order of a wav
+
+priv type Page:
+    at: i64
+    segments: i64
+    body: i64
+    end: i64
+    flags: u8 # 1 goes on with a packet, 2 is the first, 4 the last
+    granule: i64 # the frames until its end, or -1
+    serial: i64
+    sequence: i64
+
+priv type Cursor:
+    page: Page
+    segment: i64
+    at: i64
+    more: bool # the packet goes on in the next page
+
+priv type Book:
+    dims: i64
+    entries: i64
+    quicks: i64 # in words, by the next bits: entry << 6 or size, or 0 for a longer code word
+    longs: i64 # in words, the longer code words in order, each with its entry << 6 or size
+    count: i64
+    values: i64 # in floats, or -1 without vectors
+
+priv type Floor:
+    kind: i64
+    parts: i64
+    books: array[i16, 128] # of kind 0 by part, of kind 1 by class and subclass, where -1 is none
+    order: i64
+    rate: i64
+    map_size: i64
+    amplitude_bits: i64
+    offset: i64
+    classes: array[u8, 31] # from here on of kind 1, by part
+    dims: array[u8, 16] # by class
+    bits: array[u8, 16]
+    masters: array[u8, 16]
+    multiplier: i64
+    points: i64
+    xs: array[i64, 65]
+    sorted: array[u8, 65]
+    lows: array[u8, 65]
+    highs: array[u8, 65]
+
+priv type Residue:
+    kind: i64
+    from: i64
+    to: i64
+    size: i64 # of a part
+    classes: i64
+    book: i64
+    books: array[i16, 512] # by class and pass, where -1 is none
+
+priv type Mapping:
+    submaps: i64
+    chosen: array[u8, 255] # the submap of each channel
+    floors: array[u8, 16] # by submap
+    residues: array[u8, 16]
+    couplings: i64
+    magnitudes: array[u8, 256]
+    angles: array[u8, 256]
+
+priv type Mode:
+    long: i64
+    mapping: i64 # or -1, not a mode
+
+priv type Vorbis:
+    data: &bytesview
+    crcs: array[u32, 256]
+    serial: i64 # or -1 for any
+    start: Cursor
+    cursor: Cursor
+    budget: i64 # bytes to read for a block
+    from: i64 # the rest of the packet in its page
+    to: i64
+    buffer: u64
+    count: i64
+    over: i64 # bits past the end of the packet, in buffer
+    channels: i64
+    sizes: array[i64, 2] # of a short and a long block
+    books: array[Book, 256]
+    floors: array[Floor, 64]
+    residues: array[Residue, 64]
+    mappings: array[Mapping, 64]
+    modes: array[Mode, 64]
+    mode_bits: i64
+    labels: i64 # in words
+    reversals: array[i64, 2]
+    decibels: i64 # in floats
+    roots: i64
+    rotations: array[i64, 2]
+    slopes: array[i64, 2]
+    spectra: i64
+    curves: i64
+    work: i64
+    tails: i64
+    out: i64
+    room: i64 # of a channel, in each of the last five
+    previous: i64 # the size of the last block, or 0
+
+func decode_ogg(data: &bytesview) -> Sound|SoundError:
+    return whole(try ogg_decoder(data))
+
+func ogg_decoder(data: &bytesview) -> SoundDecoder|SoundError:
+    d := SoundDecoder{rate = 0, channels = 0, frames = 0, data = data, next = next_ogg, state = new(Vorbis) as *byte}
+    problem := read_headers(d)
+    if problem is SoundError:
+        free(d)
+        return problem
+    return d
+
+priv func read_headers(d: *SoundDecoder) -> SoundError?:
+    v := d.state as *Vorbis
+    v.data = d.data
+    if not starts_with(view(d.data), "OggS"):
+        return SoundError{"cannot read ogg; the file does not start with an Ogg page"}
+    for n in 0..256:
+        entry := u32(n) << 24
+        for k in 0..8:
+            entry = entry << 1 xor 0x04c1_1db7 if entry >= 0x8000_0000 else entry << 1
+        v.crcs[n] = entry
+    v.serial = -1
+    v.budget = d.data.len
+    while true:
+        if not packet(v) or (v.cursor.page.flags and 2) == 0:
+            return SoundError{"cannot read ogg; the file has no Vorbis stream"}
+        if header(v, 1):
+            break
+    v.serial = v.cursor.page.serial
+    version := take(v, 32)
+    v.channels = take(v, 8)
+    rate := take(v, 32)
+    for k in 0..3:
+        _ = take(v, 32) # bit rates
+    v.sizes = [1 << take(v, 4), 1 << take(v, 4)]
+    if take(v, 1) == 0 or version != 0 or v.channels == 0 or rate == 0 or rate > 0x7fff_ffff or v.sizes[0] < 64 or v.sizes[0] > v.sizes[1] or v.sizes[1] > 8192:
+        return SoundError{"cannot read ogg; the Vorbis identification header is damaged"}
+    d.rate = i32(rate)
+    d.channels = i32(v.channels)
+    if not packet(v) or not header(v, 3) or not packet(v) or not header(v, 5):
+        return SoundError{"cannot read ogg; the file ends inside its Vorbis headers"}
+    sizes: &list[u8] = heap([])
+    defer free(sizes)
+    longs: &list[u64] = heap([])
+    defer free(longs)
+    factors: &list[f32] = heap([])
+    defer free(factors)
+    left := MOST_VALUES
+    books := take(v, 8) + 1
+    for n in 0..books:
+        book := ptr(v.books[n])
+        if take(v, 24) != 0x564342:
+            return SoundError{DAMAGED}
+        book.dims = take(v, 16)
+        book.entries = take(v, 24)
+        left -= book.entries
+        if book.dims == 0 or left < 0:
+            return SoundError{DAMAGED}
+        clear(sizes)
+        if take(v, 1) == 0:
+            sparse := take(v, 1) == 1
+            for k in 0..book.entries:
+                append(sizes, u8(0) if sparse and take(v, 1) == 0 else u8(take(v, 5) + 1))
+        else:
+            size := take(v, 5) + 1
+            while sizes.len < book.entries:
+                count := take(v, bits_of(book.entries - sizes.len))
+                if size > 32 or count > book.entries - sizes.len:
+                    return SoundError{DAMAGED}
+                for k in 0..count:
+                    append(sizes, u8(size))
+                size += 1
+        book.quicks = d.words.len
+        for k in 0..QUICKS:
+            append(d.words, 0)
+        clear(longs)
+        used := 0
+        spare: array[u32, 33] # by size, the lowest code word that is free
+        for entry, size in sizes:
+            if size == 0:
+                continue
+            k: i64 = 0
+            if used > 0:
+                k = size
+                while k > 0 and spare[k] == 0:
+                    k -= 1
+                if k == 0:
+                    return SoundError{DAMAGED}
+            word := spare[k]
+            spare[k] = 0
+            for deeper in k + 1..size + 1:
+                spare[deeper] = word + (u32(1) << (32 - deeper))
+            used += 1
+            leaf := u32(entry) << 6 or size
+            if size > QUICK_BITS:
+                append(longs, u64(word) << 32 or leaf)
+                continue
+            slot := i64(reversed(word))
+            while slot < QUICKS:
+                d.words[book.quicks + slot] = leaf
+                slot += i64(1) << size
+        unused := 0
+        for word in spare:
+            if word != 0:
+                unused += 1
+        if used == 1 and unused == 1: # an only entry takes one bit, whatever it is
+            for k in 0..QUICKS:
+                d.words[book.quicks + k] = d.words[book.quicks]
+        elif unused > 0:
+            return SoundError{DAMAGED}
+        sort(longs)
+        book.longs = d.words.len
+        book.count = longs.len
+        for long in longs:
+            append(d.words, u32(long >> 32))
+            append(d.words, u32(long))
+        book.values = -1
+        kind := take(v, 4)
+        left -= book.entries * book.dims if kind > 0 else 0
+        if kind > 2 or left < 0:
+            return SoundError{DAMAGED}
+        if kind > 0:
+            low := float32(take(v, 32))
+            step := float32(take(v, 32))
+            size := take(v, 4) + 1
+            chained := take(v, 1) == 1
+            count := book.entries * book.dims
+            if kind == 1: # the largest whose power of dims is in the entries
+                count = 0
+                power := 0
+                while power <= book.entries:
+                    count += 1
+                    power = 1
+                    for k in 0..book.dims:
+                        power *= count
+                        if power > book.entries:
+                            break
+                count -= 1
+            clear(factors)
+            for k in 0..count:
+                append(factors, f32(take(v, size)))
+            book.values = d.floats.len
+            for entry in 0..book.entries:
+                last: f32 = 0.0
+                digits := entry
+                for k in 0..book.dims:
+                    factor := factors[digits % count] if kind == 1 else factors[entry * book.dims + k]
+                    append(d.floats, factor * step + low + last)
+                    if chained:
+                        last = d.floats[-1]
+                    digits = digits / count
+    for k in 0..take(v, 6) + 1:
+        if take(v, 16) != 0:
+            return SoundError{DAMAGED}
+    floors := take(v, 6) + 1
+    for n in 0..floors:
+        f := ptr(v.floors[n])
+        f.kind = take(v, 16)
+        if f.kind == 0:
+            f.order = take(v, 8)
+            f.rate = take(v, 16)
+            f.map_size = take(v, 16)
+            f.amplitude_bits = take(v, 6)
+            f.offset = take(v, 8)
+            f.parts = take(v, 4) + 1
+            if f.order == 0 or f.rate == 0 or f.map_size == 0 or f.amplitude_bits > 32:
+                return SoundError{DAMAGED}
+            for k in 0..f.parts:
+                f.books[k] = i16(take(v, 8))
+                if f.books[k] >= books or v.books[f.books[k]].values < 0:
+                    return SoundError{DAMAGED}
+        elif f.kind == 1:
+            f.parts = take(v, 5)
+            classes: i64 = 0
+            for k in 0..f.parts:
+                f.classes[k] = u8(take(v, 4))
+                classes = max(classes, f.classes[k] + 1)
+            for k in 0..classes:
+                f.dims[k] = u8(take(v, 3) + 1)
+                f.bits[k] = u8(take(v, 2))
+                if f.bits[k] > 0:
+                    f.masters[k] = u8(take(v, 8))
+                    if f.masters[k] >= books:
+                        return SoundError{DAMAGED}
+                for j in 0..(i64(1) << f.bits[k]):
+                    f.books[8 * k + j] = i16(take(v, 8) - 1)
+                    if f.books[8 * k + j] >= books:
+                        return SoundError{DAMAGED}
+            f.multiplier = take(v, 2) + 1
+            bits := take(v, 4)
+            f.xs[1] = 1 << bits
+            f.points = 2
+            for k in 0..f.parts:
+                for j in 0..f.dims[f.classes[k]]:
+                    if f.points == 65:
+                        return SoundError{DAMAGED}
+                    f.xs[f.points] = take(v, bits)
+                    f.points += 1
+            for k in 0..f.points:
+                before := 0
+                low := 0
+                high := 1
+                for j in 0..f.points:
+                    if f.xs[j] < f.xs[k]:
+                        before += 1
+                        if j < k and f.xs[j] > f.xs[low]:
+                            low = j
+                    elif j != k and f.xs[j] == f.xs[k]:
+                        return SoundError{DAMAGED}
+                    elif j < k and f.xs[j] < f.xs[high]:
+                        high = j
+                f.sorted[before] = u8(k)
+                f.lows[k] = u8(low)
+                f.highs[k] = u8(high)
+        else:
+            return SoundError{DAMAGED}
+    residues := take(v, 6) + 1
+    for n in 0..residues:
+        r := ptr(v.residues[n])
+        r.kind = take(v, 16)
+        r.from = take(v, 24)
+        r.to = take(v, 24)
+        r.size = take(v, 24) + 1
+        r.classes = take(v, 6) + 1
+        r.book = take(v, 8)
+        if r.kind > 2 or r.book >= books:
+            return SoundError{DAMAGED}
+        combinations := 1
+        for k in 0..v.books[r.book].dims:
+            combinations *= r.classes
+            if combinations > v.books[r.book].entries:
+                return SoundError{DAMAGED}
+        passes: array[i64, 64]
+        for k in 0..r.classes:
+            passes[k] = take(v, 3)
+            if take(v, 1) == 1:
+                passes[k] += take(v, 5) << 3
+        for k in 0..r.classes:
+            for j in 0..8:
+                r.books[8 * k + j] = -1
+                if ((passes[k] >> j) and 1) != 0:
+                    book := take(v, 8)
+                    if book >= books or v.books[book].values < 0 or r.size % v.books[book].dims != 0:
+                        return SoundError{DAMAGED}
+                    r.books[8 * k + j] = i16(book)
+    mappings := take(v, 6) + 1
+    for n in 0..mappings:
+        m := ptr(v.mappings[n])
+        if take(v, 16) != 0:
+            return SoundError{DAMAGED}
+        m.submaps = take(v, 4) + 1 if take(v, 1) == 1 else 1
+        m.couplings = take(v, 8) + 1 if take(v, 1) == 1 else 0
+        for k in 0..m.couplings:
+            m.magnitudes[k] = u8(take(v, bits_of(v.channels - 1)))
+            m.angles[k] = u8(take(v, bits_of(v.channels - 1)))
+            if m.magnitudes[k] >= v.channels or m.angles[k] >= v.channels or m.magnitudes[k] == m.angles[k]:
+                return SoundError{DAMAGED}
+        if take(v, 2) != 0:
+            return SoundError{DAMAGED}
+        for c in 0..v.channels:
+            m.chosen[c] = u8(take(v, 4) if m.submaps > 1 else 0)
+            if m.chosen[c] >= m.submaps:
+                return SoundError{DAMAGED}
+        for k in 0..m.submaps:
+            _ = take(v, 8)
+            m.floors[k] = u8(take(v, 8))
+            m.residues[k] = u8(take(v, 8))
+            if m.floors[k] >= floors or m.residues[k] >= residues:
+                return SoundError{DAMAGED}
+    modes := take(v, 6) + 1
+    v.mode_bits = bits_of(modes - 1)
+    for n in 0..64:
+        v.modes[n].mapping = -1
+        if n < modes:
+            v.modes[n].long = take(v, 1)
+            types := take(v, 32)
+            v.modes[n].mapping = take(v, 8)
+            if types != 0 or v.modes[n].mapping >= mappings:
+                return SoundError{DAMAGED}
+    if take(v, 1) == 0 or ended(v):
+        return SoundError{DAMAGED}
+    v.start = v.cursor
+    v.room = v.sizes[1] / 2
+    v.labels = d.words.len
+    for k in 0..v.channels * v.room:
+        append(d.words, 0)
+    v.decibels = d.floats.len
+    for n in 0..256:
+        append(d.floats, f32(exp(0.11512925 * 0.546875 * f64(n - 255))))
+    v.roots = d.floats.len
+    reach := 4
+    while reach < v.room / 2: # the roots of each pass, first the real parts and then the imaginary ones
+        for k in 0..reach:
+            append(d.floats, f32(cos(PI * f64(k) / f64(reach))))
+        for k in 0..reach:
+            append(d.floats, f32(-sin(PI * f64(k) / f64(reach))))
+        reach *= 2
+    for n in 0..2:
+        quarter := v.sizes[n] / 4
+        v.reversals[n] = d.words.len
+        for k in 0..quarter:
+            append(d.words, reversed(u32(k)) >> 32 - bits_of(quarter - 1))
+        v.rotations[n] = d.floats.len
+        for k in 0..quarter:
+            angle := PI * f64(8 * k + 1) / f64(16 * quarter)
+            append(d.floats, f32(cos(angle)))
+            append(d.floats, f32(-sin(angle)))
+        v.slopes[n] = d.floats.len
+        for k in 0..2 * quarter:
+            wave := sin(PI * f64(2 * k + 1) / f64(8 * quarter))
+            append(d.floats, f32(sin(PI / 2.0 * wave * wave)))
+    v.spectra = d.floats.len
+    v.curves = v.spectra + v.channels * v.room
+    v.work = v.curves + v.channels * v.room
+    v.tails = v.work + v.channels * v.room
+    v.out = v.tails + v.channels * v.room
+    for k in 0..5 * v.channels * v.room:
+        append(d.floats, 0.0)
+    count := 0
+    previous := 0
+    complete := false
+    v.budget = d.data.len
+    while not complete and packet(v):
+        mode := mode_of(v) ifnull continue
+        if previous > 0:
+            count += (previous + v.sizes[mode.long]) / 4
+        previous = v.sizes[mode.long]
+        while v.cursor.more and piece(v):
+            pass
+        page := v.cursor.page
+        complete = page.granule >= 0
+        for size in v.data[page.at + 27 + v.cursor.segment:page.body]:
+            complete = complete and size == 255
+    if complete: # the first page with a granule tells where the sound starts
+        first := v.cursor.page
+        if first.granule < count and (first.flags and 4) == 0:
+            d.lead = min(count - first.granule, v.room) * v.channels
+            d.at = -d.lead
+        last := first
+        at := first.end
+        while at < d.data.len:
+            page := page_at(v.data, at)
+            if page is null:
+                at += 1
+                continue
+            at = page.end
+            if page.serial == v.serial and page.granule >= 0:
+                last = page
+        d.frames = clamp(last.granule - max(first.granule - count, 0), 0, d.data.len * 4096)
+    return null
+
+priv func next_ogg(d: *SoundDecoder) -> &listview[f32]:
+    v := d.state as *Vorbis
+    if d.at == -d.lead:
+        v.cursor = v.start
+        v.previous = 0
+    v.budget = LOOK_AHEAD
+    while packet(v):
+        mode := mode_of(v) ifnull continue
+        mapping := ptr(v.mappings[mode.mapping])
+        size := v.sizes[mode.long]
+        half := size / 2
+        quarter := size / 4
+        voiced: array[bool, 255]
+        coded: array[bool, 255]
+        for c in 0..v.channels:
+            f := ptr(v.floors[mapping.floors[mapping.chosen[c]]])
+            curve := span(d.floats, v.curves + c * v.room, half)
+            if f.kind == 0:
+                amplitude := take(v, f.amplitude_bits)
+                chosen := take(v, bits_of(f.parts) if amplitude > 0 else 0)
+                if amplitude == 0 or chosen >= f.parts:
+                    continue
+                book := ptr(v.books[f.books[chosen]])
+                cosines: array[f64, 256]
+                last: f32 = 0.0
+                at := 0
+                while at < f.order and not ended(v):
+                    vector := span(d.floats, book.values + max(decode(d, book), 0) * book.dims, book.dims)
+                    for x in vector:
+                        if at < f.order:
+                            cosines[at] = cos(f64(x + last))
+                        at += 1
+                    last += vector[book.dims - 1]
+                voiced[c] = not ended(v)
+                before := -1
+                for n in 0..half:
+                    place := min(i64(bark(f64(f.rate * n) / f64(size)) * f64(f.map_size) / bark(f64(f.rate) / 2.0)), f.map_size - 1)
+                    if place == before:
+                        curve[n] = curve[n - 1]
+                        continue
+                    before = place
+                    w := cos(PI * f64(place) / f64(f.map_size))
+                    odd := f.order % 2 == 1
+                    p := 1.0 - w * w if odd else (1.0 - w) / 2.0
+                    q := 0.25 if odd else (1.0 + w) / 2.0
+                    for k in 0..f.order:
+                        if k % 2 == 1:
+                            p *= 4.0 * (cosines[k] - w) * (cosines[k] - w)
+                        else:
+                            q *= 4.0 * (cosines[k] - w) * (cosines[k] - w)
+                    level := f64(amplitude * f.offset) / (f64((1 << f.amplitude_bits) - 1) * sqrt(p + q)) - f64(f.offset)
+                    curve[n] = f32(exp(0.11512925 * level))
+            elif take(v, 1) == 1:
+                range := RANGES[f.multiplier - 1]
+                ys: array[i64, 65]
+                ys[0] = take(v, RANGE_BITS[f.multiplier - 1])
+                ys[1] = take(v, RANGE_BITS[f.multiplier - 1])
+                at := 2
+                for k in 0..f.parts:
+                    class := f.classes[k]
+                    chosen: i64 = 0
+                    if f.bits[class] > 0:
+                        chosen = decode(d, ptr(v.books[f.masters[class]]))
+                    for j in 0..f.dims[class]:
+                        book := f.books[8 * class + (chosen and (i64(1) << f.bits[class]) - 1)]
+                        chosen = chosen >> f.bits[class]
+                        if book >= 0:
+                            ys[at] = decode(d, ptr(v.books[book]))
+                        at += 1
+                voiced[c] = not ended(v)
+                drawn: array[bool, 65]
+                for k in 0..f.points:
+                    guess := 0
+                    y := ys[k]
+                    if k >= 2:
+                        low := f.lows[k]
+                        high := f.highs[k]
+                        step := abs(ys[high] - ys[low]) * (f.xs[k] - f.xs[low]) / (f.xs[high] - f.xs[low])
+                        guess = ys[low] + (step if ys[high] >= ys[low] else -step)
+                        above := range - guess
+                        if y != 0:
+                            drawn[low] = true
+                            drawn[high] = true
+                        if y >= 2 * min(above, guess):
+                            y = y - guess if above > guess else above - y - 1
+                        else:
+                            y = -(y + 1) / 2 if y % 2 == 1 else y / 2
+                    drawn[k] = k < 2 or ys[k] != 0
+                    ys[k] = clamp(guess + y, 0, range - 1)
+                x := 0
+                y := ys[0] * f.multiplier
+                for k in f.sorted[1:f.points]:
+                    if not drawn[k]:
+                        continue
+                    to_x := f.xs[k]
+                    to_y := ys[k] * f.multiplier
+                    base := (to_y - y) / (to_x - x)
+                    rest := abs(to_y - y) - abs(base) * (to_x - x)
+                    sign := 1 if to_y >= y else -1
+                    error := 0
+                    for n in x..min(to_x, half):
+                        curve[n] = d.floats[v.decibels + y]
+                        error += rest
+                        y += base
+                        if error >= to_x - x:
+                            error -= to_x - x
+                            y += sign
+                    x = to_x
+                    y = to_y
+                for n in x..half:
+                    curve[n] = d.floats[v.decibels + y]
+            coded[c] = voiced[c]
+        for k in 0..mapping.couplings:
+            if coded[mapping.magnitudes[k]] or coded[mapping.angles[k]]:
+                coded[mapping.magnitudes[k]] = true
+                coded[mapping.angles[k]] = true
+        for k in v.spectra..v.spectra + v.channels * v.room:
+            d.floats[k] = 0.0
+        for s in 0..mapping.submaps:
+            r := ptr(v.residues[mapping.residues[s]])
+            vectors: array[i64, 255] # where each one starts
+            count := 0
+            silent := true
+            for c in 0..v.channels:
+                if mapping.chosen[c] == s:
+                    silent = silent and not coded[c]
+                    if coded[c] or r.kind == 2:
+                        vectors[count] = v.spectra + c * v.room
+                        count += 1
+            if silent:
+                continue
+            bases := vectors
+            streams := count
+            length := half
+            if r.kind == 2: # one vector, where the channels alternate
+                bases[0] = v.work
+                streams = 1
+                length = half * count
+                for k in v.work..v.work + length:
+                    d.floats[k] = 0.0
+            from := min(r.from, length)
+            parts := (min(r.to, length) - from) / r.size
+            group := v.books[r.book].dims
+            for round in 0..8:
+                part := 0
+                while part < parts:
+                    together := min(group, parts - part)
+                    if round == 0:
+                        for n in 0..streams:
+                            label := decode(d, ptr(v.books[r.book]))
+                            if label < 0:
+                                break 3
+                            for k in reverse 0..(together if r.classes == 1 else group):
+                                if k < together:
+                                    d.words[v.labels + n * parts + part + k] = u32(label % r.classes)
+                                label = label / r.classes
+                    for k in 0..together:
+                        for n in 0..streams:
+                            number := r.books[8 * i64(d.words[v.labels + n * parts + part]) + round]
+                            if number < 0:
+                                continue
+                            book := ptr(v.books[number])
+                            at := bases[n] + from + part * r.size
+                            steps := r.size / book.dims
+                            for i in 0..steps:
+                                entry := decode(d, book)
+                                if entry < 0:
+                                    break 5
+                                for j, x in span(d.floats, book.values + entry * book.dims, book.dims):
+                                    d.floats[at + (i + j * steps if r.kind == 0 else i * book.dims + j)] += x
+                        part += 1
+            for i in 0..(half if r.kind == 2 else 0):
+                for n in 0..count:
+                    d.floats[vectors[n] + i] = d.floats[v.work + i * count + n]
+        for k in reverse 0..mapping.couplings:
+            magnitude := span(d.floats, v.spectra + mapping.magnitudes[k] * v.room, half)
+            angle := span(d.floats, v.spectra + mapping.angles[k] * v.room, half)
+            for i in 0..half:
+                x := magnitude[i]
+                y := angle[i]
+                if y > 0.0:
+                    angle[i] = x - y if x > 0.0 else x + y
+                else:
+                    angle[i] = x
+                    magnitude[i] = x + y if x > 0.0 else x - y
+        total := (v.previous + size) / 4 if v.previous > 0 else 0
+        for c in 0..v.channels:
+            x := span(d.floats, v.spectra + c * v.room, half)
+            curve := span(d.floats, v.curves + c * v.room, half)
+            for i in 0..half:
+                x[i] = x[i] * curve[i] if voiced[c] else 0.0
+            if voiced[c]:
+                rotations := span(d.floats, v.rotations[mode.long], half)
+                re := span(d.floats, v.work, quarter)
+                im := span(d.floats, v.work + quarter, quarter)
+                for i in 0..quarter:
+                    a := x[2 * i]
+                    b := x[half - 1 - 2 * i]
+                    to := d.words[v.reversals[mode.long] + i]
+                    re[to] = a * rotations[2 * i] - b * rotations[2 * i + 1]
+                    im[to] = a * rotations[2 * i + 1] + b * rotations[2 * i]
+                at := 0
+                while at < quarter:
+                    r0 := re[at] + re[at + 1]
+                    i0 := im[at] + im[at + 1]
+                    r1 := re[at] - re[at + 1]
+                    i1 := im[at] - im[at + 1]
+                    r2 := re[at + 2] + re[at + 3]
+                    i2 := im[at + 2] + im[at + 3]
+                    r3 := re[at + 2] - re[at + 3]
+                    i3 := im[at + 2] - im[at + 3]
+                    re[at:at + 4] = simd[f32, 4]([r0 + r2, r1 + i3, r0 - r2, r1 - i3])
+                    im[at:at + 4] = simd[f32, 4]([i0 + i2, i1 - r3, i0 - i2, i1 + r3])
+                    at += 4
+                roots := v.roots
+                reach := 4
+                while reach < quarter:
+                    for start in 0..quarter / reach / 2:
+                        for i in 0..reach / 4:
+                            near := start * 2 * reach + 4 * i
+                            far := near + reach
+                            wr := lanes(d.floats, roots + 4 * i).*
+                            wi := lanes(d.floats, roots + reach + 4 * i).*
+                            xr := lanes(re, near).*
+                            xi := lanes(im, near).*
+                            yr := lanes(re, far).* * wr - lanes(im, far).* * wi
+                            yi := lanes(re, far).* * wi + lanes(im, far).* * wr
+                            lanes(re, near).* = xr + yr
+                            lanes(im, near).* = xi + yi
+                            lanes(re, far).* = xr - yr
+                            lanes(im, far).* = xi - yi
+                    roots += 2 * reach
+                    reach *= 2
+                for i in 0..quarter:
+                    x[2 * i] = re[i] * rotations[2 * i] - im[i] * rotations[2 * i + 1]
+                    x[half - 1 - 2 * i] = -(re[i] * rotations[2 * i + 1] + im[i] * rotations[2 * i])
+            tail := span(d.floats, v.tails + c * v.room, v.room)
+            if total > 0:
+                channels := v.channels
+                out := v.out + (PLACES[8 * (channels - 1) + c] if channels <= 8 else c)
+                past := v.previous / 4
+                lap := min(past, quarter) # half of what both blocks share
+                slope := span(d.floats, v.slopes[1 if 4 * lap == v.sizes[1] else 0], 2 * lap)
+                for i in 0..past - lap:
+                    d.floats[out + i * channels] = -tail[past - 1 - i]
+                for i in 0..lap:
+                    old := -tail[lap - 1 - i]
+                    new := x[half - lap + i]
+                    d.floats[out + (past - lap + i) * channels] = old * slope[2 * lap - 1 - i] + new * slope[i]
+                    d.floats[out + (past + lap - 1 - i) * channels] = old * slope[i] - new * slope[2 * lap - 1 - i]
+                for i in past + lap..total:
+                    d.floats[out + i * channels] = -x[half - 1 - i + past]
+            for i in 0..quarter:
+                tail[i] = x[i]
+        v.previous = size
+        if total > 0:
+            return span(d.floats, v.out, total * v.channels)
+    return []
+
+priv inline func span(x: &listslice[f32], from: i64, size: i64) -> &listslice[f32]:
+    return x[from:from + size]
+
+priv inline func lanes(x: &listslice[f32], at: i64) -> *simd[f32, 4]:
+    return ptr(x[at]) as *simd[f32, 4]
+
+priv func bark(x: f64) -> f64:
+    return 13.1 * atan(0.00074 * x) + 2.24 * atan(0.0000000185 * x * x) + 0.0001 * x
+
+priv func header(v: *Vorbis, kind: i64) -> bool:
+    same := take(v, 8) == kind
+    name: &bytesview = "vorbis"
+    for c in name:
+        same = take(v, 8) == c and same
+    return same
+
+# of a packet with sound
+priv func mode_of(v: *Vorbis) -> Mode?:
+    silent := take(v, 1) == 1
+    mode := v.modes[take(v, v.mode_bits)]
+    if mode.long == 1:
+        _ = take(v, 2) # the sizes of the blocks around it
+    if silent or mode.mapping < 0 or ended(v):
+        return null
+    return mode
+
+priv func packet(v: *Vorbis) -> bool:
+    while v.cursor.more and piece(v):
+        pass
+    while v.cursor.segment == v.cursor.page.segments:
+        if not turn(v):
+            return false
+    v.buffer = 0
+    v.count = 0
+    v.over = 0
+    return piece(v)
+
+# the bytes of the packet that are in its page, or in the next one
+priv func piece(v: *Vorbis) -> bool:
+    c := ptr(v.cursor)
+    if c.segment == c.page.segments and (not turn(v) or not c.more):
+        c.more = false
+        return false
+    v.from = c.at
+    c.more = true
+    while c.more and c.segment < c.page.segments:
+        size := v.data[c.page.at + 27 + c.segment]
+        c.segment += 1
+        c.at += size
+        c.more = size == 255
+    v.to = c.at
+    return true
+
+# goes to the next page of the stream
+priv func turn(v: *Vorbis) -> bool:
+    at := v.cursor.page.end
+    while v.budget > 0 and at < v.data.len:
+        page := page_at(v.data, at)
+        if page is null:
+            at += 1
+            v.budget -= 1
+            continue
+        at = page.end
+        v.budget -= page.body - page.at
+        if v.serial >= 0 and page.serial != v.serial:
+            continue
+        v.budget -= page.end - page.body
+        crc: u32 = 0
+        for k in page.at..page.end:
+            x := byte(0) if k >= page.at + 22 and k < page.at + 26 else v.data[k]
+            crc = crc << 8 xor v.crcs[crc >> 24 xor x]
+        if crc != little(v.data, page.at + 22, 4):
+            continue
+        goes_on := (page.flags and 1) != 0
+        joined := goes_on and v.cursor.more and page.sequence == v.cursor.page.sequence + 1
+        v.cursor = Cursor{page, 0, page.body, joined}
+        while goes_on and not joined and v.cursor.segment < page.segments: # the end of a packet without its start
+            size := v.data[page.at + 27 + v.cursor.segment]
+            v.cursor.segment += 1
+            v.cursor.at += size
+            goes_on = size == 255
+        return true
+    v.cursor.more = false
+    return false
+
+priv func page_at(b: &bytesview, at: i64) -> Page?:
+    if at + 27 > b.len or view(b[at:at + 4]) != "OggS" or b[at + 4] != 0:
+        return null
+    segments := i64(b[at + 26])
+    body := at + 27 + segments
+    if body > b.len:
+        return null
+    end := body
+    for size in b[at + 27:body]:
+        end += size
+    if end > b.len:
+        return null
+    return Page{at, segments, body, end, u8(b[at + 5]), little(b, at + 6, 8), little(b, at + 14, 4), little(b, at + 18, 4)}
+
+priv func decode(d: *SoundDecoder, book: *Book) -> i64:
+    v := d.state as *Vorbis
+    fill(v)
+    leaf := d.words[book.quicks + i64(v.buffer and QUICKS - 1)]
+    if leaf == 0:
+        word := reversed(u32(v.buffer))
+        low := 0
+        high := book.count
+        while low < high:
+            middle := (low + high) / 2
+            if d.words[book.longs + 2 * middle] <= word:
+                low = middle + 1
+            else:
+                high = middle
+        if low == 0:
+            return -1
+        leaf = d.words[book.longs + 2 * low - 1]
+    v.buffer = v.buffer >> (leaf and 63)
+    v.count -= leaf and 63
+    if ended(v):
+        return -1
+    return leaf >> 6
+
+priv inline func take(v: *Vorbis, size: i64) -> i64:
+    fill(v)
+    value := i64(v.buffer and (u64(1) << size) - 1)
+    v.buffer = v.buffer >> size
+    v.count -= size
+    return value
+
+# past the end of the packet it reads zeros
+priv inline func fill(v: *Vorbis):
+    if v.count < 32:
+        more(v)
+
+priv func more(v: *Vorbis):
+    while v.count <= 56:
+        while v.from == v.to and v.cursor.more:
+            _ = piece(v)
+        if v.from < v.to:
+            v.buffer = v.buffer or u64(v.data[v.from]) << v.count
+            v.from += 1
+        else:
+            v.over += 8
+        v.count += 8
+
+priv inline func ended(v: *Vorbis) -> bool:
+    return v.count < v.over
+
+priv func reversed(word: u32) -> u32:
+    out := word << 16 or word >> 16
+    out = (out and 0x00ff_00ff) << 8 or (out >> 8 and 0x00ff_00ff)
+    out = (out and 0x0f0f_0f0f) << 4 or (out >> 4 and 0x0f0f_0f0f)
+    out = (out and 0x3333_3333) << 2 or (out >> 2 and 0x3333_3333)
+    return (out and 0x5555_5555) << 1 or (out >> 1 and 0x5555_5555)
+
+priv func bits_of(n: i64) -> i64:
+    bits := 0
+    while n >> bits > 0:
+        bits += 1
+    return bits
+
+priv func float32(word: i64) -> f32:
+    value := f64(word and 0x1f_ffff) * pow(2.0, f64((word >> 21) and 0x3ff) - 788.0)
+    return f32(-value if word >> 31 == 1 else value)

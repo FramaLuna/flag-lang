@@ -1,0 +1,42 @@
+use sound
+
+func main():
+    wav := "RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x40\x1f\0\0\x00\x7d\0\0\x04\0\x10\0data\xff\xff\xff\xff" + view(@embed("sound_files/mono.ogg"))
+    compare("wav", decode_wav(wav), wav_decoder(wav))
+    files: array[&bytesview, 4] = [@embed("sound_files/mono.mp3"), @embed("sound_files/joint.mp3"), @embed("sound_files/switch.mp3"), @embed("sound_files/free.mp3")]
+    for file in files:
+        compare("mp3", decode_mp3(file), mp3_decoder(file))
+    more: array[&bytesview, 4] = [@embed("sound_files/stereo.ogg"), @embed("sound_files/surround.ogg"), @embed("sound_files/lead.ogg"), @embed("sound_files/floor0.ogg")]
+    for file in more:
+        compare("ogg", decode_ogg(file), ogg_decoder(file))
+
+func compare(name: &strview, s: Sound|SoundError, d: SoundDecoder|SoundError):
+    if s is Sound and d is SoundDecoder:
+        read(name, s, d)
+    if s is Sound:
+        free(s)
+    if d is SoundDecoder:
+        free(d)
+        rewind(d)
+        none: &list[f32] = heap([])
+        defer free(none)
+        print("  after free ", read_frames(d, none, 10))
+        free(d)
+
+func read(name: &strview, s: Sound, d: *SoundDecoder):
+    print(name, ": ", d.frames, " frames of ", d.channels, " channels at ", d.rate, " Hz, ", s.samples.len / s.channels, " in the sound")
+    into: &list[f32] = heap([])
+    defer free(into)
+    sizes: array[i64, 5] = [1, 7, 575, 1152, 100000]
+    for size in sizes:
+        clear(into)
+        rewind(d)
+        reads := 0
+        while read_frames(d, into, size) > 0:
+            reads += 1
+        print("  by ", size, ": ", reads, " reads, the same ", into == s.samples)
+    clear(into)
+    rewind(d)
+    _ = read_frames(d, into, 10)
+    rewind(d)
+    print("  ", read_frames(d, into, 0), " ", read_frames(d, into, -5), " ", read_frames(d, into, 10), " ", into[:10 * i64(s.channels)] == into[10 * i64(s.channels):])

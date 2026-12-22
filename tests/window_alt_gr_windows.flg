@@ -1,0 +1,36 @@
+use win32
+use window
+
+func main() where not @windows():
+    pass
+
+# posts what the keyboard sends for AltGr, a left Control first
+func press_alt_gr(w: Window, down: bool) where @windows():
+    up: LPARAM = 0 if down else 0xc000_0000
+    _ = PostMessageW(native(w).hwnd, WM_KEYDOWN if down else WM_KEYUP, VK_CONTROL, 0x001d_0001 or up)
+    _ = PostMessageW(native(w).hwnd, WM_KEYDOWN if down else WM_KEYUP, VK_MENU, 0x0138_0001 or up)
+
+func main() where @windows():
+    w := open_window("Flag test", 320, 240)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    seen: &list[Key] = heap([])
+    defer free(seen)
+    for tries in 0..5: # the two messages have the same time, unless the clock moves between them
+        while poll(w) != null:
+            pass
+        seen.len = 0
+        press_alt_gr(w, true)
+        press_alt_gr(w, false)
+        while true:
+            e := poll(w)
+            if e == null:
+                break
+            if e is KeyDown:
+                append(seen, e.key)
+            elif e is KeyUp:
+                append(seen, e.key)
+        if seen.len == 2 and seen[0] == KeyRightAlt and seen[1] == KeyRightAlt:
+            return
+    print("AltGr arrives as ", seen)

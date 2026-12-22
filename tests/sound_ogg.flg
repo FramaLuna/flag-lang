@@ -1,0 +1,31 @@
+use sound
+use math
+
+func main():
+    show("mono", @embed("sound_files/mono.ogg"))
+    show("stereo", @embed("sound_files/stereo.ogg"))
+    show("5.1 in the order of a wav", @embed("sound_files/surround.ogg"))
+    show("floor 0", @embed("sound_files/floor0.ogg"))
+    show("a start before zero", @embed("sound_files/lead.ogg"))
+    show("residue 0 and submaps", @embed("sound_files/residue0.ogg"))
+    show("coupled", @embed("sound_files/coupled.ogg"))
+
+# what each quarter of the sound is as loud as, by channel
+func show(name: &strview, data: &bytesview):
+    s := decode_ogg(data)
+    if s is SoundError:
+        print(name, ": ", s)
+        return
+    defer free(s)
+    channels := i64(s.channels)
+    frames := s.samples.len / channels
+    print(name, ": ", frames, " frames at ", s.rate, " Hz")
+    for c in 0..channels:
+        line: &str = heap(" ")
+        defer free(line)
+        for quarter in 0..4:
+            sum := 0.0
+            for n in frames * quarter / 4..frames * (quarter + 1) / 4:
+                sum += f64(s.samples[n * channels + c]) * f64(s.samples[n * channels + c])
+            line += " " + fixed(sqrt(sum / f64(frames / 4)), 3)
+        print(line)

@@ -1,0 +1,397 @@
+module audio
+use math
+use sound
+
+priv context played:
+    out: AudioOutput
+
+# an output without a device
+priv func silent() -> AudioOutput:
+    m := ptr(sounding.mixer.value)
+    m.begun += 1
+    append(m.outputs, Output{id = m.begun, device = heap(""), stage = Playing})
+    return AudioOutput{m.begun}
+
+# the next frames of the mix, in blocks of that size
+priv func heard(frames: i64, size: i64 = BLOCK) -> &listview[f32]:
+    all: &list[f32] = heap([])
+    defer free(all)
+    block: array[f32, SAMPLES]
+    while all.len < 2 * frames:
+        part := block[:2 * min(size, frames - all.len / 2)]
+        mix(played.out.id, part)
+        append(all, part)
+    return tmp(all)
+
+# a sound where each channel always has the same samples
+priv func steady(rate: i32, frames: i64, ..samples: f32) -> Sound:
+    s := Sound{rate, i32(samples.len), heap([])}
+    for k in 0..frames:
+        append(s.samples, samples)
+    return s
+
+# a tone of half the full volume that lasts a second
+priv func tone(rate: i32, hertz: f64) -> Sound:
+    s := Sound{rate, 1, heap([])}
+    for k in 0..rate:
+        append(s.samples, f32(0.5 * sin(2.0 * PI * hertz * f64(k) / f64(rate))))
+    return s
+
+priv func loudest(x: &listview[f32]) -> f64:
+    most: f32 = 0.0
+    for y in x:
+        most = max(most, abs(y))
+    return f64(most)
+
+func check_mix():
+    played.out = silent()
+    _ = heard(BLOCK)
+    print("silence: ", loudest(heard(100)))
+    ramp := Sound{RATE, 2, heap([])}
+    for k in 0..1000:
+        append(ramp.samples, f32(k) / 1024.0)
+        append(ramp.samples, -f32(k) / 2048.0)
+    v := play_sound(played.out, ramp)
+    x := heard(1000, 77)
+    print("as it was: ", x == ramp.samples, ", still playing ", is_playing(v))
+    rest := loudest(heard(BLOCK))
+    print("after the end: ", rest, ", still playing ", is_playing(v))
+    first := play_sound(played.out, ramp)
+    _ = heard(10)
+    second := play_sound(played.out, ramp)
+    x = heard(100)
+    print("two at once: ", x[0] == ramp.samples[20] and x[181] == ramp.samples[181] + ramp.samples[201])
+    stop(first)
+    stop(second)
+    _ = heard(BLOCK)
+    v = play_sound(played.out, ramp, loop = true)
+    x = heard(2500)
+    again := true
+    for k, y in x:
+        again = again and y == ramp.samples[k % 2000]
+    print("a loop without a gap: ", again)
+    set_loop(v, false)
+    _ = heard(500)
+    x = heard(BLOCK)
+    print("its last round ends: ", not is_playing(v), " ", loudest(x))
+    free(ramp)
+    for settings in [{1.0, 0.0}, {0.5, 0.0}, {1.0, -1.0}, {1.0, 0.5}, {2.0, 1.0}, {-1.0, 0.0}, {100.0, 9.0}, {nan, nan}]:
+        one := steady(RATE, 2000, 0.125)
+        v = play_sound(played.out, one, settings.0, settings.1)
+        free(one)
+        x = heard(1000)
+        print("volume ", settings.0, " and pan ", settings.1, ": ", x[1000], " ", x[1001])
+        stop(v)
+        _ = heard(BLOCK)
+    for count in 1..10:
+        for lone in 0..count:
+            s := Sound{RATE, i32(count), heap([])}
+            for k in 0..2000 * count:
+                append(s.samples, f32(k % count == lone))
+            v = play_sound(played.out, s)
+            free(s)
+            x = heard(1000)
+            print("channel ", lone, " of ", count, ": ", x[1000], " ", x[1001])
+            stop(v)
+            _ = heard(BLOCK)
+    loud := steady(RATE, 2000, 0.75, -0.75)
+    for k in 0..20:
+        _ = play_sound(played.out, loud)
+    x = heard(1000)
+    print("past full volume: ", x[1000], " ", x[1001])
+    _ = heard(2000)
+    free(loud)
+    print("sounds without rate or channels, or with too many: ", is_playing(play_sound(played.out, Sound{0, 1, heap([])})), " ", is_playing(play_sound(played.out, Sound{RATE, 0, heap([])})), " ", is_playing(play_sound(played.out, Sound{-5, -5, heap([])})), " ", is_playing(play_sound(played.out, Sound{RATE, 256, heap([])})))
+    v = play_sound(played.out, Sound{RATE, 2, heap([])}, loop = true)
+    _ = heard(BLOCK)
+    print("a loop of nothing ends: ", not is_playing(v))
+    bad := steady(RATE, 1000, nan, 1.0)
+    bad.samples[600] = inf
+    bad.samples[601] = -inf
+    bad.samples[603] = 1.0e30
+    v = play_sound(played.out, bad, speed = 1.1)
+    free(bad)
+    x = heard(1000)
+    print("what is not a sample is silence: ", loudest(x), " ", x[0], " ", x[2 * 200 + 1], " ", is_playing(v))
+
+# the most that the mix changes from a frame to the next one, and how many frames it changes for
+priv func steps(x: &listview[f32], from: f32) -> (f64, i64):
+    most: f32 = 0.0
+    changes := 0
+    last := from
+    for k in 0..x.len / 2:
+        most = max(most, abs(x[2 * k] - last))
+        changes += i64(x[2 * k] != last)
+        last = x[2 * k]
+    return f64(most), changes
+
+priv func show_fade(what: &strview, x: &listview[f32], from: f32):
+    most, changes := steps(x, from)
+    print(what, ": ", fixed(x[0], 4), " to ", fixed(x[-2], 4), " in ", changes, " frames, by ", fixed(most, 4))
+
+func check_fades():
+    one := steady(RATE, 100000, 1.0)
+    defer free(one)
+    v := play_sound(played.out, one)
+    show_fade("the start", heard(BLOCK), 1.0)
+    set_volume(v, 0.5)
+    show_fade("a lower volume", heard(BLOCK), 1.0)
+    set_volume(v, 0.25)
+    set_volume(v, 1.0)
+    show_fade("a higher volume", heard(BLOCK), 0.5)
+    set_pan(v, 1.0)
+    show_fade("the pan", heard(BLOCK), 1.0)
+    set_pan(v, 0.0)
+    show_fade("the pan back", heard(BLOCK), 0.0)
+    set_paused(v, true)
+    show_fade("a pause", heard(BLOCK), 1.0)
+    print("paused: playing ", is_playing(v), ", ", loudest(heard(5000)))
+    set_paused(v, false)
+    show_fade("no pause", heard(BLOCK), 0.0)
+    set_master_volume(played.out, 0.0)
+    show_fade("no volume at all", heard(BLOCK), 1.0)
+    set_master_volume(played.out, 1.0)
+    show_fade("all the volume", heard(BLOCK), 0.0)
+    first := played.out
+    played.out = silent()
+    other := play_sound(played.out, one, 0.5)
+    set_master_volume(played.out, 0.5)
+    _ = heard(BLOCK)
+    x := heard(BLOCK)
+    print("another output: ", x[0], " ", x[-1])
+    forget(played.out.id)
+    assert not is_playing(other) and not is_playing(play_sound(played.out, one))
+    played.out = first
+    show_fade("the first one goes on", heard(BLOCK), 1.0)
+    stop(v)
+    print("stopped: playing ", is_playing(v))
+    show_fade("a stop", heard(BLOCK), 1.0)
+    print("after it: ", loudest(heard(BLOCK)))
+    ramp := Sound{RATE, 1, heap([])}
+    for k in 0..4000:
+        append(ramp.samples, f32(k) / 4096.0)
+    v = play_sound(played.out, ramp)
+    free(ramp)
+    _ = heard(1000)
+    set_paused(v, true)
+    x = heard(BLOCK)
+    _ = heard(4000)
+    set_paused(v, false)
+    y := heard(1000)
+    print("it goes on from the pause: ", fixed(y[-2] * 4096.0, 2), " after ", fixed(x[0] * 4096.0 * 240.0 / 239.0, 0))
+    _ = heard(4000)
+
+# the tone that is in the mix, and what is besides it, as parts of the volume of the sound
+priv func tone_in(x: &listview[f32], hertz: f64) -> (f64, f64):
+    sums: array[f64, 6]
+    for k in 0..x.len / 2:
+        a := sin(2.0 * PI * hertz * f64(k) / RATE)
+        b := cos(2.0 * PI * hertz * f64(k) / RATE)
+        y := f64(x[2 * k])
+        for part, value in [a * a, a * b, b * b, y * a, y * b, y * y]:
+            sums[part] += value
+    d := sums[0] * sums[2] - sums[1] * sums[1]
+    p := (sums[3] * sums[2] - sums[4] * sums[1]) / d
+    q := (sums[4] * sums[0] - sums[3] * sums[1]) / d
+    return 2.0 * hypot(p, q), 2.0 * sqrt(max(sums[5] - p * sums[3] - q * sums[4], 0.0) / f64(x.len / 4))
+
+priv func decibels(x: f64) -> f64:
+    return 20.0 * log10(max(x, 1.0e-9))
+
+func check_filters():
+    for test in [{8000.0, 1.0, 3000.0}, {22050.0, 1.0, 1000.0}, {44100.0, 1.0, 100.0}, {44100.0, 1.0, 10000.0}, {44100.0, 1.0, 17000.0}, {96000.0, 1.0, 1000.0}, {192000.0, 1.0, 19000.0}, {48000.0, 1.05, 16000.0}, {44100.0, 0.37, 12000.0}, {32000.0, 1.7, 9000.0}, {48000.0, 8.0, 2000.0}]:
+        s := tone(i32(test.0), test.2)
+        v := play_sound(played.out, s, speed = test.1, loop = true)
+        free(s)
+        _ = heard(BLOCK)
+        kept, error := tone_in(heard(12000), test.1 * test.2)
+        print(test.0, " Hz by ", test.1, ", tone of ", test.2, ": within 0.01 dB ", abs(decibels(kept)) < 0.01, ", error under -85 dB ", decibels(error) < -85.0)
+        stop(v)
+        _ = heard(BLOCK)
+    for test in [{48000.0, 2.0, 15000.0}, {48000.0, 1.5, 19000.0}, {96000.0, 1.0, 30000.0}, {192000.0, 1.0, 70000.0}, {192000.0, 2.0, 40000.0}]: # that would fold
+        s := tone(i32(test.0), test.2)
+        v := play_sound(played.out, s, speed = test.1, loop = true)
+        free(s)
+        _ = heard(BLOCK)
+        print(test.0, " Hz by ", test.1, ", tone of ", test.2, " too high to hear: under -85 dB ", decibels(2.0 * loudest(heard(12000))) < -85.0)
+        stop(v)
+        _ = heard(BLOCK)
+    s := tone(44100, 441.0)
+    sizes: array[i64, 4] = [BLOCK, 1, 7, 333]
+    first: &listview[f32] = []
+    for size in sizes:
+        v := play_sound(played.out, s, 0.7, 0.3, 1.23, true)
+        x := heard(3000, size)
+        if size == BLOCK:
+            first = x
+        print("in blocks of ", size, ": the same ", x == first)
+        stop(v)
+        _ = heard(BLOCK)
+    v := play_sound(played.out, s, speed = 2.0)
+    frames := 0
+    while is_playing(v):
+        _ = heard(BLOCK)
+        frames += BLOCK
+    print("a second at double speed takes ", fixed(f64(frames) / RATE, 2))
+    free(s)
+
+func check_streams():
+    v := play_stream(played.out, RATE, 2)
+    print("room ", available_frames(v), ", playing ", is_playing(v), ", ", loudest(heard(BLOCK)))
+    one := steady(RATE, 10000, 0.5, 0.25)
+    defer free(one)
+    print("took ", push_samples(v, one.samples[:2001]), " and ", push_samples(v, one.samples), ", room ", available_frames(v))
+    show_fade("its start", heard(1000), 0.0)
+    print("room ", available_frames(v))
+    _ = heard(3500)
+    show_fade("its end", heard(2000), 0.5)
+    print("starved: playing ", is_playing(v), ", ", loudest(heard(1000)), ", room ", available_frames(v))
+    _ = push_samples(v, one.samples[:4000])
+    show_fade("more", heard(1500), 0.0)
+    _ = heard(1000)
+    ramp: &list[f32] = heap([])
+    defer free(ramp)
+    for k in 0..2 * 48000:
+        append(ramp, f32(k / 2) / 65536.0)
+    at := 0
+    last: f32 = 0.0
+    smooth := true
+    while at < ramp.len: # as a program does each frame
+        at += 2 * push_samples(v, ramp[at:at + min(2 * available_frames(v), ramp.len - at)])
+        x := heard(800)
+        for k in 0..800:
+            smooth = smooth and x[2 * k] >= last and x[2 * k] - last < 0.0005
+            last = x[2 * k]
+    print("without a cut: ", smooth, ", up to ", fixed(last, 1))
+    set_paused(v, true)
+    _ = heard(BLOCK)
+    room := available_frames(v)
+    _ = heard(BLOCK)
+    print("paused it keeps its samples: ", available_frames(v) == room)
+    set_paused(v, false)
+    _ = heard(RATE)
+    _ = push_samples(v, one.samples[:8000])
+    _ = heard(BLOCK)
+    stop(v)
+    print("stopped: room ", available_frames(v), ", took ", push_samples(v, one.samples), ", playing ", is_playing(v))
+    _ = heard(BLOCK)
+    for seconds in [0.0, 0.5, 1.0e9, nan]:
+        v = play_stream(played.out, 8000, 1, seconds)
+        print(seconds, " seconds: room ", available_frames(v))
+        stop(v)
+    _ = heard(BLOCK)
+
+func check_music():
+    files: array[(&bytesview, func(&bytesview) -> SoundDecoder|SoundError, func(&bytesview) -> Sound|SoundError), 3] = [{@embed("../sound_files/stereo.ogg"), ogg_decoder, decode_ogg}, {@embed("../sound_files/joint.mp3"), mp3_decoder, decode_mp3}, {@embed("../sound_files/mono.mp3"), mp3_decoder, decode_mp3}]
+    for f in files:
+        all := f.2(f.0)
+        if all is SoundError:
+            print(all)
+            continue
+        defer free(all)
+        frames := (all.samples.len / all.channels * RATE + all.rate - 1) / all.rate # of the mix
+        v := play_sound(played.out, all, loop = true)
+        x := heard(3 * frames)
+        stop(v)
+        _ = heard(BLOCK)
+        copy := heap(f.0)
+        music := play_bytes(played.out, copy, f.1, loop = true)
+        free(copy)
+        if music is SoundError:
+            print(music)
+            continue
+        print(frames, " frames: three rounds of the music as of the sound ", heard(3 * frames, 333) == x)
+        set_loop(music, false)
+        _ = heard(frames + BLOCK)
+        print("  after its last round: playing ", is_playing(music))
+    print(play_bytes(played.out, "not music", ogg_decoder), ", ", play_bytes(played.out, "", mp3_decoder), ", ", play_bytes(played.out, "RIFF", wav_decoder))
+
+func check_handles():
+    one := steady(RATE, 48000, 0.001)
+    defer free(one)
+    v := play_sound(played.out, one)
+    stop(v)
+    _ = heard(BLOCK)
+    other := play_sound(played.out, one)
+    for stale in [v, Voice{0}, Voice{-1}, Voice{1}, Voice{PLACES}, Voice{other.id + 1}, Voice{other.id + PLACES}]:
+        set_volume(stale, 0.0)
+        set_pan(stale, 1.0)
+        set_speed(stale, 0.1)
+        set_loop(stale, true)
+        set_paused(stale, true)
+        stop(stale)
+        stream := AudioStream{stale.id}
+        assert not is_playing(stale) and not is_playing(stream) and available_frames(stream) == 0 and push_samples(stream, one.samples) == 0
+    x := heard(BLOCK)
+    print("stale voices do nothing: ", is_playing(other), " ", x[0], " ", x[-1])
+    count := 0
+    for k in 0..200:
+        count += i64(is_playing(play_sound(played.out, one)))
+    print(count + 1, " play at once")
+    x = heard(BLOCK)
+    print("  and add up to ", fixed(x[-1], 3))
+    _ = heard(RATE)
+    print("then another: ", is_playing(play_sound(played.out, one)))
+    for closed in [AudioOutput{}, AudioOutput{-1}, AudioOutput{99999}]:
+        set_master_volume(closed, 0.0)
+        stop_audio_output(closed)
+        assert not is_playing(play_sound(closed, one)) and not is_playing(play_stream(closed, RATE, 2))
+
+# anything a program may do, where nothing is past full volume and nothing hangs
+func check_anything():
+    seed(7)
+    sounds: &list[Sound] = heap([])
+    defer free(sounds)
+    for k in 0..6:
+        s := Sound{i32(random(1, 100000)), i32(random(1, 10)), heap([])}
+        for n in 0..random(0, 3000):
+            append(s.samples, f32(random()) * 2.0 - 1.0)
+        append(sounds, s)
+    voices: &list[Voice] = heap([])
+    defer free(voices)
+    streams: &list[AudioStream] = heap([])
+    defer free(streams)
+    block: array[f32, SAMPLES]
+    ended := 0
+    for turn in 0..1500:
+        switch random(0, 12):
+        case 0, 1:
+            append(voices, play_sound(played.out, sounds[random(0, sounds.len - 1)], random() * 2.0, random() * 3.0 - 1.5, exp(random() * 12.0 - 6.0), random() < 0.5))
+        case 2:
+            append(streams, play_stream(played.out, i32(random(1, 100000)), i32(random(1, 10)), random()))
+        case 3:
+            music := play_bytes(played.out, @embed("../sound_files/mono.ogg"), ogg_decoder, random(), loop = random() < 0.5)
+            if music is Voice:
+                append(voices, music)
+        case:
+            if voices.len > 0:
+                v := voices[random(0, voices.len - 1)]
+                switch random(0, 8):
+                case 0:
+                    set_volume(v, random() * 2.0 - 0.5)
+                case 1:
+                    set_pan(v, random() * 3.0 - 1.5)
+                case 2:
+                    set_speed(v, exp(random() * 12.0 - 6.0))
+                case 3:
+                    set_loop(v, random() < 0.5)
+                case 4:
+                    set_paused(v, random() < 0.5)
+                case 5:
+                    stop(v)
+                case:
+                    for stream in streams:
+                        set_speed(stream, random() * 3.0)
+                        _ = push_samples(stream, sounds[random(0, sounds.len - 1)].samples)
+                        if random() < 0.1:
+                            stop(stream)
+                ended += i64(not is_playing(v))
+        part := block[:2 * random(0, 60)]
+        mix(played.out.id, part)
+        for x in part:
+            assert abs(x) <= 1.0
+    print("anything: some voices ended ", ended > 0)
+    for s in sounds:
+        free(s)
+    forget(played.out.id) # as its thread would
+    print("stopped: ", sounding.mixer.value.states.len, " voices")

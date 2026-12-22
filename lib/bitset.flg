@@ -1,0 +1,94 @@
+module bitset
+
+type BitSet[$$size]:
+    words: array[u64, ($$size + 63) / 64] # the bits past size stay 0
+
+inline operator [](b: *BitSet[$$size], i: $I, place: &strview = @here()) -> bool where $I is Integer:
+    n := u64(i) # a negative is past every bit
+    if n >= $$size:
+        out_of_bounds(i, $$size, place = place)
+    return (b.words[n / 64] >> n % 64 and 1) != 0
+
+inline operator []=(b: *BitSet[$$size], i: $I, on: bool, place: &strview = @here()) where $I is Integer:
+    n := u64(i)
+    if n >= $$size:
+        out_of_bounds(i, $$size, place = place)
+    one := u64(1) << n % 64
+    b.words[n / 64] = b.words[n / 64] or one if on else b.words[n / 64] and not one
+
+operator or(a: *BitSet[$$size], b: *BitSet[$$size]) -> BitSet[$$size]:
+    out: BitSet[$$size]
+    for i in 0..out.words.len:
+        out.words[i] = a.words[i] or b.words[i]
+    return out
+
+operator and(a: *BitSet[$$size], b: *BitSet[$$size]) -> BitSet[$$size]:
+    out: BitSet[$$size]
+    for i in 0..out.words.len:
+        out.words[i] = a.words[i] and b.words[i]
+    return out
+
+operator xor(a: *BitSet[$$size], b: *BitSet[$$size]) -> BitSet[$$size]:
+    out: BitSet[$$size]
+    for i in 0..out.words.len:
+        out.words[i] = a.words[i] xor b.words[i]
+    return out
+
+operator -(a: *BitSet[$$size], b: *BitSet[$$size]) -> BitSet[$$size]:
+    out: BitSet[$$size]
+    for i in 0..out.words.len:
+        out.words[i] = a.words[i] and not b.words[i]
+    return out
+
+operator not(b: *BitSet[$$size]) -> BitSet[$$size]:
+    out: BitSet[$$size]
+    for i in 0..out.words.len:
+        out.words[i] = not b.words[i]
+    if $$size % 64 != 0:
+        out.words[$$size / 64] = out.words[$$size / 64] and (u64(1) << $$size % 64) - 1
+    return out
+
+func empty(b: *BitSet[$$size]) -> bool:
+    for w in b.words:
+        if w != 0:
+            return false
+    return true
+
+func count(b: *BitSet[$$size]) -> i64:
+    n: u64 = 0
+    for w in b.words: # the sums of 2, 4 and 8 bits, and then of the 8 bytes
+        pairs := w - (w >> 1 and 0x5555_5555_5555_5555)
+        fours := (pairs and 0x3333_3333_3333_3333) + (pairs >> 2 and 0x3333_3333_3333_3333)
+        n += (fours + (fours >> 4) and 0x0f0f_0f0f_0f0f_0f0f) * 0x0101_0101_0101_0101 >> 56
+    return i64(n)
+
+priv type Ones[$$size]:
+    words: array[u64, ($$size + 63) / 64]
+    at: i64
+    left: u64
+
+inline operator for(b: *BitSet[$$size]) -> Ones[$$size]:
+    return Ones[$$size]{b.words, 0, 0}
+
+# the place of a lone bit, by the 6 bits that it leaves on top of a de Bruijn number
+priv PLACES: array[u8, 64] = [0, 1, 2, 53, 3, 7, 54, 27, 4, 38, 41, 8, 34, 55, 48, 28, 62, 5, 39, 46, 44, 42, 22, 9, 24, 35, 59, 56, 49, 18, 29, 11, 63, 52, 6, 26, 37, 40, 33, 47, 61, 45, 43, 21, 23, 58, 17, 10, 51, 25, 36, 32, 60, 20, 57, 16, 50, 31, 19, 15, 30, 14, 13, 12]
+
+inline operator next(o: *Ones[$$size]) -> i64|IterationEnd:
+    while o.left == 0:
+        if o.at == o.words.len:
+            return IterationEnd
+        o.left = o.words[o.at]
+        o.at += 1
+    low := o.left and (0 - o.left)
+    o.left = o.left xor low
+    return (o.at - 1) * 64 + i64(PLACES[low * 0x022f_dd63_cc95_386d >> 58])
+
+operator +=(s: *&str, b: *BitSet[$$size]):
+    s.* += "{"
+    first := true
+    for i in b.*:
+        if not first:
+            s.* += ", "
+        first = false
+        s.* += i
+    s.* += "}"

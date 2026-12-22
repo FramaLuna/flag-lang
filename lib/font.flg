@@ -1,0 +1,744 @@
+module font
+use math
+
+priv ON_CURVE = 1
+priv X_SHORT = 2 # Y_SHORT is the bit above
+priv REPEAT = 8
+priv X_SAME = 16 # Y_SAME is the bit above
+
+priv WORDS = 1
+priv OFFSETS = 2 # else point numbers to match, which font takes as no offset
+priv SCALE = 8
+priv MORE = 0x20
+priv XY_SCALE = 0x40
+priv TWO_BY_TWO = 0x80
+priv SCALED_OFFSETS = 0x800
+
+priv CHARSTRINGS = 17 # operators of the dicts of CFF, where 12 and n in two bytes is 1200 + n
+priv PRIVATE = 18
+priv SUBRS = 19
+priv FD_ARRAY = 1236
+priv FD_SELECT = 1237
+
+priv HSTEM = 1 # and of its charstrings
+priv VSTEM = 3
+priv VMOVETO = 4
+priv RLINETO = 5
+priv HLINETO = 6
+priv VLINETO = 7
+priv RRCURVETO = 8
+priv CALLSUBR = 10
+priv RETURN = 11
+priv ESCAPE = 12
+priv HSTEMHM = 18
+priv HINTMASK = 19
+priv CNTRMASK = 20
+priv RMOVETO = 21
+priv HMOVETO = 22
+priv VSTEMHM = 23
+priv RCURVELINE = 24
+priv RLINECURVE = 25
+priv VVCURVETO = 26
+priv HHCURVETO = 27
+priv SHORTINT = 28
+priv CALLGSUBR = 29
+priv VHCURVETO = 30
+priv HVCURVETO = 31
+priv FIXED = 255
+priv DOTSECTION = 1200
+priv HFLEX = 1234
+priv FLEX = 1235
+priv HFLEX1 = 1236
+priv FLEX1 = 1237
+
+priv SIDE = 4096 # pixels on a side of a bitmap
+priv EDGES = 1 << 18 # of a glyph
+priv LENGTH = 1 << 24 # pixels along the edges of a glyph
+priv STEPS = 1 << 20 # numbers and operators of a glyph
+
+type Font:
+    data: &bytes
+    glyphs: i64
+    ascent: i64
+    descent: i64
+    gap: i64
+    advances: i64 # the glyphs with an advance of their own in hmtx; the rest take the last one
+    hmtx: i64
+    outlines: Glyf|Cff
+    cmap: i64 # the subtable that glyph_of reads, of format 4 or 12
+    kern: i64 # the first of the pairs, sorted by left and right glyph
+    pairs: i64
+
+type error FontError:
+    reason: &strview
+
+operator +=(s: *&str, e: FontError):
+    s.* += e.reason
+
+type Glyph:
+    width: i32
+    height: i32
+    left: i32 # from the pen to the left edge of the bitmap
+    top: i32 # from the baseline up to the top row of the bitmap
+    advance: f32
+
+priv type Glyf:
+    at: i64
+    loca: i64
+    long: bool # loca holds offsets of 4 bytes, not halves of 2
+
+priv type Cff:
+    at: i64 # where the rest is counted from
+    charstrings: i64
+    global_subrs: i64
+    dicts: i64 # the top dict, or those of a CID-keyed font
+    select: i64 # the dict of each glyph of a CID-keyed font, or 0
+
+priv type Point:
+    x: f32
+    y: f32
+    flag: u8
+
+priv type Edge:
+    from: Point
+    to: Point
+
+priv type Pen: # at x, y in units of the font, drawing CFF outlines
+    edges: *&list[Edge]
+    scale: f32
+    x: f32
+    y: f32
+    first: i64 # edge of the contour
+
+priv type Matrix: # x' = a * x + c * y + e and y' = b * x + d * y + f, as in glyf
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+    f: f32
+
+func decode_font(data: &bytesview) -> Font|FontError:
+    if not (starts_with(view(data), "\0\x01\0\0") or starts_with(view(data), "true") or starts_with(view(data), "OTTO")): # true in old Apple fonts
+        return FontError{"cannot read font; the file does not start with a TrueType or OpenType header"}
+    if 12 + 16 * read(data, 4, 2) > data.len:
+        return FontError{"cannot read font; the file ends inside its table directory"}
+    head, _ := try table(data, "head", 54)
+    hhea, _ := try table(data, "hhea", 36)
+    maxp, _ := try table(data, "maxp", 6)
+    glyphs := read(data, maxp + 4, 2)
+    ascent := i16(read(data, hhea + 4, 2))
+    descent := i16(read(data, hhea + 6, 2))
+    if ascent <= descent:
+        return FontError{"cannot read font; table hhea ascent " + ascent + " is not greater than descent " + descent}
+    advances := read(data, hhea + 34, 2)
+    if advances == 0 or advances > glyphs:
+        return FontError{"cannot read font; table hhea has " + advances + " advances for " + glyphs + " glyphs, expected 1 to " + glyphs}
+    hmtx, _ := try table(data, "hmtx", 2 * (glyphs + advances))
+    outlines: Glyf|Cff = Glyf{}
+    if starts_with(view(data), "OTTO"):
+        at, size := try table(data, "CFF ", 4)
+        t := data[at:at + size]
+        if t[0] != 1:
+            return FontError{"cannot read font; table CFF has version " + t[0] + ", expected 1"}
+        dicts := try index_end(t, i64(t[2]))
+        global_subrs := try index_end(t, try index_end(t, dicts))
+        _ = try index_end(t, global_subrs)
+        from, to := item(t, dicts, 0)
+        _, charstrings := operands(t, from, to, CHARSTRINGS)
+        for k in 0..glyphs:
+            if item(t, charstrings, k).1 == 0:
+                return FontError{"cannot read font; table CFF ends inside glyph " + k}
+        _, select := operands(t, from, to, FD_SELECT)
+        if select != 0:
+            format := read(t, select, 1)
+            if format != 0 and format != 3:
+                return FontError{"cannot read font; table CFF has FDSelect format " + format + ", expected 0 or 3"}
+            _, dicts = operands(t, from, to, FD_ARRAY)
+        outlines = Cff{at, charstrings, global_subrs, dicts, select}
+    else:
+        loca_format := read(data, head + 50, 2)
+        if loca_format > 1:
+            return FontError{"cannot read font; table head has loca format " + loca_format + ", expected 0 or 1"}
+        loca, _ := try table(data, "loca", (glyphs + 1) * (2 + 2 * loca_format))
+        glyf := Glyf{loca = loca, long = loca_format == 1}
+        at, size := try table(data, "glyf", start(data, glyf, glyphs))
+        for k in 0..glyphs:
+            if start(data, glyf, k + 1) > size:
+                return FontError{"cannot read font; table glyf ends inside glyph " + k}
+        glyf.at = at
+        outlines = glyf
+    cmap, cmap_size := try table(data, "cmap", 4)
+    records := read(data, cmap + 2, 2)
+    if 4 + 8 * records > cmap_size:
+        return FontError{"cannot read font; table cmap ends inside its " + records + " encodings"}
+    subtable := 0
+    best := 0
+    for k in 0..records:
+        record := cmap + 4 + 8 * k
+        platform := read(data, record, 2)
+        encoding := read(data, record + 2, 2)
+        at := cmap + read(data, record + 4, 4)
+        format := read(data, at, 2)
+        unicode := platform == 0 or platform == 3 and (encoding == 1 or encoding == 10)
+        if format == 4 or format == 12:
+            rank := 1 + (2 if unicode else 0) + (1 if format == 12 else 0)
+            if rank > best:
+                best = rank
+                subtable = at
+    if best == 0:
+        return FontError{"cannot read font; table cmap has no format 4 or 12 subtable"}
+    format := read(data, subtable, 2)
+    need := 16 + 4 * read(data, subtable + 6, 2)
+    if format == 12:
+        need = 16 + 12 * read(data, subtable + 12, 4)
+    if subtable + need > cmap + cmap_size:
+        return FontError{"cannot read font; table cmap ends inside its format " + format + " subtable"}
+    kern, kern_size := try table(data, "kern", 0)
+    pairs := 0
+    if kern_size >= 18 and read(data, kern, 2) == 0 and read(data, kern + 2, 2) > 0 and read(data, kern + 8, 2) == 1: # a first subtable of horizontal pairs
+        pairs = read(data, kern + 10, 2)
+        if 18 + 6 * pairs > kern_size:
+            return FontError{"cannot read font; table kern ends inside its " + pairs + " pairs"}
+    return Font{heap(data), glyphs, ascent, descent, i16(read(data, hhea + 8, 2)), advances, hmtx, outlines, subtable, kern + 18, pairs}
+
+func free(f: Font):
+    free(f.data)
+
+func scale_for(f: Font, pixels: f32) -> f32:
+    return pixels / f32(f.ascent - f.descent)
+
+func metrics(f: Font, scale: f32) -> (f32, f32, f32):
+    return f32(f.ascent) * scale, f32(f.descent) * scale, f32(f.gap) * scale
+
+func glyph_of(f: Font, code: u32) -> i32:
+    b := f.data
+    at := f.cmap
+    glyph: i64 = 0
+    if read(b, at, 2) == 12:
+        groups := read(b, at + 12, 4)
+        k := search(b, at + 20, 12, 4, groups, code)
+        group := at + 16 + 12 * k
+        if k < groups and read(b, group, 4) <= code:
+            glyph = read(b, group + 8, 4) + code - read(b, group, 4)
+    else:
+        segments := read(b, at + 6, 2) / 2
+        ends := at + 14
+        starts := ends + 2 * segments + 2
+        deltas := starts + 2 * segments
+        ranges := deltas + 2 * segments
+        k := search(b, ends, 2, 2, segments, code)
+        first := read(b, starts + 2 * k, 2)
+        if k < segments and first <= code:
+            delta := read(b, deltas + 2 * k, 2)
+            offset := read(b, ranges + 2 * k, 2)
+            if offset == 0:
+                glyph = (code + delta) and 0xffff
+            else:
+                glyph = read(b, ranges + 2 * k + offset + 2 * (code - first), 2)
+                if glyph != 0:
+                    glyph = (glyph + delta) and 0xffff
+    if glyph >= f.glyphs:
+        return 0
+    return i32(glyph)
+
+func kerning(f: Font, left: i32, right: i32, scale: f32) -> f32:
+    b := f.data
+    key := i64(left) << 16 or right
+    k := search(b, f.kern, 6, 4, f.pairs, key)
+    if k == f.pairs or read(b, f.kern + 6 * k, 4) != key:
+        return 0.0
+    return f32(i16(read(b, f.kern + 6 * k + 4, 2))) * scale
+
+func render_glyph(f: Font, glyph: i32, scale: f32, into: *&list[u8]) -> Glyph:
+    if glyph < 0 or glyph >= f.glyphs:
+        return Glyph{}
+    advance := f32(read(f.data, f.hmtx + 4 * min(i64(glyph), f.advances - 1), 2)) * scale
+    edges: &list[Edge] = heap([])
+    defer free(edges)
+    parts := 64 # the glyphs a composite may draw, so one that includes itself ends
+    outline(f, glyph, Matrix{scale, 0.0, 0.0, -scale, 0.0, 0.0}, edges, parts)
+    if edges.len == 0 or edges.len >= EDGES:
+        return Glyph{advance = advance}
+    left := edges[0].from.x
+    right := left
+    top := edges[0].from.y
+    bottom := top
+    length := 0.0
+    for e in edges: # every edge ends where another starts
+        length += f64(abs(e.to.x - e.from.x) + abs(e.to.y - e.from.y))
+        left = min(left, e.from.x)
+        right = max(right, e.from.x)
+        top = min(top, e.from.y)
+        bottom = max(bottom, e.from.y)
+    left = floor(left)
+    top = floor(top)
+    width := i64(ceil(right) - left)
+    height := i64(ceil(bottom) - top)
+    if max(width, height) > SIDE or length > f64(LENGTH):
+        return Glyph{advance = advance}
+    cells: &list[f32] = heap([])
+    defer free(cells)
+    reserve(cells, width * height + 2)
+    for k in 0..width * height + 2: # an edge on the right border writes the two cells after its row
+        append(cells, 0.0)
+    for e in edges: # adds the area right of the edge to each cell, as font-rs does, so a running sum gives the coverage
+        a := Point{e.from.x - left, e.from.y - top, 0}
+        z := Point{e.to.x - left, e.to.y - top, 0}
+        if a.y == z.y:
+            continue
+        direction: f32 = 1.0
+        if a.y > z.y:
+            a, z = z, a
+            direction = -1.0
+        slope := (z.x - a.x) / (z.y - a.y)
+        x := a.x
+        for y in i64(a.y)..i64(ceil(z.y)):
+            row := y * width
+            dy := min(f32(y + 1), z.y) - max(f32(y), a.y)
+            next := clamp(x + slope * dy, 0.0, f32(width))
+            d := dy * direction
+            x0 := min(x, next)
+            x1 := max(x, next)
+            i0 := i64(x0)
+            i1 := i64(ceil(x1))
+            if i1 <= i0 + 1:
+                middle := 0.5 * (x + next) - f32(i0)
+                cells[row + i0] += d - d * middle
+                cells[row + i0 + 1] += d * middle
+            else:
+                s := 1.0 / (x1 - x0)
+                f0 := x0 - f32(i0)
+                a0 := 0.5 * s * (1.0 - f0) * (1.0 - f0)
+                f1 := x1 - f32(i1) + 1.0
+                am := 0.5 * s * f1 * f1
+                cells[row + i0] += d * a0
+                if i1 == i0 + 2:
+                    cells[row + i0 + 1] += d * (1.0 - a0 - am)
+                else:
+                    a1 := s * (1.5 - f0)
+                    cells[row + i0 + 1] += d * (a1 - a0)
+                    for i in i0 + 2..i1 - 1:
+                        cells[row + i] += d * s
+                    a2 := a1 + f32(i1 - i0 - 3) * s
+                    cells[row + i1 - 1] += d * (1.0 - a2 - am)
+                cells[row + i1] += d * am
+            x = next
+    reserve(into, into.len + width * height)
+    area: f32 = 0.0
+    for k in 0..width * height:
+        area += cells[k]
+        append(into, u8(min(abs(area), 1.0) * 255.0 + 0.5))
+    return Glyph{i32(width), i32(height), i32(left), i32(-top), advance}
+
+priv func outline(f: Font, glyph: i64, m: Matrix, edges: *&list[Edge], parts: *i64):
+    parts.* -= 1
+    if parts.* < 0 or glyph >= f.glyphs:
+        return
+    b: &bytesview = f.data
+    o := f.outlines
+    if o is Cff:
+        b = b[o.at:]
+        dict := 0
+        if o.select != 0:
+            dict = read(b, o.select + 1 + glyph, 1)
+            if read(b, o.select, 1) == 3:
+                range := search(b, o.select + 3, 3, 2, read(b, o.select + 1, 2), glyph + 1) - 1
+                dict = read(b, o.select + 3 + 3 * range + 2, 1)
+        from, to := item(b, o.dicts, dict)
+        size, private := operands(b, from, to, PRIVATE)
+        _, offset := operands(b, private, private + size, SUBRS)
+        local_subrs := private + offset if offset != 0 else b.len # past the end an INDEX is empty
+        at, end := item(b, o.charstrings, glyph)
+        calls: array[(i64, i64), 16] # Type 2 allows 10, and some fonts go over it
+        depth := 0
+        args: array[f32, 48]
+        count := 0
+        stems := 0
+        pen := Pen{edges = edges, scale = m.a}
+        for step in 0..STEPS:
+            while at >= end and depth > 0:
+                depth -= 1
+                at, end = calls[depth]
+            if at >= end:
+                break
+            op := i64(b[at])
+            if op == SHORTINT or op > HVCURVETO:
+                if count == args.len:
+                    break
+                if op == FIXED:
+                    args[count] = f32(i32(read(b, at + 1, 4))) / 65536.0
+                    at += 5
+                else:
+                    args[count] = f32(number(b, at))
+                count += 1
+                continue
+            at += 1
+            if op == ESCAPE:
+                op = 1200 + read(b, at, 1)
+                at += 1
+            switch op:
+            case CALLSUBR, CALLGSUBR:
+                if count == 0 or depth == calls.len:
+                    break
+                index := local_subrs if op == CALLSUBR else o.global_subrs
+                n := read(b, index, 2)
+                count -= 1
+                calls[depth] = {at, end}
+                depth += 1
+                at, end = item(b, index, i64(args[count]) + (107 if n < 1240 else 1131 if n < 33900 else 32768))
+                continue
+            case RETURN:
+                at = end
+                continue
+            case HSTEM, VSTEM, HSTEMHM, VSTEMHM, DOTSECTION:
+                stems += count / 2
+            case HINTMASK, CNTRMASK: # after a vstemhm that may be unwritten
+                stems += count / 2
+                at += (stems + 7) / 8
+            case VMOVETO, RMOVETO, HMOVETO: # after a width if it is the first
+                need := 2 if op == RMOVETO else 1
+                if count < need:
+                    break
+                close(pen)
+                if op != VMOVETO:
+                    pen.x += args[count - need]
+                if op != HMOVETO:
+                    pen.y += args[count - 1]
+            case RLINETO:
+                for k in 0..count / 2:
+                    line(pen, args[2 * k], args[2 * k + 1])
+            case HLINETO, VLINETO:
+                for k in 0..count:
+                    if (k % 2 == 0) == (op == HLINETO):
+                        line(pen, args[k], 0.0)
+                    else:
+                        line(pen, 0.0, args[k])
+            case RRCURVETO, RCURVELINE, FLEX:
+                k := 0
+                while k + 6 <= count:
+                    cubic(pen, [args[k], args[k + 1], args[k + 2], args[k + 3], args[k + 4], args[k + 5]])
+                    k += 6
+                if op == RCURVELINE and k + 2 <= count:
+                    line(pen, args[k], args[k + 1])
+            case RLINECURVE:
+                k := 0
+                while k + 8 <= count:
+                    line(pen, args[k], args[k + 1])
+                    k += 2
+                cubic(pen, [args[k], args[k + 1], args[k + 2], args[k + 3], args[k + 4], args[k + 5]])
+            case VVCURVETO, HHCURVETO:
+                k := count % 2
+                across := args[0] if k == 1 else 0.0
+                while k + 4 <= count:
+                    if op == VVCURVETO:
+                        cubic(pen, [across, args[k], args[k + 1], args[k + 2], 0.0, args[k + 3]])
+                    else:
+                        cubic(pen, [args[k], across, args[k + 1], args[k + 2], args[k + 3], 0.0])
+                    across = 0.0
+                    k += 4
+            case VHCURVETO, HVCURVETO:
+                for c in 0..count / 4:
+                    k := 4 * c
+                    last := args[k + 4] if k + 5 == count else 0.0
+                    if (c % 2 == 0) == (op == VHCURVETO):
+                        cubic(pen, [0.0, args[k], args[k + 1], args[k + 2], args[k + 3], last])
+                    else:
+                        cubic(pen, [args[k], 0.0, args[k + 1], args[k + 2], last, args[k + 3]])
+            case HFLEX:
+                cubic(pen, [args[0], 0.0, args[1], args[2], args[3], 0.0])
+                cubic(pen, [args[4], 0.0, args[5], -args[2], args[6], 0.0])
+            case HFLEX1:
+                cubic(pen, [args[0], args[1], args[2], args[3], args[4], 0.0])
+                cubic(pen, [args[5], 0.0, args[6], args[7], args[8], -(args[1] + args[3] + args[7])])
+            case FLEX1:
+                dx := args[0] + args[2] + args[4] + args[6] + args[8]
+                dy := args[1] + args[3] + args[5] + args[7] + args[9]
+                flat := abs(dx) > abs(dy)
+                cubic(pen, [args[0], args[1], args[2], args[3], args[4], args[5]])
+                cubic(pen, [args[6], args[7], args[8], args[9], args[10] if flat else -dx, -dy if flat else args[10]])
+            case: # endchar, or damage
+                break
+            count = 0
+        close(pen)
+        return
+    from := o.at + start(b, o, glyph)
+    to := o.at + start(b, o, glyph + 1)
+    if from + 10 > to:
+        return
+    contours: i64 = i16(read(b, from, 2))
+    g := b[from + 10:to]
+    if contours < 0:
+        at := 0
+        more := true
+        while more:
+            flags := read(g, at, 2)
+            part := read(g, at + 2, 2)
+            at += 4
+            t := Matrix{1.0, 0.0, 0.0, 1.0, 0.0, 0.0}
+            if (flags and WORDS) != 0:
+                t.e = f32(i16(read(g, at, 2)))
+                t.f = f32(i16(read(g, at + 2, 2)))
+                at += 4
+            else:
+                t.e = f32(i8(read(g, at, 1)))
+                t.f = f32(i8(read(g, at + 1, 1)))
+                at += 2
+            if (flags and OFFSETS) == 0:
+                t.e = 0.0
+                t.f = 0.0
+            if (flags and SCALE) != 0:
+                t.a = f2dot14(g, at)
+                t.d = t.a
+                at += 2
+            elif (flags and XY_SCALE) != 0:
+                t.a = f2dot14(g, at)
+                t.d = f2dot14(g, at + 2)
+                at += 4
+            elif (flags and TWO_BY_TWO) != 0:
+                t.a = f2dot14(g, at)
+                t.b = f2dot14(g, at + 2)
+                t.c = f2dot14(g, at + 4)
+                t.d = f2dot14(g, at + 6)
+                at += 8
+            if (flags and SCALED_OFFSETS) != 0:
+                t.e, t.f = t.a * t.e + t.c * t.f, t.b * t.e + t.d * t.f
+            n := Matrix{m.a * t.a + m.c * t.b, m.b * t.a + m.d * t.b, m.a * t.c + m.c * t.d, m.b * t.c + m.d * t.d, m.a * t.e + m.c * t.f + m.e, m.b * t.e + m.d * t.f + m.f}
+            outline(f, part, n, edges, parts)
+            more = (flags and MORE) != 0
+        return
+    if contours == 0:
+        return
+    count := read(g, 2 * contours - 2, 2) + 1
+    at := 2 * contours
+    at += 2 + read(g, at, 2)
+    points: &list[Point] = heap([])
+    defer free(points)
+    while points.len < count:
+        flag := u8(read(g, at, 1))
+        at += 1
+        times := 1
+        if (flag and REPEAT) != 0:
+            times += read(g, at, 1)
+            at += 1
+        while times > 0 and points.len < count:
+            append(points, Point{0.0, 0.0, flag})
+            times -= 1
+    for axis in 0..2:
+        short := u8(X_SHORT) << axis
+        same := u8(X_SAME) << axis
+        v := 0
+        for p in points:
+            if (p.flag and short) != 0:
+                step := read(g, at, 1)
+                at += 1
+                v += step if (p.flag and same) != 0 else -step
+            elif (p.flag and same) == 0:
+                v += i16(read(g, at, 2))
+                at += 2
+            if axis == 0:
+                p.x = f32(v)
+            else:
+                p.y = f32(v)
+    for p in points:
+        p.x, p.y = m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f
+    first := 0
+    for c in 0..contours:
+        last := min(read(g, 2 * c, 2), count - 1)
+        if last < first:
+            continue
+        begin := points[first]
+        visit := first
+        end := last
+        if on_curve(points[first]):
+            visit += 1
+        elif on_curve(points[last]):
+            begin = points[last]
+            end -= 1
+        else:
+            begin = mid(points[first], points[last])
+        pen := begin
+        control := begin
+        curved := false
+        for k in visit..end + 2: # the points and back to begin
+            p := begin if k > end else points[k]
+            if on_curve(p):
+                if not curved:
+                    control = mid(pen, p)
+                curve(edges, pen, control, p)
+                pen = p
+                curved = false
+            else:
+                if curved:
+                    between := mid(control, p)
+                    curve(edges, pen, control, between)
+                    pen = between
+                control = p
+                curved = true
+        first = last + 1
+
+priv func curve(edges: *&list[Edge], a: Point, b: Point, c: Point):
+    dx := a.x - 2.0 * b.x + c.x
+    dy := a.y - 2.0 * b.y + c.y
+    n := 1 + i64(sqrt(8.0 * sqrt(dx * dx + dy * dy))) # strays under 1/32 pixel from the curve
+    from := a
+    for k in 1..=n:
+        if edges.len >= EDGES:
+            return
+        t := f32(k) / f32(n)
+        s := 1.0 - t
+        to := Point{s * s * a.x + 2.0 * s * t * b.x + t * t * c.x, s * s * a.y + 2.0 * s * t * b.y + t * t * c.y, ON_CURVE}
+        append(edges, Edge{from, to})
+        from = to
+
+priv func line(pen: *Pen, dx: f32, dy: f32):
+    from := placed(pen)
+    pen.x += dx
+    pen.y += dy
+    if pen.edges.len < EDGES:
+        append(pen.edges, Edge{from, placed(pen)})
+
+priv func cubic(pen: *Pen, steps: array[f32, 6]): # from each point to the next, across and up
+    points: array[Point, 4]
+    for k in 0..4:
+        if k > 0:
+            pen.x += steps[2 * k - 2]
+            pen.y += steps[2 * k - 1]
+        points[k] = placed(pen)
+    a, b, c, d := points[0], points[1], points[2], points[3]
+    dx0 := a.x - 2.0 * b.x + c.x
+    dy0 := a.y - 2.0 * b.y + c.y
+    dx1 := b.x - 2.0 * c.x + d.x
+    dy1 := b.y - 2.0 * c.y + d.y
+    n := 1 + i64(sqrt(24.0 * sqrt(max(dx0 * dx0 + dy0 * dy0, dx1 * dx1 + dy1 * dy1)))) # strays under 1/32 pixel from the curve
+    from := a
+    for k in 1..=n:
+        if pen.edges.len >= EDGES:
+            return
+        t := f32(k) / f32(n)
+        s := 1.0 - t
+        to := Point{s * s * s * a.x + 3.0 * s * s * t * b.x + 3.0 * s * t * t * c.x + t * t * t * d.x, s * s * s * a.y + 3.0 * s * s * t * b.y + 3.0 * s * t * t * c.y + t * t * t * d.y, ON_CURVE}
+        append(pen.edges, Edge{from, to})
+        from = to
+
+priv func placed(pen: *Pen) -> Point:
+    return Point{pen.x * pen.scale, -pen.y * pen.scale, ON_CURVE}
+
+priv func close(pen: *Pen):
+    if pen.edges.len > pen.first:
+        append(pen.edges, Edge{pen.edges[-1].to, pen.edges[pen.first].from})
+    pen.first = pen.edges.len
+
+priv func mid(a: Point, b: Point) -> Point:
+    return Point{(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, ON_CURVE}
+
+priv func on_curve(p: Point) -> bool:
+    return (p.flag and ON_CURVE) != 0
+
+priv func f2dot14(g: &bytesview, at: i64) -> f32:
+    return f32(i16(read(g, at, 2))) / 16384.0
+
+priv func table(b: &bytesview, tag: &strview, need: i64) -> (i64, i64)|FontError:
+    name := trim(tag)
+    at := 0
+    size := 0
+    for k in 0..read(b, 4, 2):
+        entry := 12 + 16 * k
+        if view(b[entry:entry + 4]) == tag:
+            at = read(b, entry + 8, 4)
+            size = read(b, entry + 12, 4)
+    if at + size > b.len:
+        return FontError{"cannot read font; table " + name + " extends past the end of the file"}
+    if size == 0 and need > 0:
+        return FontError{"cannot read font; table " + name + " is missing"}
+    if size < need:
+        return FontError{"cannot read font; table " + name + " has " + size + " bytes, needs at least " + need}
+    return at, size
+
+priv func start(b: &bytesview, glyf: Glyf, glyph: i64) -> i64:
+    if glyf.long:
+        return read(b, glyf.loca + 4 * glyph, 4)
+    return 2 * read(b, glyf.loca + 2 * glyph, 2)
+
+priv func item(b: &bytesview, index: i64, k: i64) -> (i64, i64): # where item k of an INDEX starts and ends, or 0, 0
+    count := read(b, index, 2)
+    size := read(b, index + 2, 1)
+    if k < 0 or k >= count or size > 4:
+        return 0, 0
+    base := index + 2 + (count + 1) * size
+    from := base + read(b, index + 3 + k * size, size)
+    to := base + read(b, index + 3 + (k + 1) * size, size)
+    if from > to or to > b.len:
+        return 0, 0
+    return from, to
+
+priv func index_end(b: &bytesview, index: i64) -> i64|FontError:
+    count := read(b, index, 2)
+    to := index + 2
+    if count > 0:
+        _, to = item(b, index, count - 1)
+    if to == 0 or to > b.len:
+        return FontError{"cannot read font; table CFF ends inside an INDEX"}
+    return to
+
+priv func operands(b: &bytesview, from: i64, to: i64, operator: i64) -> (i64, i64): # the last two of the operator in a dict
+    first := 0
+    second := 0
+    at := max(from, 0)
+    while at < min(to, b.len):
+        v := i64(b[at])
+        if v == 30: # a real number, which ends in a half byte of 15
+            at += 1
+            while at < b.len and (b[at] and 15) != 15 and b[at] >> 4 != 15:
+                at += 1
+            at += 1
+            first = second
+            second = 0
+        elif v > 21:
+            first = second
+            second = number(b, at)
+        else:
+            at += 1
+            if v == 12:
+                v = 1200 + read(b, at, 1)
+                at += 1
+            if v == operator:
+                return first, second
+            first = 0
+            second = 0
+    return 0, 0
+
+priv func number(b: &bytesview, at: *i64) -> i64:
+    v := read(b, at.*, 1)
+    at.* += 1
+    if v == 28:
+        at.* += 2
+        return i16(read(b, at.* - 2, 2))
+    if v == 29:
+        at.* += 4
+        return i32(read(b, at.* - 4, 4))
+    if v < 247:
+        return v - 139
+    at.* += 1
+    low := read(b, at.* - 1, 1)
+    if v < 251:
+        return (v - 247) * 256 + low + 108
+    return (251 - v) * 256 - low - 108
+
+priv func search(b: &bytesview, at: i64, stride: i64, size: i64, count: i64, key: i64) -> i64: # the first of count sorted entries not below key
+    low := 0
+    high := count
+    while low < high:
+        middle := (low + high) / 2
+        if read(b, at + stride * middle, size) < key:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+priv func read(b: &bytesview, at: i64, size: i64) -> i64: # big-endian, 0 past the end
+    n := 0
+    if at >= 0 and at + size <= b.len:
+        for k in at..at + size:
+            n = n << 8 or b[k]
+    return n

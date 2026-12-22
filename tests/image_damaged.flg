@@ -1,0 +1,54 @@
+use image
+
+# every cut of a file, and many of its bytes changed, gives an image or an error
+func main():
+    damage("png", @embed("image_png_images/rgba8.png"), png_bytes)
+    damage("jpg", @embed("image_jpg_images/420.jpg"), jpg_bytes)
+    damage("jpg progressive", @embed("image_jpg_images/progressive_restart.jpg"), jpg_bytes)
+    damage("bmp", @embed("image_bmp_images/rle8.bmp"), bmp_bytes)
+    damage("gif", @embed("image_gif_images/keep.gif"), gif_bytes)
+    damage("qoi", @embed("image_qoi_images/runs.qoi"), qoi_bytes)
+
+func damage(name: &strview, file: &bytesview, decoded: func(&bytesview) -> i64):
+    whole := decoded(file)
+    fewer := 0
+    for size in 0..file.len:
+        if decoded(file[:size]) == whole:
+            fewer += 1
+    seed: u32 = 1
+    copy := heap(file)
+    defer free(copy)
+    for n in 0..2000:
+        seed = seed * 1_103_515_245 + 12345
+        at := (seed >> 8) % u32(file.len)
+        copy[at] = byte(seed >> 20)
+        _ = decoded(copy)
+        copy[at] = file[at]
+    print(name, ": ", whole, " bytes of pixels, also with ", fewer, " cuts")
+
+func png_bytes(file: &bytesview) -> i64:
+    return size_of(decode_png(file))
+
+func jpg_bytes(file: &bytesview) -> i64:
+    return size_of(decode_jpg(file))
+
+func bmp_bytes(file: &bytesview) -> i64:
+    return size_of(decode_bmp(file))
+
+func qoi_bytes(file: &bytesview) -> i64:
+    return size_of(decode_qoi(file))
+
+func gif_bytes(file: &bytesview) -> i64:
+    a := decode_gif(file)
+    if a is ImageError:
+        return 0
+    defer free(a)
+    assert a.pixels.len == a.seconds.len * a.width * a.height * 4
+    return a.pixels.len
+
+func size_of(picture: Image|ImageError) -> i64:
+    if picture is ImageError:
+        return 0
+    defer free(picture)
+    assert picture.pixels.len == i64(picture.width) * picture.height * 4
+    return picture.pixels.len

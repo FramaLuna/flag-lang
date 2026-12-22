@@ -1,19 +1,34 @@
 use json
 
+type User:
+    name: &str = heap("")
+    age: i64
+    x: f64
+    ok: bool
+
+func user(v: Value) -> User|NotInt|NotFloat|NotBool:
+    try age: i64 = v["age"]
+    try x: f64 = v["pos"]["x"]
+    try ok: bool = v["ok"]
+    name: &strview|null = v["name"]
+    return User{heap(name ifnull "nobody"), age, x, ok}
+
 func main() -> i32:
     text := "{\"name\": \"ana\\n\\u00e9\\ud83d\\ude00\", \"age\": 31, \"tags\": [\"a\", \"b\"], \"ok\": true, \"none\": null, \"pos\": {\"x\": -1.5}}"
     d := parse_json(text)
     if d is NotJson:
         print("bad")
         return 1
-    print(text(d, get(d, 0, "name")))
-    print(integer(d, get(d, 0, "age")), " ", number(d, get(d, 0, "pos.x")), " ", boolean(d, get(d, 0, "ok")))
-    tags := get(d, 0, "tags")
-    for i in 0..count(d, tags):
-        print(i, " ", text(d, item(d, tags, i)))
-    for i in 0..count(d, 0):
-        print(key(d, item(d, 0, i)), " ", kind(d, item(d, 0, i)))
-    print(get(d, 0, "missing") is null, " ", parse_json("{bad") is NotJson)
+    defer free(d)
+    u := trust user(Value(d))
+    print(u.name, " ", u.age, " ", u.x, " ", u.ok)
+    free(u.name)
+    print(user(d["pos"]), " ", user(d["missing"]))
+    for i, tag in d["tags"]:
+        name: &strview|null = tag
+        print(i, " ", name)
+    for e in entries(d):
+        print(e.key, " ", kind(e.value))
+    print(kind(d["missing"]), " ", parse_json("{bad") is NotJson)
     print(quoted("say \"hi\"\n"))
-    free(d)
     return 0

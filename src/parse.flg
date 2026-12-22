@@ -22,17 +22,18 @@ func parse() -> Fail?:
                 folder = unquoted(given)
                 while folder.len > 1 and ends_with(folder, "/"):
                     folder = folder[:-1]
-                given = base_name(folder)
+                given = file_name(folder)
                 if ends_with(given, ".flg"):
                     return fail("quoted 'use' names a directory, not a file; move " + given + " into " + folder[:-4] + " and write: use \"" + folder[:-4] + "\"", at)
-                valid := given.len > 0 and is_letter(items(given)[0]) and not reserved(given)
-                for b in items(given):
+                valid := given.len > 0 and is_letter(given[0]) and not reserved(given)
+                bytes: &bytesview = given
+                for b in bytes:
                     valid = valid and (is_letter(b) or is_digit(b))
                 if not valid:
                     return fail("'" + given + "' is not a valid module name; the last directory in a quoted 'use' names the module, so rename the directory", at)
                 if not starts_with(folder, "/") and not (@windows() and contains(folder, ":")):
                     path := view(comp.files[file].path)
-                    folder = join_path(path[:path.len - base_name(path).len], folder)
+                    folder = join_path(path[:path.len - file_name(path).len], folder)
             elif here().kind != Name:
                 return unexpected(t.text + " must be followed by a module name")
             reached := layered(given, file)
@@ -176,11 +177,13 @@ func declaration(module: &strview, kept: bool) -> Fail?:
                 elif not indented or here().kind != Line:
                     break
             finish(union)
-        elif peek("=") and form == "type":
+        elif peek("=") and (form == "type" or form == "fatptr"):
             if sym.error:
                 return fail("type alias " + text(n) + " cannot be marked 'error'; declare 'type error " + text(n) + "' as an empty type or with fields", here().at)
             comp.nodes[n].kind = Alias
             comp.pos += 1
+            if form == "fatptr" and not peek("&"):
+                return unexpected("fatptr " + text(n) + " must name a fat pointer type, like: type fatptr " + text(n) + " = &list[i32]")
             try type_expr()
         elif peek(":") and form != "enum":
             comp.nodes[n].kind = Struct
@@ -193,7 +196,9 @@ func declaration(module: &strview, kept: bool) -> Fail?:
                 return fail(form + " " + text(n) + " expects its fields in an indented block after ':'", comp.tokens[comp.pos - 1].at)
             try fields(comp.width)
         elif form != "type":
-            what: &strview = "fields in an indented block after ':'"
+            what: &strview = "fields in an indented block after ':', or a fat pointer type after '='"
+            if form == "context":
+                what = "fields in an indented block after ':'"
             if form == "enum":
                 what = "variants after '=' or in an indented block after ':'"
             return unexpected(form + " " + text(n) + " expects " + what)
@@ -323,7 +328,7 @@ func declare(n: i64, sym: Sym) -> Fail?:
         return null
     at := comp.tokens[comp.nodes[n].tok].at
     id := comp.type_ids[sym.name]
-    if id is i64 and id <= NEVER and kind != Func:
+    if id is i64 and id <= NEVER and (kind != Func or id != CSTR and id != WSTR): # core declares cstr() and wstr()
         return fail(sym.name + " is a built-in type and cannot be redeclared", at)
     if sym.name == "ptr" or sym.name == "print" or sym.name == "eprint":
         return fail(sym.name + " is built into the language and cannot be redeclared", at)
@@ -553,7 +558,8 @@ func symbol() -> Fail?:
     comp.pos += 1
     named := here().kind == Str and here().text.len > 2
     if named:
-        for i, b in items(here().text[1:here().text.len - 1]):
+        name: &bytesview = here().text[1:here().text.len - 1]
+        for i, b in name:
             named = named and (is_letter(b) or b == '.' or i > 0 and (is_digit(b) or b == '$'))
     if not named:
         return unexpected("'=' expects a quoted C symbol name (letters, digits, _, ., and $), like: = \"objc_msgSend\"")
@@ -633,6 +639,16 @@ func stmt() -> Fail?:
     after := comp.tokens[comp.pos + 1].text
     if t.kind != Name:
         try assignment()
+    elif t.text == "try" and comp.tokens[comp.pos + 1].kind == Name and (comp.tokens[comp.pos + 2].text == ":" or comp.tokens[comp.pos + 2].text == ":="):
+        comp.pos += 1
+        if comp.tokens[comp.pos + 1].text == ":=":
+            return fail("'try' before a declaration needs the type to convert to: try " + after + ": T = ...; or write: " + after + " := try ...", t.at)
+        n := comp.nodes.len
+        try variable()
+        if kids(n) == 1:
+            return fail("'try' before a declaration needs a value: try " + after + ": T = ...", t.at)
+        trying(kid(n, 1), comp.nodes[n].tok - 1)
+        finish(n)
     elif after == ":=" or after == ":" and t.text != "else" and t.text != "case":
         try variable()
     elif t.text == "if":
@@ -812,15 +828,27 @@ func assignment() -> Fail?:
         finish(start)
         return null
     if assigning():
+        sign := comp.nodes[start].tok
+        hopes := peek("=") and comp.nodes[start].kind == Unary and text(start) == "try"
+        if hopes:
+            remove(comp.nodes, start)
         target := start
         if comp.nodes[start].kind == Binary and (text(start) == "iferror" or text(start) == "ifnull") and unclosed(first, comp.nodes[start].tok) == 0:
             target = node_end(start + 1)
         wrap(target, Assign, comp.pos)
         comp.pos += 1
+        given := comp.nodes.len
         try expr(1)
+        if hopes:
+            trying(given, sign)
         finish(target)
         finish(start)
     return null
+
+# try x = v is x = try v, where the place says what v converts to
+func trying(given: i64, sign: i64):
+    wrap(given, Unary, sign)
+    finish(given)
 
 # a value, or several separated by commas, which make a tuple
 func several() -> Fail?:
@@ -1043,7 +1071,7 @@ func unary() -> Fail?:
             if count == 1 and not pair:
                 comp.nodes[n].kind = Fill
             if pair != (comp.nodes[n].kind == Pairs):
-                return unexpected("a {...} literal cannot mix 'key: value' entries and plain values")
+                return unexpected("a '{...}' literal cannot mix 'key: value' entries and plain values")
             if pair:
                 comp.pos += 1
                 try expr(1)
@@ -1193,9 +1221,27 @@ func type_expr() -> Fail?:
             if peek("["):
                 comp.pos += 1
                 while true:
-                    if here().kind == Int:
-                        finish(begin(Literal, comp.pos))
-                        comp.pos += 1
+                    counts := here().kind == Int or here().kind == Builtin or here().text == "not" # an operation outside the brackets of a type is a count
+                    i := comp.pos
+                    depth := 0
+                    inner := 0
+                    while comp.tokens[i].kind != Line and (depth > 0 or comp.tokens[i].text != "," and comp.tokens[i].text != "]"):
+                        switch comp.tokens[i].text:
+                        case "(", "[":
+                            counts = counts or inner == 0 and comp.tokens[i].text == "(" and i > comp.pos and comp.tokens[i - 1].kind == Name
+                            depth += 1
+                            inner += i64(comp.tokens[i].text == "[")
+                        case ")", "]":
+                            depth -= 1
+                            inner -= i64(comp.tokens[i].text == "]")
+                        case "+", "-", "/", "%", "<<", ">>", "and", "or", "xor":
+                            counts = counts or inner == 0
+                        case "*":
+                            k := comp.tokens[i - 1].kind
+                            counts = counts or inner == 0 and (k == Int or k == Name or k == Generic or comp.tokens[i - 1].text == ")")
+                        i += 1
+                    if counts:
+                        try expr(1)
                     else:
                         try type_expr()
                     if not peek(","):

@@ -1,0 +1,624 @@
+module gamepad
+use bitset
+use fs
+use math
+use objc
+use os
+
+type GamepadInput:
+    id: i64
+
+type Gamepad:
+    id: i64
+
+type error GamepadError:
+    reason: &strview
+
+operator +=(s: *&str, e: GamepadError):
+    s.* += e.reason
+
+type enum PadButton:
+    PadSouth, PadEast, PadWest, PadNorth, PadUp, PadDown, PadLeft, PadRight
+    PadLeftShoulder, PadRightShoulder, PadLeftTrigger, PadRightTrigger, PadLeftStick, PadRightStick
+    PadSelect, PadStart
+
+priv type State:
+    device: Device
+    connected: bool = true
+    down: BitSet[64] # by the place of each button in BUTTONS
+    pressed: BitSet[64]
+    released: BitSet[64]
+    axes: array[f64, 6] # x and y of the left stick, then of the right one, and the left and right triggers
+    rumble_end: f64 # 0.0 while the motors are still
+
+priv type Input:
+    id: i64
+    system: System
+    pads: &list[Gamepad] = heap([])
+    states: &list[State] = heap([]) # of each pad, in the same order
+
+priv shared context opened:
+    inputs: &list[Input] = heap([])
+    last_id: i64 # of an input or a pad
+
+priv BUTTONS: array[PadButton, 16] = [PadSouth, PadEast, PadWest, PadNorth, PadUp, PadDown, PadLeft, PadRight, PadLeftShoulder, PadRightShoulder, PadLeftTrigger, PadRightTrigger, PadLeftStick, PadRightStick, PadSelect, PadStart]
+
+func open_gamepad_input() -> GamepadInput|GamepadError:
+    system := try start()
+    append(opened.inputs, Input{id = new_id(), system = system})
+    return GamepadInput{opened.last_id}
+
+func close_gamepad_input(input: GamepadInput):
+    at := place(input) ifnull return
+    o := remove(opened.inputs, at)
+    for s in o.states:
+        if s.connected:
+            still(s)
+            drop(ptr(s.device))
+    free(o.states)
+    free(o.pads)
+    stop(o.system)
+
+# reads what happened since the last update
+func update_gamepads(input: GamepadInput):
+    at := place(input) ifnull return
+    o := ptr(opened.inputs[at])
+    forget(o)
+    poll(o)
+    for s in o.states:
+        if clock() >= s.rumble_end:
+            still(s)
+
+# those connected and, for one update, those that were unplugged
+func gamepads(input: GamepadInput) -> &listview[Gamepad]:
+    at := place(input) ifnull return []
+    return opened.inputs[at].pads
+
+func pad_connected(pad: Gamepad) -> bool:
+    s := state(pad) ifnull return false
+    return s.connected
+
+func pad_name(pad: Gamepad) -> &strview:
+    s := state(pad) ifnull return ""
+    if not s.connected:
+        return ""
+    return name(ptr(s.device))
+
+func pad_down(pad: Gamepad, button: PadButton) -> bool:
+    s := state(pad) ifnull return false
+    return s.down[place(button)]
+
+func pad_pressed(pad: Gamepad, button: PadButton) -> bool:
+    s := state(pad) ifnull return false
+    return s.pressed[place(button)]
+
+func pad_released(pad: Gamepad, button: PadButton) -> bool:
+    s := state(pad) ifnull return false
+    return s.released[place(button)]
+
+func left_stick(pad: Gamepad, dead: f64 = 0.2) -> (f64, f64):
+    return stick(pad, 0, dead)
+
+func right_stick(pad: Gamepad, dead: f64 = 0.2) -> (f64, f64):
+    return stick(pad, 2, dead)
+
+func left_trigger(pad: Gamepad, dead: f64 = 0.1) -> f64:
+    s := state(pad) ifnull return 0.0
+    return past(s.axes[4], dead)
+
+func right_trigger(pad: Gamepad, dead: f64 = 0.1) -> f64:
+    s := state(pad) ifnull return 0.0
+    return past(s.axes[5], dead)
+
+func rumble(pad: Gamepad, low: f64, high: f64, seconds: f64):
+    s := state(pad) ifnull return
+    if s.connected:
+        s.rumble_end = clock() + seconds
+        motors(ptr(s.device), clamp(low, 0.0, 1.0), clamp(high, 0.0, 1.0))
+
+priv func new_id() -> i64:
+    opened.last_id += 1
+    return opened.last_id
+
+priv func place(input: GamepadInput) -> i64|null:
+    for k, o in opened.inputs:
+        if o.id == input.id:
+            return k
+    return null
+
+priv func state(pad: Gamepad) -> *State?:
+    for o in opened.inputs:
+        k := find(o.pads, pad)
+        if k is i64:
+            return ptr(o.states[k])
+    return null
+
+priv func place(button: PadButton) -> i64:
+    return trust find(BUTTONS[:], button)
+
+# what lasts one update: the presses, the releases and the pads that were unplugged
+priv func forget(o: *Input):
+    for k in reverse 0..o.states.len:
+        s := ptr(o.states[k])
+        s.pressed = {}
+        s.released = {}
+        if not s.connected:
+            _ = remove(o.states, k)
+            _ = remove(o.pads, k)
+
+priv func add(o: *Input, device: Device) -> *State:
+    append(o.pads, Gamepad{new_id()})
+    append(o.states, State{device = device})
+    return ptr(o.states[-1])
+
+priv func still(s: *State):
+    if s.rumble_end != 0.0:
+        s.rumble_end = 0.0
+        motors(ptr(s.device), 0.0, 0.0)
+
+priv func unplug(s: *State):
+    s.connected = false
+    s.rumble_end = 0.0
+    s.axes = {}
+    s.released = s.released or s.down
+    s.down = {}
+
+priv func set_button(s: *State, button: PadButton, on: bool):
+    k := place(button)
+    if on and not s.down[k]:
+        s.pressed[k] = true
+    elif not on and s.down[k]:
+        s.released[k] = true
+    s.down[k] = on
+
+priv func set_axis(s: *State, k: i64, value: f64):
+    s.axes[k] = clamp(value, -1.0, 1.0)
+    if k == 4:
+        set_button(s, PadLeftTrigger, value > 0.5)
+    elif k == 5:
+        set_button(s, PadRightTrigger, value > 0.5)
+
+# how far a push goes past the dead zone, from 0.0 at its edge
+priv func past(push: f64, dead: f64) -> f64:
+    if push <= max(dead, 0.0) or dead >= 1.0:
+        return 0.0
+    return min((push - dead) / (1.0 - dead), 1.0)
+
+priv func stick(pad: Gamepad, k: i64, dead: f64) -> (f64, f64):
+    s := state(pad) ifnull return {0.0, 0.0}
+    x := s.axes[k]
+    y := s.axes[k + 1]
+    push := hypot(x, y)
+    live := past(push, dead)
+    if live == 0.0:
+        return 0.0, 0.0
+    return x / push * live, y / push * live
+
+# ---------- Linux ----------
+
+# from linux/input-event-codes.h
+priv EV_SYN = 0
+priv EV_KEY = 1
+priv EV_ABS = 3
+priv EV_FF = 0x15
+priv SYN_DROPPED = 3
+priv BTN_SOUTH = 0x130
+priv BTN_EAST = 0x131
+priv BTN_NORTH = 0x133
+priv BTN_WEST = 0x134
+priv BTN_TL = 0x136
+priv BTN_TR = 0x137
+priv BTN_TL2 = 0x138
+priv BTN_TR2 = 0x139
+priv BTN_SELECT = 0x13a
+priv BTN_START = 0x13b
+priv BTN_THUMBL = 0x13d
+priv BTN_THUMBR = 0x13e
+priv BTN_DPAD_UP = 0x220
+priv BTN_DPAD_DOWN = 0x221
+priv BTN_DPAD_LEFT = 0x222
+priv BTN_DPAD_RIGHT = 0x223
+priv ABS_X = 0
+priv ABS_Y = 1
+priv ABS_Z = 2
+priv ABS_RX = 3
+priv ABS_RY = 4
+priv ABS_RZ = 5
+priv ABS_GAS = 9
+priv ABS_BRAKE = 10
+priv ABS_HAT0X = 0x10
+priv ABS_HAT0Y = 0x11
+priv ABS_HAT2X = 0x14
+priv ABS_HAT2Y = 0x15
+priv ABS_NONE = 0x16 # no code of a pad
+priv ABS_COUNT = 0x17
+priv FF_RUMBLE = 0x50
+
+priv LINUX_BUTTONS: array[(u16, PadButton), 14] = [{BTN_SOUTH, PadSouth}, {BTN_EAST, PadEast}, {BTN_WEST, PadWest}, {BTN_NORTH, PadNorth}, {BTN_DPAD_UP, PadUp}, {BTN_DPAD_DOWN, PadDown}, {BTN_DPAD_LEFT, PadLeft}, {BTN_DPAD_RIGHT, PadRight}, {BTN_TL, PadLeftShoulder}, {BTN_TR, PadRightShoulder}, {BTN_THUMBL, PadLeftStick}, {BTN_THUMBR, PadRightStick}, {BTN_SELECT, PadSelect}, {BTN_START, PadStart}]
+
+# what the codes of a pad mean
+priv type Layout:
+    axes: array[u16, 6] # the code of each axis of State
+    ranges: array[(i32, i32), ABS_COUNT]
+    hat: bool # its direction pad reports as two axes
+    by_letter: bool
+
+priv type LinuxEvent:
+    time: array[i64, 2]
+    kind: u16
+    code: u16
+    value: i32
+
+# from what sysfs says of a device, or null if it is not a pad
+priv func layout(keys: &strview, axes: &strview, vendor: &strview) -> Layout?:
+    if not (has(keys, BTN_SOUTH) and has(axes, ABS_X) and has(axes, ABS_Y)):
+        return null
+    l := Layout{axes = [ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ]}
+    if not (has(axes, ABS_RX) and has(axes, ABS_RY)):
+        l.axes = [ABS_X, ABS_Y, ABS_Z, ABS_RZ, ABS_NONE, ABS_NONE]
+    if has(axes, ABS_HAT2X) and has(axes, ABS_HAT2Y):
+        l.axes[4] = ABS_HAT2Y
+        l.axes[5] = ABS_HAT2X
+    elif has(axes, ABS_BRAKE) and has(axes, ABS_GAS):
+        l.axes[4] = ABS_BRAKE
+        l.axes[5] = ABS_GAS
+    for code in l.axes:
+        if not has(axes, code):
+            code = ABS_NONE
+    l.hat = not has(keys, BTN_DPAD_UP)
+    l.by_letter = vendor != "054c" and vendor != "057e" # only the drivers of Sony and Nintendo report X and Y by position
+    return l
+
+# sysfs writes a set of codes as words of 64 bits, the highest first
+priv func has(codes: &strview, code: u16) -> bool:
+    parts := words(codes)
+    k := parts.len - 1 - code / 64
+    if k < 0:
+        return false
+    word := parse_hex(parts[k]) ifnull return false
+    return ((word >> (code % 64)) and 1) != 0
+
+priv func apply(s: *State, l: *Layout, kind: u16, code: u16, value: i32):
+    if kind == EV_KEY:
+        means := code
+        if l.by_letter and (code == BTN_NORTH or code == BTN_WEST):
+            means = BTN_NORTH + BTN_WEST - code # the number of BTN_X is that of BTN_NORTH, and X is the west one
+        for b in LINUX_BUTTONS:
+            if b.0 == means:
+                set_button(s, b.1, value != 0)
+        if code == BTN_TL2 and l.axes[4] == ABS_NONE:
+            set_axis(s, 4, f64(value != 0))
+        elif code == BTN_TR2 and l.axes[5] == ABS_NONE:
+            set_axis(s, 5, f64(value != 0))
+    elif kind == EV_ABS:
+        if l.hat and code == ABS_HAT0X:
+            set_button(s, PadLeft, value < 0)
+            set_button(s, PadRight, value > 0)
+        elif l.hat and code == ABS_HAT0Y:
+            set_button(s, PadUp, value < 0)
+            set_button(s, PadDown, value > 0)
+        for k, axis in l.axes:
+            if axis == code:
+                low := f64(l.ranges[code].0)
+                high := f64(l.ranges[code].1)
+                if low < high:
+                    part := (f64(value) - low) / (high - low)
+                    set_axis(s, k, part if k >= 4 else 2.0 * part - 1.0)
+
+where @linux():
+    priv type System:
+        notices: i32
+        watch: i32
+        looking: bool
+
+    priv type Device:
+        fd: i32
+        node: i64 # of /dev/input/event
+        layout: Layout
+        effect: Effect
+
+    priv type Effect: # ff_effect
+        kind: u16 = FF_RUMBLE
+        id: i16 = -1
+        direction: u16
+        trigger: array[u16, 2]
+        length: u16 # 0 until it is stopped
+        delay: u16
+        gap: u16
+        strong: u16
+        weak: u16
+        rest: array[u32, 7]
+
+    priv type Axis: # input_absinfo
+        value: i32
+        low: i32
+        high: i32
+        rest: array[i32, 3]
+
+    priv extern "c":
+        func inotify_init1(flags: i32) -> i32
+        func inotify_add_watch(fd: i32, path: cstr, what: u32) -> i32
+        func open(path: cstr, flags: i32, ...) -> i32
+        func read(fd: i32, at: *byte, size: i64) -> i32
+        func write(fd: i32, at: *byte, size: i64) -> i32
+        func close(fd: i32) -> i32
+        func ioctl(fd: i32, request: u64, ...) -> i32
+
+    priv func start() -> System|GamepadError:
+        notices := inotify_init1(0x80800) # IN_CLOEXEC and IN_NONBLOCK
+        if notices < 0:
+            return GamepadError{"cannot open gamepads; " + FsError{errno(), "watch", "/dev/input"}}
+        return System{notices = notices, watch = -1}
+
+    priv func stop(y: System):
+        _ = close(y.notices)
+
+    priv func poll(o: *Input):
+        y := ptr(o.system)
+        for s in o.states:
+            events: array[LinuxEvent, 64]
+            got: i32 = @sizeof(array[LinuxEvent, 64])
+            lost := false
+            while got == @sizeof(array[LinuxEvent, 64]):
+                got = read(s.device.fd, ptr(events) as *byte, @sizeof(array[LinuxEvent, 64]))
+                for e in events[:max(got, 0) / @sizeof(LinuxEvent)]:
+                    apply(s, ptr(s.device.layout), e.kind, e.code, e.value)
+                    lost = lost or e.kind == EV_SYN and e.code == SYN_DROPPED
+            if got < 0 and errno() == 19: # ENODEV
+                drop(ptr(s.device))
+                unplug(s)
+                y.looking = true # another may have come with its name
+            elif lost:
+                sync(s)
+        watch := inotify_add_watch(y.notices, "/dev/input", 0x104) # IN_CREATE, and IN_ATTRIB for when the user may open it; the watch is the same one until the folder goes away
+        if watch != y.watch:
+            y.watch = watch
+            y.looking = true
+        notices: array[u8, 4096]
+        while read(y.notices, ptr(notices) as *byte, 4096) > 0:
+            y.looking = true
+        if not y.looking:
+            return
+        y.looking = false
+        with scratch():
+            nodes := list_dir("/dev/input") iferror return
+            for file in nodes:
+                if not starts_with(file, "event"):
+                    continue
+                node := parse_int(file[5:]) ifnull continue
+                known := false
+                for s in o.states:
+                    known = known or s.connected and s.device.node == node
+                if known:
+                    continue
+                found := layout(about(node, "capabilities/key"), about(node, "capabilities/abs"), about(node, "id/vendor")) ifnull continue
+                path := cstr("/dev/input/event" + node)
+                fd := open(path, 0x80802) # O_RDWR, O_NONBLOCK and O_CLOEXEC
+                if fd < 0:
+                    fd = open(path, 0x80800) # to read only, so it cannot rumble
+                if fd >= 0:
+                    sync(add(o, Device{fd, node, found, {}}))
+
+    # what sysfs says of a device, which does not wake it up as opening it does
+    priv func about(node: i64, what: &strview) -> &strview:
+        text := read_file("/sys/class/input/event" + node + "/device/" + what) iferror return ""
+        defer free(text)
+        return tmp(trim(view(text)))
+
+    # reads the whole state of the pad
+    priv func sync(s: *State):
+        d := ptr(s.device)
+        for code in u16(0)..ABS_NONE:
+            axis: Axis
+            if ioctl(d.fd, 0x8018_4540 + u64(code), ptr(axis)) >= 0: # EVIOCGABS
+                d.layout.ranges[code] = {axis.low, axis.high}
+                apply(s, ptr(d.layout), EV_ABS, code, axis.value)
+        keys: array[u8, 96]
+        if ioctl(d.fd, 0x8060_4518, ptr(keys)) >= 0: # EVIOCGKEY
+            for code in u16(BTN_SOUTH)..=BTN_DPAD_RIGHT:
+                apply(s, ptr(d.layout), EV_KEY, code, i32(keys[code / 8] >> (code % 8)) and 1)
+
+    priv func name(d: *Device) -> &strview:
+        return about(d.node, "name")
+
+    priv func drop(d: *Device):
+        _ = close(d.fd)
+
+    priv func motors(d: *Device, low: f64, high: f64):
+        d.effect.strong = u16(low * 65535.0)
+        d.effect.weak = u16(high * 65535.0)
+        if ioctl(d.fd, 0x4030_4580, ptr(d.effect)) >= 0: # EVIOCSFF, which gives it its id
+            play := LinuxEvent{kind = EV_FF, code = u16(d.effect.id), value = i32(low > 0.0 or high > 0.0)}
+            _ = write(d.fd, ptr(play) as *byte, @sizeof(LinuxEvent))
+
+# ---------- Windows ----------
+
+priv XINPUT_BUTTONS: array[(u16, PadButton), 14] = [{0x1000, PadSouth}, {0x2000, PadEast}, {0x4000, PadWest}, {0x8000, PadNorth}, {0x1, PadUp}, {0x2, PadDown}, {0x4, PadLeft}, {0x8, PadRight}, {0x100, PadLeftShoulder}, {0x200, PadRightShoulder}, {0x40, PadLeftStick}, {0x80, PadRightStick}, {0x20, PadSelect}, {0x10, PadStart}]
+
+priv type XInput: # XINPUT_STATE
+    packet: u32
+    buttons: u16
+    triggers: array[u8, 2]
+    sticks: array[i16, 4]
+
+priv func apply(s: *State, x: XInput):
+    for b in XINPUT_BUTTONS:
+        set_button(s, b.1, (x.buttons and b.0) != 0)
+    for k, v in x.sticks:
+        set_axis(s, k, f64(i32(v) if k % 2 == 0 else -i32(v)) / 32767.0) # up is positive
+    for k, v in x.triggers:
+        set_axis(s, 4 + k, f64(v) / 255.0)
+
+where @windows():
+    priv type System:
+        get: extern func(u32, *XInput) -> u32
+        set: extern func(u32, *array[u16, 2]) -> u32
+        next_look: f64
+
+    priv type Device:
+        user: u32
+        set: extern func(u32, *array[u16, 2]) -> u32
+
+    priv func start() -> System|GamepadError:
+        library := load_library("xinput1_4.dll")
+        if library is LoadError:
+            library = load_library("xinput9_1_0.dll") # that of Windows 7
+        if library is LoadError:
+            return GamepadError{"cannot open gamepads; XInput is not installed (no xinput1_4.dll or xinput9_1_0.dll)"}
+        get := find_symbol(library, "XInputGetState")
+        set := find_symbol(library, "XInputSetState")
+        if get == null or set == null:
+            return GamepadError{"cannot open gamepads; XInput is missing XInputGetState or XInputSetState"}
+        return System{get = get as extern func(u32, *XInput) -> u32, set = set as extern func(u32, *array[u16, 2]) -> u32}
+
+    priv func stop(y: System):
+        return
+
+    priv func poll(o: *Input):
+        y := ptr(o.system)
+        x: XInput
+        for s in o.states:
+            if y.get(s.device.user, ptr(x)) == 0:
+                apply(s, x)
+            else:
+                unplug(s)
+        if clock() < y.next_look: # asking for a pad that is not there is slow
+            return
+        y.next_look = clock() + 1.0
+        for user in u32(0)..4:
+            known := false
+            for s in o.states:
+                known = known or s.connected and s.device.user == user
+            if not known and y.get(user, ptr(x)) == 0:
+                apply(add(o, Device{user, y.set}), x)
+
+    priv func name(d: *Device) -> &strview:
+        return "XInput gamepad"
+
+    priv func drop(d: *Device):
+        return
+
+    priv func motors(d: *Device, low: f64, high: f64):
+        speeds: array[u16, 2] = [u16(low * 65535.0), u16(high * 65535.0)]
+        _ = d.set(d.user, ptr(speeds))
+
+# ---------- macOS ----------
+
+where @macos():
+    priv type System:
+        library: Library
+
+    priv type Device:
+        controller: id
+        library: Library
+        motors: array[Motor, 2] # the left and the right one
+
+    priv type Motor:
+        engine: u64 # CHHapticEngine, made when it first turns
+        player: u64 # CHHapticPatternPlayer, while it turns
+
+    priv GC_BUTTONS: array[(cstr, PadButton), 10] = [{"buttonA", PadSouth}, {"buttonB", PadEast}, {"buttonX", PadWest}, {"buttonY", PadNorth}, {"leftShoulder", PadLeftShoulder}, {"rightShoulder", PadRightShoulder}, {"leftThumbstickButton", PadLeftStick}, {"rightThumbstickButton", PadRightStick}, {"buttonOptions", PadSelect}, {"buttonMenu", PadStart}]
+    priv GC_DIRECTIONS: array[(cstr, PadButton), 4] = [{"up", PadUp}, {"down", PadDown}, {"left", PadLeft}, {"right", PadRight}]
+    priv GC_STICKS: array[cstr, 2] = ["leftThumbstick", "rightThumbstick"]
+    priv GC_TRIGGERS: array[cstr, 2] = ["leftTrigger", "rightTrigger"]
+    priv GC_MOTORS: array[&strview, 2] = ["GCHapticsLocalityLeftHandle", "GCHapticsLocalityRightHandle"]
+
+    priv extern "CoreFoundation.framework":
+        func CFRunLoopRunInMode(mode: *byte, seconds: f64, once: bool) -> i32
+        kCFRunLoopDefaultMode: **byte
+
+    priv func start() -> System|GamepadError:
+        library := load_library("/System/Library/Frameworks/GameController.framework/GameController")
+        if library is LoadError:
+            return GamepadError{"cannot open gamepads; " + library}
+        controllers := objc_getClass("GCController")
+        background := sel_registerName("setShouldMonitorBackgroundEvents:")
+        if class_respondsToSelector(object_getClass(controllers as id), background): # macOS 11.3, the ones before always do
+            (objc_msgSend as extern func(Class, SEL, bool))(controllers, background, true)
+        return System{library}
+
+    priv func stop(y: System):
+        return
+
+    priv func poll(o: *Input):
+        pool := init(alloc(NSAutoreleasePool))
+        _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode.*, 0.0, false) # it brings the pads and what happens in them
+        found := get(objc_getClass("GCController") as id, "controllers")
+        for s in o.states:
+            if (objc_msgSend as extern func(id, SEL, id) -> bool)(found, sel_registerName("containsObject:"), s.device.controller):
+                apply(s, get(s.device.controller, "extendedGamepad"))
+            else:
+                drop(ptr(s.device))
+                unplug(s)
+        for k in 0..count(found as *NSArray):
+            controller := (objc_msgSend as extern func(id, SEL, u64) -> id)(found, sel_registerName("objectAtIndex:"), k)
+            pad := get(controller, "extendedGamepad")
+            known := pad as u64 == 0
+            for s in o.states:
+                known = known or s.connected and s.device.controller == controller
+            if not known:
+                _ = retain(controller as *NSObject)
+                apply(add(o, Device{controller = controller, library = o.system.library}), pad)
+        drain(pool)
+
+    # what a method without arguments returns, which of no object is no object
+    priv func get(object: id, name: cstr) -> id:
+        return (objc_msgSend as extern func(id, SEL) -> id)(object, sel_registerName(name))
+
+    priv func value(element: id) -> f64:
+        return f64((objc_msgSend as extern func(id, SEL) -> f32)(element, sel_registerName("value")))
+
+    priv func apply(s: *State, pad: id):
+        for b in GC_BUTTONS:
+            set_button(s, b.1, value(get(pad, b.0)) > 0.5)
+        for b in GC_DIRECTIONS:
+            set_button(s, b.1, value(get(get(pad, "dpad"), b.0)) > 0.5)
+        for k, name in GC_STICKS:
+            set_axis(s, 2 * k, value(get(get(pad, name), "xAxis")))
+            set_axis(s, 2 * k + 1, -value(get(get(pad, name), "yAxis"))) # up is positive
+        for k, name in GC_TRIGGERS:
+            set_axis(s, 4 + k, value(get(pad, name)))
+
+    priv func name(d: *Device) -> &strview:
+        pool := init(alloc(NSAutoreleasePool))
+        defer drain(pool)
+        return tmp(view(UTF8String(get(d.controller, "vendorName") as *NSString)))
+
+    priv func drop(d: *Device):
+        motors(d, 0.0, 0.0)
+        for m in d.motors:
+            release(m.engine as *NSObject)
+        release(d.controller as *NSObject)
+
+    priv func motors(d: *Device, low: f64, high: f64):
+        pool := init(alloc(NSAutoreleasePool))
+        defer drain(pool)
+        for k, m in d.motors:
+            _ = (objc_msgSend as extern func(id, SEL, f64, *id) -> bool)(m.player as id, sel_registerName("stopAtTime:error:"), 0.0, 0 as *id)
+            release(m.player as *NSObject)
+            m.player = 0
+            strength := low if k == 0 else high
+            if strength == 0.0:
+                continue
+            haptics := load_library("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics") iferror return
+            if m.engine == 0:
+                engine := (objc_msgSend as extern func(id, SEL, id) -> *NSObject)(get(d.controller, "haptics"), sel_registerName("createEngineWithLocality:"), constant(d.library, GC_MOTORS[k]).*)
+                m.engine = retain(engine) as u64
+            if m.engine == 0: # a pad without motors
+                return
+            _ = (objc_msgSend as extern func(id, SEL, *id) -> bool)(m.engine as id, sel_registerName("startAndReturnError:"), 0 as *id)
+            power := (objc_msgSend as extern func(id, SEL, id, f32) -> *NSObject)(alloc("CHHapticEventParameter"), sel_registerName("initWithParameterID:value:"), constant(haptics, "CHHapticEventParameterIDHapticIntensity").*, f32(strength))
+            event := (objc_msgSend as extern func(id, SEL, id, *NSArray, f64, f64) -> *NSObject)(alloc("CHHapticEvent"), sel_registerName("initWithEventType:parameters:relativeTime:duration:"), constant(haptics, "CHHapticEventTypeHapticContinuous").*, arrayWithObject(NSArray, power), 0.0, f64((constant(d.library, "GCHapticDurationInfinite") as *f32).*))
+            pattern := (objc_msgSend as extern func(id, SEL, *NSArray, *NSArray, *id) -> *NSObject)(alloc("CHHapticPattern"), sel_registerName("initWithEvents:parameters:error:"), arrayWithObject(NSArray, event), array(NSArray), 0 as *id)
+            player := (objc_msgSend as extern func(id, SEL, *NSObject, *id) -> *NSObject)(m.engine as id, sel_registerName("createPlayerWithPattern:error:"), pattern, 0 as *id)
+            m.player = retain(player) as u64
+            _ = (objc_msgSend as extern func(*NSObject, SEL, f64, *id) -> bool)(player, sel_registerName("startAtTime:error:"), 0.0, 0 as *id)
+            release(power)
+            release(event)
+            release(pattern)
+
+    priv func alloc(name: cstr) -> id:
+        return get(objc_getClass(name) as id, "alloc")
+
+    priv func constant(library: Library, name: &strview) -> *id:
+        return trust find_symbol(library, name) as *id

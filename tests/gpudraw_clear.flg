@@ -1,20 +1,26 @@
 use gpudraw
+use os
 use window
 use x11
 
 func main() where not @linux() or @riscv64(): # only X11 reads a window back here, and the cross compiler for riscv64 has no libX11
     pass
 
+export func not_shown_yet(display: *Display, error: *XErrorEvent) -> i32 where @linux() and not @riscv64():
+    return 0
+
 func main() where @linux() and not @riscv64():
-    w := open("clear test", 160, 120, color = Color{200, 40, 40, 255})
+    w := open_window("clear test", 160, 120, color = Color{200, 40, 40, 255})
     if w is WindowError: # no display on this machine
         return
     defer close(w)
-    s := open_screen(w)
+    s := open_gpu_screen(w)
     if s is DrawError: # no GPU on this machine
         return
-    defer close_screen(s)
+    defer close_gpu_screen(s)
+    set_position(w, 420, 320) # no other test covers it there, where no window manager places them
     n := native(w)
+    _ = XSetErrorHandler(not_shown_yet) # XGetImage fails until the window is on the screen
     shown := false
     for turn in 0..200: # the server shows a frame some time after it is sent
         if not frame(s):
@@ -22,10 +28,11 @@ func main() where @linux() and not @riscv64():
         clear(s, Color{30, 200, 90, 255})
         image := XGetImage(n.display, n.window, 80, 60, 1, 1, AllPlanes, ZPixmap)
         if image as u64 == 0:
+            sleep(0.01)
             continue
         pixel := (image.data as *u32).* and 0xffffff
-        _ = XFree(image.data as *bytes)
-        _ = XFree(image as *bytes)
+        _ = XFree(image.data as *byte)
+        _ = XFree(image as *byte)
         if pixel == 0x1ec85a:
             shown = true
             break

@@ -1,0 +1,56 @@
+use audio
+use math
+use os
+use sound
+
+# what does not depend on the sound system of this machine, with nothing that can be heard
+func main():
+    silence := Sound{48000, 2, heap([])}
+    defer free(silence)
+    for k in 0..9600:
+        append(silence.samples, 0.0)
+    devices := audio_devices()
+    for device in devices:
+        assert device.id != "" and device.name != ""
+    assert not is_playing(play_sound(AudioOutput{}, silence))
+    unknown := start_audio_output("no device has this id")
+    assert unknown is AudioError
+    for turn in 0..2:
+        started := start_audio_output(devices[0].id if turn == 1 and devices.len > 0 else "")
+        working := started is AudioOutput
+        out := started iferror AudioOutput{}
+        second := start_audio_output() iferror AudioOutput{}
+        set_master_volume(out, 0.5)
+        v := play_sound(out, silence, 0.5, 0.5, 1.5, true)
+        assert is_playing(v) == working
+        set_paused(v, true)
+        stream := play_stream(out, 44100, 1)
+        assert push_samples(stream, silence.samples) == (4410 if working else 0)
+        music := play_bytes(out, encode(silence), wav_decoder)
+        once := play_sound(second, silence)
+        stop_audio_output(out if turn == 0 else AudioOutput{})
+        late := clock() + 20.0
+        while clock() < late and (is_playing(once) or music is Voice and is_playing(music)):
+            sleep(0.01)
+        assert not is_playing(once) and music is Voice and not is_playing(music)
+        assert is_playing(v) == (working and turn == 1)
+        stop(v)
+        assert not is_playing(v)
+        for ended in [out, second, AudioOutput{}]:
+            stop_audio_output(ended)
+            stop_audio_output(ended)
+            assert not is_playing(play_sound(ended, silence))
+        for stale in [v, once, Voice{0}, Voice{-1}, Voice{99}]:
+            set_volume(stale, 1.0)
+            set_pan(stale, nan)
+            set_speed(stale, inf)
+            set_loop(stale, true)
+            set_paused(stale, false)
+            stop(stale)
+            assert not is_playing(stale)
+        assert not is_playing(stream) and available_frames(stream) == 0 and push_samples(stream, silence.samples) == 0
+
+func encode(s: Sound) -> &bytesview:
+    file := encode_wav(s)
+    defer free(file)
+    return tmp(file)

@@ -89,11 +89,13 @@ type Woken
 type Event = Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|MouseUp|Scrolled|Woken
 
 # the key at each position of the keyboard: Linux numbers them like the scancodes of Windows, up to F12
-KEYS: array[Key, 89] = [KeyUnknown, KeyEscape, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0, KeyMinus, KeyEqual, KeyBackspace, KeyTab, KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI, KeyO, KeyP, KeyLeftBracket, KeyRightBracket, KeyEnter, KeyLeftControl, KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL, KeySemicolon, KeyApostrophe, KeyGrave, KeyLeftShift, KeyBackslash, KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM, KeyComma, KeyPeriod, KeySlash, KeyRightShift, KeyUnknown, KeyLeftAlt, KeySpace, KeyCapsLock, KeyF1, KeyF2, KeyF3, KeyF4, KeyF5, KeyF6, KeyF7, KeyF8, KeyF9, KeyF10, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF11, KeyF12]
+priv KEYS: array[Key, 89] = [KeyUnknown, KeyEscape, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0, KeyMinus, KeyEqual, KeyBackspace, KeyTab, KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI, KeyO, KeyP, KeyLeftBracket, KeyRightBracket, KeyEnter, KeyLeftControl, KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL, KeySemicolon, KeyApostrophe, KeyGrave, KeyLeftShift, KeyBackslash, KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM, KeyComma, KeyPeriod, KeySlash, KeyRightShift, KeyUnknown, KeyLeftAlt, KeySpace, KeyCapsLock, KeyF1, KeyF2, KeyF3, KeyF4, KeyF5, KeyF6, KeyF7, KeyF8, KeyF9, KeyF10, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF11, KeyF12]
 
-# the next event that is waiting, or null when there is none
+# the next event that is waiting, or null when there is none; it looks for more only after that null, so a loop until null
+# ends even when they never stop coming
 func poll(w: Window) -> Event?:
-    pump(w.state, 0.0)
+    if w.state.events.len == 0:
+        pump(w.state, 0.0)
     return taken(w.state)
 
 func wait(w: Window) -> Event:
@@ -137,9 +139,9 @@ priv func typed(s: *State, text: &strview):
         if code is u32 and code >= 32 and code != 127 and (code < 0xf700 or code > 0xf8ff): # macOS gives its function keys as private characters
             append(s.events, Typed{code})
 
-FOREVER = 1.0e9 # seconds
+priv FOREVER = 1.0e9 # seconds
 
-INSIDE = 4
+priv INSIDE = 4
 
 # which of the 9 parts of a window without a bar has a point, row by row from the top left; all but INSIDE resize it
 priv func border(s: *State, x: i32, y: i32) -> i64:
@@ -178,7 +180,7 @@ where @linux():
         XDestroyWindow: extern func(*Display, x11.Window) -> i32
         XFilterEvent: extern func(*XEvent, x11.Window) -> i32
         XFlush: extern func(*Display) -> i32
-        XFree: extern func(*bytes) -> i32
+        XFree: extern func(*byte) -> i32
         XFreeCursor: extern func(*Display, x11.Cursor) -> i32
         XFreePixmap: extern func(*Display, Pixmap) -> i32
         XGetSelectionOwner: extern func(*Display, Atom) -> x11.Window
@@ -215,7 +217,7 @@ where @linux():
         XrmInitialize: extern func()
         Xutf8LookupString: extern func(XIC, *XKeyPressedEvent, cstr, i32, *KeySym, *i32) -> i32
 
-    XLIB: array[&strview, 55] = ["XAllocColor", "XChangeProperty", "XCheckTypedWindowEvent", "XCloseDisplay", "XCloseIM", "XConvertSelection", "XCreateBitmapFromData", "XCreateFontCursor", "XCreateIC", "XCreatePixmapCursor", "XCreateWindow", "XDefaultColormap", "XDefaultRootWindow", "XDefaultScreen", "XDefineCursor", "XDestroyIC", "XDestroyWindow", "XFilterEvent", "XFlush", "XFree", "XFreeCursor", "XFreePixmap", "XGetSelectionOwner", "XGetWindowProperty", "XIconifyWindow", "XInitThreads", "XInternAtom", "XMapWindow", "XMaxRequestSize", "XMoveWindow", "XNextEvent", "XOpenDisplay", "XOpenIM", "XPending", "XQueryPointer", "XResizeWindow", "XResourceManagerString", "XRootWindow", "XSelectInput", "XSendEvent", "XSetICFocus", "XSetLocaleModifiers", "XSetSelectionOwner", "XSetWMNormalHints", "XSetWMProtocols", "XStoreName", "XTranslateCoordinates", "XUngrabPointer", "XUnsetICFocus", "XkbSetDetectableAutoRepeat", "XrmDestroyDatabase", "XrmGetResource", "XrmGetStringDatabase", "XrmInitialize", "Xutf8LookupString"]
+    priv XLIB: array[&strview, 55] = ["XAllocColor", "XChangeProperty", "XCheckTypedWindowEvent", "XCloseDisplay", "XCloseIM", "XConvertSelection", "XCreateBitmapFromData", "XCreateFontCursor", "XCreateIC", "XCreatePixmapCursor", "XCreateWindow", "XDefaultColormap", "XDefaultRootWindow", "XDefaultScreen", "XDefineCursor", "XDestroyIC", "XDestroyWindow", "XFilterEvent", "XFlush", "XFree", "XFreeCursor", "XFreePixmap", "XGetSelectionOwner", "XGetWindowProperty", "XIconifyWindow", "XInitThreads", "XInternAtom", "XMapWindow", "XMaxRequestSize", "XMoveWindow", "XNextEvent", "XOpenDisplay", "XOpenIM", "XPending", "XQueryPointer", "XResizeWindow", "XResourceManagerString", "XRootWindow", "XSelectInput", "XSendEvent", "XSetICFocus", "XSetLocaleModifiers", "XSetSelectionOwner", "XSetWMNormalHints", "XSetWMProtocols", "XStoreName", "XTranslateCoordinates", "XUngrabPointer", "XUnsetICFocus", "XkbSetDetectableAutoRepeat", "XrmDestroyDatabase", "XrmGetResource", "XrmGetStringDatabase", "XrmInitialize", "Xutf8LookupString"]
 
     type State:
         xlib: *Xlib
@@ -238,8 +240,13 @@ where @linux():
         height: i32
         scale: f64 = 1.0
         bar: bool
+        resizable: bool
+        min_width: i32 = 1 # of the drawing area, and its only size when it is not resizable
+        min_height: i32 = 1
+        minimized: bool
         maximized: bool
         fullscreen: bool
+        hovered: bool
         down: array[bool, 256]
         cursor: x11.Cursor
         edge: i64 = INSIDE # the part of the window the pointer is on
@@ -261,20 +268,20 @@ where @linux():
         func setlocale(category: i32, locale: cstr) -> cstr
 
     # for each part, its direction in _NET_WM_MOVERESIZE and its cursor
-    DIRECTIONS: array[i64, 9] = [0, 1, 2, 7, 8, 3, 6, 5, 4]
-    EDGE_CURSORS: array[u32, 9] = [XC_top_left_corner, XC_top_side, XC_top_right_corner, XC_left_side, XC_left_ptr, XC_right_side, XC_bottom_left_corner, XC_bottom_side, XC_bottom_right_corner]
+    priv DIRECTIONS: array[i64, 9] = [0, 1, 2, 7, 8, 3, 6, 5, 4]
+    priv EDGE_CURSORS: array[u32, 9] = [XC_top_left_corner, XC_top_side, XC_top_right_corner, XC_left_side, XC_left_ptr, XC_right_side, XC_bottom_left_corner, XC_bottom_side, XC_bottom_right_corner]
 
-    func open(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}) -> Window|WindowError:
+    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true) -> Window|WindowError:
         loader := load_library("libX11.so.6")
         if loader is LoadError:
             return WindowError{"cannot open window; X11 is not installed (no libX11.so.6)"}
         xlib := heap(Xlib{})
         for k, name in XLIB:
-            found := symbol(loader, name)
+            found := find_symbol(loader, name)
             if found == null:
                 free(xlib)
                 return WindowError{"cannot open window; libX11.so.6 has no " + name}
-            ((xlib as *bytes + k * 8) as **bytes).* = found
+            ((xlib as *byte + k * 8) as **byte).* = found
         _ = xlib.XInitThreads() # a program of Flag may call Xlib from many threads
         _ = setlocale(0, "") # LC_CTYPE, so the input method gives text in UTF-8
         _ = xlib.XSetLocaleModifiers("")
@@ -284,18 +291,16 @@ where @linux():
             return WindowError{"cannot open window; no X server at DISPLAY"}
         screen := xlib.XDefaultScreen(display)
         given: XSetWindowAttributes
-        given.event_mask = KeyPressMask or KeyReleaseMask or ButtonPressMask or ButtonReleaseMask or PointerMotionMask or StructureNotifyMask or FocusChangeMask or PropertyChangeMask
+        given.event_mask = KeyPressMask or KeyReleaseMask or ButtonPressMask or ButtonReleaseMask or PointerMotionMask or EnterWindowMask or LeaveWindowMask or ExposureMask or StructureNotifyMask or FocusChangeMask or PropertyChangeMask
         shade := XColor{red = u16(color.r) * 257, green = u16(color.g) * 257, blue = u16(color.b) * 257}
         _ = xlib.XAllocColor(display, xlib.XDefaultColormap(display, screen), ptr(shade))
         given.background_pixel = shade.pixel
         handle := xlib.XCreateWindow(display, xlib.XRootWindow(display, screen), 0, 0, u32(width), u32(height), 0, CopyFromParent, InputOutput, 0 as *Visual, CWEventMask or CWBackPixel, ptr(given))
-        s := heap(State{xlib = xlib, display = display, handle = handle, width = width, height = height, bar = bar})
+        s := heap(State{xlib = xlib, display = display, handle = handle, width = width, height = height, bar = bar, resizable = resizable})
         s.closing = xlib.XInternAtom(display, "WM_DELETE_WINDOW", False)
         _ = xlib.XSetWMProtocols(display, handle, ptr(s.closing), 1)
         s.waking = xlib.XInternAtom(display, "FLAG_WAKE", False)
         s.arranged = xlib.XInternAtom(display, "_NET_WM_STATE", False)
-        hints := XSizeHints{flags = PWinGravity, win_gravity = StaticGravity} # a position is that of the drawing area
-        xlib.XSetWMNormalHints(display, handle, ptr(hints))
         if not bar:
             motif := xlib.XInternAtom(display, "_MOTIF_WM_HINTS", False)
             plain: array[i64, 5] = [2, 0, 0, 0, 0] # the flag for decorations, and none of them
@@ -317,10 +322,11 @@ where @linux():
             kind := 0 as cstr
             found: XrmValue
             if xlib.XrmGetResource(database, "Xft.dpi", "Xft.Dpi", ptr(kind), ptr(found)) != 0 and found.addr as u64 != 0:
-                s.scale = strtod(found.addr, 0 as *bytes) / 96.0
+                s.scale = strtod(found.addr, 0 as *byte) / 96.0
             xlib.XrmDestroyDatabase(database)
         w := Window{s, Native{display, handle, xlib}}
         set_title(w, title)
+        set_size(w, width, height)
         _ = xlib.XMapWindow(display, handle)
         _ = xlib.XFlush(display)
         return w
@@ -358,7 +364,7 @@ where @linux():
                 code := k.keycode and 255
                 append(s.events, KeyDown{key_of(k.keycode), s.down[code], mods_of(k.state)})
                 s.down[code] = true
-                if s.ic as u64 != 0:
+                if s.ic as u64 != 0 and (k.state and (ControlMask or Mod1Mask)) == 0: # with Control or Alt a key is a shortcut, not text
                     text: array[u8, 64]
                     status: i32
                     n := s.xlib.Xutf8LookupString(s.ic, ptr(k), ptr(text[0]) as cstr, 63, 0 as *KeySym, ptr(status))
@@ -389,11 +395,15 @@ where @linux():
                 m := XMotionEvent(e)
                 append(s.events, MouseMoved{f64(m.x), f64(m.y)})
                 edge := border(s, m.x, m.y)
-                if s.bar or s.maximized or s.fullscreen:
+                if s.bar or not s.resizable or s.maximized or s.fullscreen:
                     edge = INSIDE
                 if edge != s.edge:
                     s.edge = edge
                     show_cursor(s)
+            case EnterNotify, LeaveNotify:
+                c := XCrossingEvent(e)
+                s.hovered = i32(e) == EnterNotify
+                append(s.events, MouseMoved{f64(c.x), f64(c.y)})
             case ConfigureNotify:
                 c := XConfigureEvent(e)
                 if c.width != s.width or c.height != s.height:
@@ -409,6 +419,9 @@ where @linux():
                 if not on: # the releases go to another window
                     s.down = {}
                 append(s.events, Focus{on})
+            case Expose:
+                if XExposeEvent(e).count == 0: # the last part of what another window covered
+                    append(s.events, Woken)
             case ClientMessage:
                 c := XClientMessageEvent(e)
                 if c.message_type == s.waking:
@@ -438,8 +451,11 @@ where @linux():
             case PropertyNotify:
                 p := XPropertyEvent(e)
                 if p.window == s.handle and p.atom == s.arranged:
+                    covered := s.fullscreen
+                    s.minimized = false
                     s.maximized = false
                     s.fullscreen = false
+                    gone := s.xlib.XInternAtom(s.display, "_NET_WM_STATE_HIDDEN", False)
                     tall := s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False)
                     full := s.xlib.XInternAtom(s.display, "_NET_WM_STATE_FULLSCREEN", False)
                     kind: Atom
@@ -449,15 +465,18 @@ where @linux():
                     data := 0 as *u8
                     _ = s.xlib.XGetWindowProperty(s.display, s.handle, s.arranged, 0, 64, False, XA_ATOM, ptr(kind), ptr(format), ptr(count), ptr(after), ptr(data))
                     for k in 0..i64(count):
-                        found := ((data as *bytes + k * 8) as *Atom).*
+                        found := ((data as *byte + k * 8) as *Atom).*
+                        s.minimized = s.minimized or found == gone
                         s.maximized = s.maximized or found == tall
                         s.fullscreen = s.fullscreen or found == full
                     if data as u64 != 0:
-                        _ = s.xlib.XFree(data as *bytes)
+                        _ = s.xlib.XFree(data as *byte)
+                    if covered and not s.fullscreen: # the user may end it too
+                        limit(s, false)
                 for k, sent in s.sending:
                     if p.window == sent.requestor and p.atom == sent.property and p.state == PropertyDelete:
                         part := min(s.piece, s.owned.len - sent.given)
-                        _ = s.xlib.XChangeProperty(s.display, sent.requestor, sent.property, s.utf8, 8, PropModeReplace, (ptr(s.owned.*) as *bytes + sent.given) as *u8, i32(part))
+                        _ = s.xlib.XChangeProperty(s.display, sent.requestor, sent.property, s.utf8, 8, PropModeReplace, (ptr(s.owned.*) as *byte + sent.given) as *u8, i32(part))
                         sent.given += part
                         if part == 0: # the empty piece says it is all there
                             _ = s.xlib.XSelectInput(s.display, sent.requestor, NoEventMask)
@@ -522,12 +541,39 @@ where @linux():
 
     func set_size(w: Window, width: i32, height: i32):
         s := w.state
-        _ = s.xlib.XResizeWindow(s.display, s.handle, u32(width), u32(height))
+        if not s.resizable:
+            s.min_width = width
+            s.min_height = height
+        limit(s, s.fullscreen)
+        _ = s.xlib.XResizeWindow(s.display, s.handle, u32(max(width, s.min_width)), u32(max(height, s.min_height)))
         _ = s.xlib.XFlush(s.display)
+
+    func set_min_size(w: Window, width: i32, height: i32):
+        s := w.state
+        if s.resizable:
+            s.min_width = max(width, 1)
+            s.min_height = max(height, 1)
+            limit(s, false)
+            _ = s.xlib.XFlush(s.display)
+
+    # tells the window manager the sizes the window may take
+    priv func limit(s: *State, fullscreen: bool):
+        hints := XSizeHints{flags = PWinGravity or PMinSize, win_gravity = StaticGravity} # a position is that of the drawing area
+        hints.min_width = s.min_width
+        hints.min_height = s.min_height
+        hints.max_width = s.min_width
+        hints.max_height = s.min_height
+        if not s.resizable and not fullscreen: # a window that cannot grow may be refused the screen
+            hints.flags = hints.flags or PMaxSize
+        s.xlib.XSetWMNormalHints(s.display, s.handle, ptr(hints))
 
     func set_fullscreen(w: Window, on: bool):
         s := w.state
+        if on:
+            limit(s, true)
         ask(s, s.arranged, [1 if on else 0, i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_FULLSCREEN", False)), 0, 1, 0])
+        if not on:
+            limit(s, false)
 
     func minimize(w: Window):
         s := w.state
@@ -535,7 +581,8 @@ where @linux():
         _ = s.xlib.XFlush(s.display)
 
     func maximize(w: Window):
-        fill(w.state, 1)
+        if w.state.resizable:
+            fill(w.state, 1)
 
     func restore(w: Window):
         s := w.state
@@ -545,8 +592,14 @@ where @linux():
     priv func fill(s: *State, on: i64):
         ask(s, s.arranged, [on, i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False)), i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_HORZ", False)), 1, 0])
 
+    func minimized(w: Window) -> bool:
+        return w.state.minimized
+
     func maximized(w: Window) -> bool:
         return w.state.maximized
+
+    func hovered(w: Window) -> bool:
+        return w.state.hovered
 
     # asks the window manager
     priv func ask(s: *State, what: Atom, data: array[i64, 5]):
@@ -673,7 +726,7 @@ where @linux():
             return 0, 0
         if kind != s.incr:
             text.* += view(data as cstr) # Xlib ends the bytes with a 0
-        _ = s.xlib.XFree(data as *bytes)
+        _ = s.xlib.XFree(data as *byte)
         return kind, count
 
     func set_clipboard(w: Window, text: &strview):
@@ -692,8 +745,12 @@ where @windows():
         scale: f64 = 1.0
         cursor: HCURSOR
         bar: bool
+        resizable: bool
+        min_width: i32
+        min_height: i32
         brush: HBRUSH
         high: u32 # the first half of a character that UTF-16 writes in two
+        alt_gr: bool # held, and Windows says it is Control and Alt
         fullscreen: bool
         style: LONG_PTR
         placement: RECT
@@ -704,19 +761,30 @@ where @windows():
         hwnd: HWND
         instance: HINSTANCE
 
-    # what Windows calls each part
-    BORDERS: array[i64, 9] = [HTTOPLEFT, HTTOP, HTTOPRIGHT, HTLEFT, HTCLIENT, HTRIGHT, HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT]
+    # Windows keeps the thread while the user moves or resizes a window, so its messages run in a fiber that goes back to
+    # the program in the middle of that
+    priv context messages:
+        program: LPVOID
+        fiber: LPVOID
+        running: bool
+        limit: f64
 
-    func open(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}) -> Window|WindowError:
+    # what Windows calls each part
+    priv BORDERS: array[i64, 9] = [HTTOPLEFT, HTTOP, HTTOPRIGHT, HTLEFT, HTCLIENT, HTRIGHT, HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT]
+
+    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true) -> Window|WindowError:
         _ = SetProcessDpiAwarenessContext(0xffff_ffff_ffff_fffc as DPI_AWARENESS_CONTEXT) # per monitor, version 2
         instance := GetModuleHandleW(0 as LPCWSTR)
         arrow := LoadCursorW(0 as HINSTANCE, IDC_ARROW as LPCWSTR)
         class := WNDCLASSEXW{cbSize = @sizeof(WNDCLASSEXW), style = CS_HREDRAW or CS_VREDRAW or CS_OWNDC, lpfnWndProc = flag_window_proc, hInstance = instance, hCursor = arrow, lpszClassName = wstr("flag")}
         _ = RegisterClassExW(class) # the second window finds the class there
-        hwnd := CreateWindowExW(0, wstr("flag"), wstr(title), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, width, height, 0 as HWND, 0 as HMENU, instance, 0 as LPVOID)
+        style: DWORD = WS_OVERLAPPEDWINDOW
+        if not resizable:
+            style = WS_CAPTION or WS_SYSMENU or WS_MINIMIZEBOX
+        hwnd := CreateWindowExW(0, wstr("flag"), wstr(title), style, CW_USEDEFAULT, CW_USEDEFAULT, width, height, 0 as HWND, 0 as HMENU, instance, 0 as LPVOID)
         if hwnd as u64 == 0:
             return WindowError{"cannot open window; Windows error " + GetLastError()}
-        s := heap(State{hwnd = hwnd, instance = instance, width = width, height = height, cursor = arrow, bar = bar})
+        s := heap(State{hwnd = hwnd, instance = instance, width = width, height = height, cursor = arrow, bar = bar, resizable = resizable})
         s.brush = CreateSolidBrush(u32(color.r) or (u32(color.g) << 8) or (u32(color.b) << 16))
         s.scale = f64(GetDpiForWindow(hwnd)) / 96.0
         _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, s as LONG_PTR)
@@ -737,12 +805,23 @@ where @windows():
         free(w.state)
 
     priv func pump(s: *State, limit: f64):
-        message: MSG
-        if limit > 0.0:
-            _ = MsgWaitForMultipleObjectsEx(0, 0 as *HANDLE, u32(min(limit, 1.0e6) * 1000.0) + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        while PeekMessageW(ptr(message), 0 as HWND, 0, 0, PM_REMOVE) != 0:
-            _ = TranslateMessage(message)
-            _ = DispatchMessageW(message)
+        if messages.fiber as u64 == 0:
+            messages.program = ConvertThreadToFiber(0 as LPVOID)
+            messages.fiber = CreateFiber(0, flag_messages, 0 as LPVOID)
+        messages.limit = limit
+        messages.running = true
+        SwitchToFiber(messages.fiber)
+        messages.running = false
+
+    export func flag_messages(unused: LPVOID):
+        while true:
+            if messages.limit > 0.0:
+                _ = MsgWaitForMultipleObjectsEx(0, 0 as *HANDLE, u32(min(messages.limit, 1.0e6) * 1000.0) + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            message: MSG
+            while PeekMessageW(ptr(message), 0 as HWND, 0, 0, PM_REMOVE) != 0:
+                _ = TranslateMessage(message)
+                _ = DispatchMessageW(message)
+            SwitchToFiber(messages.program)
 
     export func flag_window_proc(hwnd: HWND, message: UINT, w: WPARAM, l: LPARAM) -> LRESULT:
         found := GetWindowLongPtrW(hwnd, GWLP_USERDATA)
@@ -751,6 +830,7 @@ where @windows():
         s := found as *State
         low := i32(l and 0xffff)
         high := i32((l >> 16) and 0xffff)
+        @trust
         switch message:
         case WM_CLOSE:
             append(s.events, Closed)
@@ -759,12 +839,32 @@ where @windows():
             s.width = low
             s.height = high
             append(s.events, Resized{low, high})
+            if messages.running: # the program draws this size before the window shows it
+                SwitchToFiber(messages.program)
+        case WM_ENTERSIZEMOVE, WM_ENTERMENULOOP:
+            _ = SetTimer(hwnd, 1, USER_TIMER_MINIMUM, 0 as TIMERPROC)
+        case WM_EXITSIZEMOVE, WM_EXITMENULOOP:
+            _ = KillTimer(hwnd, 1)
+        case WM_TIMER:
+            if messages.running:
+                SwitchToFiber(messages.program)
+            return 0
+        case WM_SYSCOMMAND:
+            if (w and 0xfff0) == SC_KEYMENU and l != ' ': # Alt alone would look for the menu bar, which is not there
+                return 0
         case WM_SETFOCUS, WM_KILLFOCUS:
+            s.alt_gr = false
             append(s.events, Focus{message == WM_SETFOCUS})
-        case WM_KEYDOWN, WM_SYSKEYDOWN:
-            append(s.events, KeyDown{key_of(l), ((l >> 30) and 1) != 0, mods()})
-        case WM_KEYUP, WM_SYSKEYUP:
-            append(s.events, KeyUp{key_of(l), mods()})
+        case WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP:
+            down := message == WM_KEYDOWN or message == WM_SYSKEYDOWN
+            key := key_of(l)
+            if key == KeyLeftControl and before_alt_gr():
+                s.alt_gr = down
+                return 0
+            if down:
+                append(s.events, KeyDown{key, ((l >> 30) and 1) != 0, mods(s)})
+            else:
+                append(s.events, KeyUp{key, mods(s)})
         case WM_CHAR:
             unit := u32(w and 0xffff)
             if unit >= 0xd800 and unit < 0xdc00:
@@ -777,13 +877,18 @@ where @windows():
                 append(s.events, Typed{code})
             return 0
         case WM_MOUSEMOVE:
+            leaving := TRACKMOUSEEVENT{cbSize = @sizeof(TRACKMOUSEEVENT), dwFlags = TME_LEAVE, hwndTrack = hwnd}
+            _ = TrackMouseEvent(ptr(leaving))
             append(s.events, MouseMoved{f64(signed(low)), f64(signed(high))})
+        case WM_MOUSELEAVE:
+            at := pointer(hwnd)
+            append(s.events, MouseMoved{f64(at.x), f64(at.y)})
         case WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN:
             _ = SetCapture(hwnd)
-            append(s.events, MouseDown{button_of(message), f64(signed(low)), f64(signed(high)), mods()})
+            append(s.events, MouseDown{button_of(message), f64(signed(low)), f64(signed(high)), mods(s)})
         case WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP:
             _ = ReleaseCapture()
-            append(s.events, MouseUp{button_of(message), f64(signed(low)), f64(signed(high)), mods()})
+            append(s.events, MouseUp{button_of(message), f64(signed(low)), f64(signed(high)), mods(s)})
         case WM_MOUSEWHEEL:
             append(s.events, Scrolled{0.0, f64(signed(i32((w >> 16) and 0xffff))) / 120.0})
         case WM_MOUSEHWHEEL:
@@ -811,8 +916,14 @@ where @windows():
                     r.right -= reach
                     r.bottom -= reach
                 return 0
+        case WM_GETMINMAXINFO:
+            frame := framed(s, s.min_width, s.min_height)
+            least := ptr((l as *MINMAXINFO).ptMinTrackSize)
+            least.x = max(least.x, frame.right - frame.left)
+            least.y = max(least.y, frame.bottom - frame.top)
+            return 0
         case WM_NCHITTEST:
-            if not s.bar and not s.fullscreen and IsZoomed(hwnd) == 0:
+            if not s.bar and s.resizable and not s.fullscreen and IsZoomed(hwnd) == 0:
                 at := POINT{signed(low), signed(high)}
                 _ = ScreenToClient(hwnd, ptr(at))
                 return BORDERS[border(s, at.x, at.y)]
@@ -836,8 +947,17 @@ where @windows():
             return MouseMiddle
         return MouseRight
 
-    priv func mods() -> Mods:
-        return Mods{GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_MENU) < 0, GetKeyState(VK_LWIN) < 0 or GetKeyState(VK_RWIN) < 0}
+    priv func mods(s: *State) -> Mods:
+        control := GetKeyState(VK_LCONTROL) < 0 and not s.alt_gr or GetKeyState(VK_RCONTROL) < 0
+        alt := GetKeyState(VK_LMENU) < 0 or GetKeyState(VK_RMENU) < 0 and not s.alt_gr
+        return Mods{GetKeyState(VK_SHIFT) < 0, control, alt, GetKeyState(VK_LWIN) < 0 or GetKeyState(VK_RWIN) < 0}
+
+    # whether a message of the left Control comes from AltGr, which sends one right before its own as the right Alt
+    priv func before_alt_gr() -> bool:
+        next: MSG
+        if PeekMessageW(ptr(next), 0 as HWND, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) == 0:
+            return false
+        return next.wParam == VK_MENU and key_of(next.lParam) == KeyRightAlt and next.time == u32(GetMessageTime())
 
     priv func key_of(l: LPARAM) -> Key:
         code := (l >> 16) and 0xff
@@ -885,33 +1005,55 @@ where @windows():
         frame := framed(w.state, width, height)
         _ = SetWindowPos(w.state.hwnd, 0 as HWND, 0, 0, frame.right - frame.left, frame.bottom - frame.top, SWP_NOMOVE or SWP_NOZORDER or SWP_NOACTIVATE or SWP_FRAMECHANGED)
 
+    func set_min_size(w: Window, width: i32, height: i32):
+        if w.state.resizable:
+            w.state.min_width = width
+            w.state.min_height = height
+
     # the window around a drawing area of this size at 0, 0
     priv func framed(s: *State, width: i32, height: i32) -> RECT:
         frame := RECT{0, 0, width, height}
         if s.bar:
-            _ = AdjustWindowRectEx(ptr(frame), u32(GetWindowLongPtrW(s.hwnd, GWL_STYLE)), FALSE, 0)
+            _ = AdjustWindowRectExForDpi(ptr(frame), u32(GetWindowLongPtrW(s.hwnd, GWL_STYLE)), FALSE, 0, GetDpiForWindow(s.hwnd))
         return frame
 
     func minimize(w: Window):
         _ = ShowWindow(w.state.hwnd, SW_MINIMIZE)
 
     func maximize(w: Window):
-        _ = ShowWindow(w.state.hwnd, SW_MAXIMIZE)
+        if w.state.resizable:
+            _ = ShowWindow(w.state.hwnd, SW_MAXIMIZE)
 
     func restore(w: Window):
         _ = ShowWindow(w.state.hwnd, SW_RESTORE)
 
+    func minimized(w: Window) -> bool:
+        return IsIconic(w.state.hwnd) != 0
+
     func maximized(w: Window) -> bool:
         return IsZoomed(w.state.hwnd) != 0
+
+    func hovered(w: Window) -> bool:
+        at: POINT
+        _ = GetCursorPos(ptr(at))
+        mine := WindowFromPoint(at) == w.state.hwnd
+        _ = ScreenToClient(w.state.hwnd, ptr(at))
+        return mine and at.x >= 0 and at.y >= 0 and at.x < w.state.width and at.y < w.state.height
+
+    # from the top left of the drawing area
+    priv func pointer(hwnd: HWND) -> POINT:
+        at: POINT
+        _ = GetCursorPos(ptr(at))
+        _ = ScreenToClient(hwnd, ptr(at))
+        return at
 
     func drag(w: Window):
         at: POINT
         _ = GetCursorPos(ptr(at))
         _ = ReleaseCapture()
-        _ = SendMessageW(w.state.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, (i64(at.y) << 16) or (i64(at.x) and 0xffff)) # until the button is released
-        _ = GetCursorPos(ptr(at))
-        _ = ScreenToClient(w.state.hwnd, ptr(at))
-        append(w.state.events, MouseUp{MouseLeft, f64(at.x), f64(at.y), mods()}) # Windows took the real one
+        _ = PostMessageW(w.state.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, (i64(at.y) << 16) or (i64(at.x) and 0xffff))
+        at = pointer(w.state.hwnd)
+        append(w.state.events, MouseUp{MouseLeft, f64(at.x), f64(at.y), mods(w.state)}) # Windows takes the real one
 
     func position(w: Window) -> (i32, i32):
         at := POINT{0, 0}
@@ -980,7 +1122,7 @@ where @windows():
         for c in text:
             units += 2 if c.len == 4 else 1
         memory := GlobalAlloc(GMEM_MOVEABLE, units * 2)
-        _ = memcpy(GlobalLock(memory), wstr(text) as *bytes, units * 2)
+        _ = memcpy(GlobalLock(memory), wstr(text) as *byte, units * 2)
         _ = GlobalUnlock(memory)
         if OpenClipboard(w.state.hwnd) != 0:
             _ = EmptyClipboard()
@@ -994,6 +1136,7 @@ where @macos():
         width: i32
         height: i32
         scale: f64 = 1.0
+        resizable: bool
         focused: bool
         hidden: bool
         marked: bool # the input method is composing a character
@@ -1011,13 +1154,15 @@ where @macos():
     priv extern "Foundation.framework":
         NSDefaultRunLoopMode: **NSString
 
-    func open(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}) -> Window|WindowError:
+    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true) -> Window|WindowError:
         pool := init(alloc(NSAutoreleasePool))
         app := sharedApplication(NSApplication)
         _ = setActivationPolicy(app, NSApplicationActivationPolicyRegular)
         finishLaunching(app)
         frame := NSRect{CGPoint{0.0, 0.0}, CGSize{f64(width), f64(height)}}
-        style: NSWindowStyleMask = NSWindowStyleMaskMiniaturizable or NSWindowStyleMaskResizable
+        style: NSWindowStyleMask = NSWindowStyleMaskMiniaturizable
+        if resizable:
+            style = style or NSWindowStyleMaskResizable
         if bar:
             style = style or NSWindowStyleMaskTitled or NSWindowStyleMaskClosable
         windows := objc_lookUpClass("FlagWindow")
@@ -1036,7 +1181,7 @@ where @macos():
         setCollectionBehavior(made, NSWindowCollectionBehaviorFullScreenPrimary) # without a bar it has no other way to fullscreen
         setBackgroundColor(made, colorWithSRGBRed_green_blue_alpha(NSColor, f64(color.r) / 255.0, f64(color.g) / 255.0, f64(color.b) / 255.0, 1.0))
         center(made)
-        s := heap(State{app = app, window = made, width = width, height = height})
+        s := heap(State{app = app, window = made, width = width, height = height, resizable = resizable})
         s.scale = backingScaleFactor(made)
         # two more classes, each holding the state: the content view takes keys through the input method, and the delegate
         # turns the close button into a Closed event
@@ -1069,14 +1214,19 @@ where @macos():
             delegates = objc_allocateClassPair(objc_getClass("NSObject") as Class, "FlagWindowDelegate", 0)
             _ = class_addIvar(delegates, "flag_state", 8, 3, "^v")
             method(delegates, "windowShouldClose:", ptr(flag_window_should_close), "c@:@")
+            for name in ["windowWillEnterFullScreen:", "windowDidFailToEnterFullScreen:", "windowDidExitFullScreen:"]:
+                method(delegates, cstr(name), ptr(flag_window_fullscreen), "v@:@")
             objc_registerClassPair(delegates)
         view := initWithFrame((objc_msgSend as extern func(Class, SEL) -> *NSView)(views, sel_registerName("alloc")), frame)
-        state_slot(view as id).* = s
+        state_slot(view as id).* = s @trust
         setContentView(made, view)
         _ = makeFirstResponder(made, view as *NSResponder)
+        area := initWithRect_options_owner_userInfo(alloc(NSTrackingArea), frame, NSTrackingMouseEnteredAndExited or NSTrackingActiveAlways or NSTrackingInVisibleRect or NSTrackingEnabledDuringMouseDrag, view as id, 0 as *NSDictionary)
+        addTrackingArea(view, area)
+        release(area)
         release(view)
         s.delegate = (objc_msgSend as extern func(Class, SEL) -> id)(delegates, sel_registerName("new"))
-        state_slot(s.delegate).* = s
+        state_slot(s.delegate).* = s @trust
         setDelegate(made, s.delegate)
         w := Window{s, Native{made, view}}
         set_size(w, width, height) # the window took points, and on a screen of double density a point is 2 pixels
@@ -1096,13 +1246,13 @@ where @macos():
         free(w.state.events)
         free(w.state)
 
-    priv func method(kind: Class, selector: cstr, code: *bytes, types: cstr):
+    priv func method(kind: Class, selector: cstr, code: *byte, types: cstr):
         _ = class_addMethod(kind, sel_registerName(selector), code as IMP, types)
 
     # where an object of the two classes keeps the state of its window
     priv func state_slot(object: id) -> **State:
         offset := ivar_getOffset(class_getInstanceVariable(object_getClass(object), "flag_state"))
-        return (object as *bytes + offset) as **State
+        return (object as *byte + offset) as **State
 
     # the text of an NSString, or of the NSAttributedString that the input method may give instead
     priv func plain(text: id) -> *NSString:
@@ -1113,6 +1263,17 @@ where @macos():
     export func flag_window_should_close(self: id, command: SEL, sender: id) -> bool:
         append(state_slot(self).*.events, Closed)
         return false # the program decides, and calls close()
+
+    # a window of fixed size covers the screen only while it may change its size
+    export func flag_window_fullscreen(self: id, command: SEL, notice: id):
+        s := state_slot(self).*
+        if s.resizable:
+            return
+        style := styleMask(s.window) and not NSWindowStyleMaskResizable
+        if command as u64 == sel_registerName("windowWillEnterFullScreen:") as u64:
+            style = style or NSWindowStyleMaskResizable
+        setStyleMask(s.window, style)
+        _ = makeFirstResponder(s.window, contentView(s.window) as *NSResponder) # another style may come with new views around it
 
     export func flag_yes(self: id, command: SEL) -> bool:
         return true
@@ -1181,6 +1342,7 @@ where @macos():
                     continue
                 to = state_slot(view as id).*
             flags := modifierFlags(event)
+            @trust
             switch type(event):
             case NSEventTypeKeyDown:
                 append(to.events, KeyDown{key_of(keyCode(event)), isARepeat(event), mods_of(flags)})
@@ -1201,7 +1363,7 @@ where @macos():
                     append(to.events, KeyDown{key, false, mods_of(flags)})
                 else:
                     append(to.events, KeyUp{key, mods_of(flags)})
-            case NSEventTypeMouseMoved, NSEventTypeLeftMouseDragged, NSEventTypeRightMouseDragged, NSEventTypeOtherMouseDragged:
+            case NSEventTypeMouseMoved, NSEventTypeMouseEntered, NSEventTypeMouseExited, NSEventTypeLeftMouseDragged, NSEventTypeRightMouseDragged, NSEventTypeOtherMouseDragged:
                 x, y := point(to, event)
                 append(to.events, MouseMoved{x, y})
             case NSEventTypeScrollWheel:
@@ -1252,7 +1414,7 @@ where @macos():
     priv func mods_of(flags: u64) -> Mods:
         return Mods{(flags and NSEventModifierFlagShift) != 0, (flags and NSEventModifierFlagControl) != 0, (flags and NSEventModifierFlagOption) != 0, (flags and NSEventModifierFlagCommand) != 0}
 
-    KEYCODES: array[Key, 128] = [KeyA, KeyS, KeyD, KeyF, KeyH, KeyG, KeyZ, KeyX, KeyC, KeyV, KeyUnknown, KeyB, KeyQ, KeyW, KeyE, KeyR, KeyY, KeyT, Key1, Key2, Key3, Key4, Key6, Key5, KeyEqual, Key9, Key7, KeyMinus, Key8, Key0, KeyRightBracket, KeyO, KeyU, KeyLeftBracket, KeyI, KeyP, KeyEnter, KeyL, KeyJ, KeyApostrophe, KeyK, KeySemicolon, KeyBackslash, KeyComma, KeySlash, KeyN, KeyM, KeyPeriod, KeyTab, KeySpace, KeyGrave, KeyBackspace, KeyUnknown, KeyEscape, KeyRightSuper, KeyLeftSuper, KeyLeftShift, KeyCapsLock, KeyLeftAlt, KeyLeftControl, KeyRightShift, KeyRightAlt, KeyRightControl, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyEnter, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF5, KeyF6, KeyF7, KeyF3, KeyF8, KeyF9, KeyUnknown, KeyF11, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF10, KeyMenu, KeyF12, KeyUnknown, KeyUnknown, KeyInsert, KeyHome, KeyPageUp, KeyDelete, KeyF4, KeyEnd, KeyF2, KeyPageDown, KeyF1, KeyArrowLeft, KeyArrowRight, KeyArrowDown, KeyArrowUp, KeyUnknown]
+    priv KEYCODES: array[Key, 128] = [KeyA, KeyS, KeyD, KeyF, KeyH, KeyG, KeyZ, KeyX, KeyC, KeyV, KeyUnknown, KeyB, KeyQ, KeyW, KeyE, KeyR, KeyY, KeyT, Key1, Key2, Key3, Key4, Key6, Key5, KeyEqual, Key9, Key7, KeyMinus, Key8, Key0, KeyRightBracket, KeyO, KeyU, KeyLeftBracket, KeyI, KeyP, KeyEnter, KeyL, KeyJ, KeyApostrophe, KeyK, KeySemicolon, KeyBackslash, KeyComma, KeySlash, KeyN, KeyM, KeyPeriod, KeyTab, KeySpace, KeyGrave, KeyBackspace, KeyUnknown, KeyEscape, KeyRightSuper, KeyLeftSuper, KeyLeftShift, KeyCapsLock, KeyLeftAlt, KeyLeftControl, KeyRightShift, KeyRightAlt, KeyRightControl, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyEnter, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF5, KeyF6, KeyF7, KeyF3, KeyF8, KeyF9, KeyUnknown, KeyF11, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF10, KeyMenu, KeyF12, KeyUnknown, KeyUnknown, KeyInsert, KeyHome, KeyPageUp, KeyDelete, KeyF4, KeyEnd, KeyF2, KeyPageDown, KeyF1, KeyArrowLeft, KeyArrowRight, KeyArrowDown, KeyArrowUp, KeyUnknown]
 
     priv func key_of(code: u16) -> Key:
         if code >= 128:
@@ -1268,11 +1430,15 @@ where @macos():
     func set_size(w: Window, width: i32, height: i32):
         setContentSize(w.state.window, NSSize{f64(width) / w.state.scale, f64(height) / w.state.scale})
 
+    func set_min_size(w: Window, width: i32, height: i32):
+        if w.state.resizable:
+            setContentMinSize(w.state.window, NSSize{f64(width) / w.state.scale, f64(height) / w.state.scale})
+
     func minimize(w: Window):
         miniaturize(w.state.window, 0 as id)
 
     func maximize(w: Window):
-        if not isZoomed(w.state.window):
+        if w.state.resizable and not isZoomed(w.state.window):
             zoom(w.state.window, 0 as id)
 
     func restore(w: Window):
@@ -1281,8 +1447,19 @@ where @macos():
         elif isZoomed(w.state.window):
             zoom(w.state.window, 0 as id)
 
+    func minimized(w: Window) -> bool:
+        return isMiniaturized(w.state.window)
+
     func maximized(w: Window) -> bool:
         return isZoomed(w.state.window)
+
+    func hovered(w: Window) -> bool:
+        pool := init(alloc(NSAutoreleasePool))
+        at := mouseLocation(NSEvent)
+        area, height := placed(w.state)
+        under := windowNumberAtPoint_belowWindowWithWindowNumber(NSWindow, at, 0)
+        drain(pool)
+        return under == windowNumber(w.state.window) and at.x >= area.origin.x and at.x < area.origin.x + area.size.width and at.y >= area.origin.y and at.y < area.origin.y + area.size.height
 
     func drag(w: Window):
         s := w.state

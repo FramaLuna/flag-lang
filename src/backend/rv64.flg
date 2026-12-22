@@ -80,7 +80,7 @@ func rv64_float_fields(t: i64, off: i64, c: *Passing) -> i64:
 func rv64_classify(c: *Passing, t: i64, fpabi: bool, gp: i64, fp: i64):
     ty := ptr(asm.layouts[t])
     if ty.align > 4:
-        panic("riscv64 aggregate alignment exceeds 16 bytes in " + fn.name)
+        panic("rv64 aggregate alignment exceeds 16 bytes in " + fn.name)
     c.layout = t
     c.how = 0
     c.int_count = 0
@@ -683,16 +683,15 @@ func rv64_emit_symbol(c: Immediate):
 # the instruction i as fmt says: %= %0 %1 are the result and the arguments, %M before them their memory, %k the class
 # and %? the scratch
 func rv64_emit_format(fmt: &strview, i: *Instr):
-    s := items(fmt)
     out("\t")
     x := 0
-    while x < s.len:
-        c := s[x]
+    while x < fmt.len:
+        c := fmt[x]
         x += 1
         if c != '%':
             add_byte(asm.text, c)
             continue
-        c = s[x]
+        c = fmt[x]
         x += 1
         switch c:
         case '?':
@@ -701,7 +700,7 @@ func rv64_emit_format(fmt: &strview, i: *Instr):
             if i.cls != Int64:
                 add_byte(asm.text, "wlsd"[i.cls])
         case 'M':
-            r := i.arg[s[x] - '0']
+            r := i.arg[i64(fmt[x] - '0')]
             x += 1
             switch ref_kind(r):
             case RefTemp:
@@ -715,7 +714,7 @@ func rv64_emit_format(fmt: &strview, i: *Instr):
                 asm.text += rv64_slot_offset(r)
                 out("(fp)")
         case:
-            r := i.to if c == '=' else i.arg[c - '0']
+            r := i.to if c == '=' else i.arg[i64(c - '0')]
             if ref_kind(r) == RefConstant:
                 asm.text += fn.constants[ref_value(r)].bits
             else:
@@ -946,7 +945,7 @@ func rv64_emit_function():
         else:
             if j == Jbranch:
                 neg := false
-                if p.next == p.no:
+                if p.next == p.no or p.next != p.yes and fn.blocks[p.yes].id <= p.id:
                     s := p.yes
                     p.yes = p.no
                     p.no = s

@@ -3,16 +3,17 @@ module json
 type enum Kind:
     Nothing, Boolean, Number, Text, Array, Object
 
-type Node:
+type JNode:
     kind: Kind
     escaped: bool
-    from: i64
-    to: i64
+    text: &strview
     size: i64
 
-type Document:
-    text: &strview
-    nodes: &list[Node] = heap([])
+type Json:
+    nodes: &list[JNode] = heap([])
+
+type Value:
+    nodes: &listview[JNode] = []
 
 type error NotJson:
     reason: &strview
@@ -21,137 +22,139 @@ type error NotJson:
 
 operator +=(s: *&str, e: NotJson):
     with scratch():
-        s.* += "not JSON at line " + e.line + ", column " + e.column + ": " + e.reason
+        s.* += "invalid JSON at line " + e.line + ", column " + e.column + ": " + e.reason
 
-func parse_json(text: &strview) -> Document|NotJson:
-    nodes: &list[Node] = heap([])
-    end := value(text, skip(items(text), 0), nodes, 0)
-    if end is i64 and skip(items(text), end) < text.len:
-        end = wrong(text, skip(items(text), end), "expected the end of the text after the value")
+type error NotInt:
+    found: Kind
+
+type error NotFloat:
+    found: Kind
+
+type error NotBool:
+    found: Kind
+
+operator +=(s: *&str, e: NotInt):
+    s.* += "expected an i64 integer, got " + e.found
+
+operator +=(s: *&str, e: NotFloat):
+    s.* += "expected a number, got " + e.found
+
+operator +=(s: *&str, e: NotBool):
+    s.* += "expected true or false, got " + e.found
+
+func parse_json(text: &strview) -> Json|NotJson:
+    nodes: &list[JNode] = heap([])
+    end := value(text, skip(text, 0), nodes, 0)
+    if end is i64 and skip(text, end) < text.len:
+        end = wrong(text, skip(text, end), "expected end of input after value")
     if end is NotJson:
         free(nodes)
         return end
-    return Document{text, nodes}
+    return Json{nodes}
 
-func free(d: *Document):
+func free(d: *Json):
     free(d.nodes)
 
-func get(d: Document, at: i64|null, path: &strview) -> i64|null:
-    found := at
-    rest := path
-    with scratch():
-        while found is i64 and node(d, found).kind == Object:
-            cut := find(items(rest), '.') ifnull rest.len
-            name := rest[:cut]
-            object := found
-            found = null
-            c := object + 1
-            while c < object + d.nodes[object].size and found is null:
-                key := d.text[d.nodes[c].from + 1:d.nodes[c].to - 1]
-                if d.nodes[c].escaped:
-                    key = trust text(d, c)
-                if key == name:
-                    found = c + 1
-                c += 1
-                c += d.nodes[c].size
-            if cut == rest.len:
-                return found
-            rest = rest[cut + 1:]
-    return null
+func kind(v: $V) -> Kind where $V is Json|Value:
+    return v.nodes[0].kind if v.nodes.len > 0 else Nothing
 
-priv type Children:
-    d: Document
-    at: i64
-    end: i64
-    object: bool
-
-func children(d: Document, at: i64|null) -> Children:
-    if at is i64 and (node(d, at).kind == Array or node(d, at).kind == Object):
-        return Children{d, at + 1, at + d.nodes[at].size, d.nodes[at].kind == Object}
-    return Children{d, 0, 0, false}
-
-operator for(c: Children) -> Children:
-    return c
-
-operator next(c: *Children) -> i64|IterationEnd:
-    if c.at >= c.end:
-        return IterationEnd
-    if c.object:
-        c.at += 1
-    value := c.at
-    c.at += c.d.nodes[c.at].size
-    return value
-
-func count(d: Document, at: i64|null) -> i64:
+func len(v: $V) -> i64 where $V is Json|Value:
     n := 0
-    for c in children(d, at):
+    for item in v:
         n += 1
     return n
 
-func item(d: Document, at: i64|null, index: i64) -> i64|null:
-    for i, c in children(d, at):
+operator [](v: $V, name: &strview) -> Value where $V is Json|Value:
+    if kind(v) == Object:
+        rest: &listview[JNode] = v.nodes[1:]
+        while rest.len > 0:
+            key := rest[0]
+            size := rest[1].size
+            found := key.text[1:-1] == name
+            if key.escaped:
+                with scratch():
+                    found = decoded(key) == name
+            if found:
+                return Value{rest[1:1 + size]}
+            rest = rest[1 + size:]
+    return Value{}
+
+operator [](v: $V, index: i64) -> Value where $V is Json|Value:
+    for i, item in v:
         if i == index:
-            return c
-    return null
+            return item
+    return Value{}
 
-func key(d: Document, at: i64|null) -> &strview:
-    if at is null or at <= 0 or at >= d.nodes.len or d.nodes[at - 1].kind != Text:
-        return ""
-    b := items(d.text)
-    if b[skip(b, d.nodes[at - 1].to)] != ':':
-        return ""
-    return trust text(d, at - 1)
+priv type Items:
+    rest: &listview[JNode] = []
+    keys: i64 # 1 when a key goes before each value
 
-# an index that is no node of d is nothing, like null
-priv func node(d: Document, at: i64|null) -> Node:
-    if at is i64 and at >= 0 and at < d.nodes.len:
-        return d.nodes[at]
-    return Node{}
+operator for(v: $V) -> Items where $V is Json|Value:
+    k := kind(v)
+    if k != Array and k != Object:
+        return Items{}
+    return Items{v.nodes[1:], i64(k == Object)}
 
-func kind(d: Document, at: i64|null) -> Kind:
-    return node(d, at).kind
+operator next(i: *Items) -> Value|IterationEnd:
+    if i.rest.len == 0:
+        return IterationEnd
+    end := i.keys + i.rest[i.keys].size
+    item := Value{i.rest[i.keys:end]}
+    i.rest = i.rest[end:]
+    return item
 
-func raw(d: Document, at: i64|null) -> &strview:
-    n := node(d, at)
-    return d.text[n.from:n.to]
+priv type Entries:
+    rest: &listview[JNode] = []
 
-func number(d: Document, at: i64|null) -> f64|null:
-    if kind(d, at) != Number:
-        return null
-    return parse_float(raw(d, at))
+func entries(v: $V) -> Entries where $V is Json|Value:
+    return Entries{v.nodes[1:]} if kind(v) == Object else Entries{}
 
-func integer(d: Document, at: i64|null) -> i64|null:
-    if kind(d, at) != Number:
-        return null
-    return parse_int(raw(d, at))
+operator for(e: Entries) -> Entries:
+    return e
 
-func boolean(d: Document, at: i64|null) -> bool|null:
-    if kind(d, at) != Boolean:
-        return null
-    return raw(d, at) == "true"
+operator next(e: *Entries) -> entry[&strview, Value]|IterationEnd:
+    if e.rest.len == 0:
+        return IterationEnd
+    end := 1 + e.rest[1].size
+    item := entry[&strview, Value]{decoded(e.rest[0]), Value{e.rest[1:end]}}
+    e.rest = e.rest[end:]
+    return item
 
-func text(d: Document, at: i64|null) -> &strview|null:
-    n := node(d, at)
-    if n.kind != Text:
-        return null
-    from := n.from + 1
-    to := n.to - 1
+operator +=(s: *&str, v: $V) where $V is Json|Value:
+    s.* += raw(v)
+
+priv func raw(v: $V) -> &strview:
+    return v.nodes[0].text if v.nodes.len > 0 else ""
+
+operator =(v: Value, d: Json) -> Value:
+    return Value{d.nodes}
+
+operator =(x: &strview|null, v: $V) -> &strview|null where $V is Json|Value:
+    return decoded(v.nodes[0]) if kind(v) == Text else null
+
+operator =(x: f64|NotFloat, v: $V) -> f64|NotFloat where $V is Json|Value:
+    return parse_float(raw(v)) ifnull NotFloat{kind(v)}
+
+operator =(x: i64|NotInt, v: $V) -> i64|NotInt where $V is Json|Value:
+    return parse_int(raw(v)) ifnull NotInt{kind(v)}
+
+operator =(x: bool|NotBool, v: $V) -> bool|NotBool where $V is Json|Value:
+    return raw(v) == "true" if kind(v) == Boolean else NotBool{kind(v)}
+
+priv func decoded(n: JNode) -> &strview:
+    s := n.text[1:-1]
     if not n.escaped:
-        return tmp(d.text[from:to])
-    b := items(d.text)
+        return tmp(s)
     out: &str = heap("")
     defer free(out)
-    i := from
-    while i < to:
-        if b[i] == '\\':
-            out += d.text[from:i]
-            e := trust escape(d.text, i)
-            add_char(out, e.code)
-            i += e.size
-            from = i
-        else:
-            i += 1
-    out += d.text[from:to]
+    from := 0
+    while true:
+        at := find(s[from:], "\\") ifnull break
+        out += s[from:from + at]
+        e := trust escape(s, from + at)
+        add_char(out, e.code)
+        from += at + e.size
+    out += s[from:]
     return tmp(out)
 
 type Quoted:
@@ -161,10 +164,10 @@ func quoted(text: &strview) -> Quoted:
     return Quoted{text}
 
 operator +=(s: *&str, q: Quoted):
-    digits: &strview = "0123456789abcdef"
     s.* += "\""
     from := 0
-    for i, c in items(q.text):
+    raw: &bytesview = q.text
+    for i, c in raw:
         if c < ' ' or c == '"' or c == '\\':
             s.* += q.text[from:i]
             from = i + 1
@@ -178,7 +181,7 @@ operator +=(s: *&str, q: Quoted):
             case '"', '\\':
                 s.* += "\\" + q.text[i:i + 1]
             case:
-                s.* += "\\u00" + digits[c >> 4:(c >> 4) + 1] + digits[c and 15:(c and 15) + 1]
+                s.* += "\\u00" + ("" + hex(c, 2))[2:]
     s.* += q.text[from:] + "\""
 
 priv type Escape:
@@ -187,18 +190,18 @@ priv type Escape:
 
 priv func escape(s: &strview, at: i64) -> Escape|NotJson:
     if at + 1 == s.len:
-        return wrong(s, at, "this string never closes")
-    names: &strview = "\"\\/bfnrt"
+        return wrong(s, at, "unterminated string")
+    names: &bytesview = "\"\\/bfnrt"
     codes: &strview = "\"\\/\x08\x0c\n\r\t"
-    simple := find(items(names), s[at + 1])
+    simple := find(names, s[at + 1])
     if simple is i64:
         return Escape{u32(codes[simple]), 2}
     if s[at + 1] != 'u':
-        return wrong(s, at, "unknown escape, the escapes are \\\" \\\\ \\/ \\b \\f \\n \\r \\t and \\u00e9")
+        return wrong(s, at, "unknown escape sequence; valid escapes are \\\", \\\\, \\/, \\b, \\f, \\n, \\r, \\t, and \\uNNNN")
     code := try unicode(s, at)
     if code < 0xD800 or code >= 0xE000:
         return Escape{code, 6}
-    pair := "a surrogate goes in a pair, \\ud800 to \\udbff and then \\udc00 to \\udfff"
+    pair := "unpaired UTF-16 surrogate; a high surrogate (\\uD800-\\uDBFF) must be followed by a low surrogate (\\uDC00-\\uDFFF)"
     if code >= 0xDC00 or not starts_with(s[at + 6:], "\\u"):
         return wrong(s, at, pair)
     low := try unicode(s, at + 6)
@@ -211,20 +214,20 @@ priv func unicode(s: &strview, at: i64) -> u32|NotJson:
         code := parse_hex(s[at + 2:at + 6])
         if code is u64:
             return u32(code)
-    return wrong(s, at, "\\u expects four hexadecimal digits: \\u00e9")
+    return wrong(s, at, "\\u escape requires four hexadecimal digits, like \\u00e9")
 
-priv func value(s: &strview, start: i64, nodes: *&list[Node], depth: i64) -> i64|NotJson:
-    b := items(s)
+priv func value(s: &strview, start: i64, nodes: *&list[JNode], depth: i64) -> i64|NotJson:
+    b: &bytesview = s
     at := start
     if at == b.len:
         return wrong(s, at, "expected a value")
     if depth > 512:
-        return wrong(s, at, "this value is inside more than 512 arrays and objects")
+        return wrong(s, at, "nesting exceeds maximum depth of 512")
     n := nodes.len
-    append(nodes, Node{Nothing, false, at, at, 1})
+    append(nodes, JNode{text = ""})
     c := b[at]
     if c == '[' or c == '{':
-        close: u8 = ']'
+        close: byte = ']'
         nodes[n].kind = Array
         if c == '{':
             close = '}'
@@ -236,7 +239,7 @@ priv func value(s: &strview, start: i64, nodes: *&list[Node], depth: i64) -> i64
             while true:
                 if c == '{':
                     if at == b.len or b[at] != '"':
-                        return wrong(s, at, "expected a key in quotes")
+                        return wrong(s, at, "expected a quoted key")
                     at = skip(b, try value(s, at, nodes, depth + 1))
                     if at == b.len or b[at] != ':':
                         return wrong(s, at, "expected ':' after the key")
@@ -261,11 +264,11 @@ priv func value(s: &strview, start: i64, nodes: *&list[Node], depth: i64) -> i64
                 nodes[n].escaped = true
                 at += (try escape(s, at)).size
             elif c < ' ':
-                return wrong(s, at, "a string cannot hold a control byte, write it as an escape: \\n, \\t, \\u001f")
+                return wrong(s, at, "raw control byte is not allowed in a string; write it as an escape like \\n, \\t, or \\u001f")
             else:
                 at += 1
         if at == b.len:
-            return wrong(s, nodes[n].from, "this string never closes")
+            return wrong(s, start, "unterminated string")
         at += 1
     elif c == '-' or c >= '0' and c <= '9':
         nodes[n].kind = Number
@@ -273,14 +276,14 @@ priv func value(s: &strview, start: i64, nodes: *&list[Node], depth: i64) -> i64
             at += 1
         end := skip_digits(b, at)
         if end == at:
-            return wrong(s, at, "a number expects digits")
+            return wrong(s, at, "expected digits after '-'")
         if end > at + 1 and b[at] == '0':
-            return wrong(s, at, "a number cannot start with 0 followed by more digits")
+            return wrong(s, at, "a number cannot have leading zeros")
         at = end
         if at < b.len and b[at] == '.':
             end = skip_digits(b, at + 1)
             if end == at + 1:
-                return wrong(s, end, "a number expects digits after its '.'")
+                return wrong(s, end, "expected digits after '.'")
             at = end
         if at < b.len and (b[at] == 'e' or b[at] == 'E'):
             at += 1
@@ -288,7 +291,7 @@ priv func value(s: &strview, start: i64, nodes: *&list[Node], depth: i64) -> i64
                 at += 1
             end = skip_digits(b, at)
             if end == at:
-                return wrong(s, at, "an exponent expects digits")
+                return wrong(s, at, "expected digits in exponent")
             at = end
     else:
         word: &strview = "null"
@@ -301,27 +304,28 @@ priv func value(s: &strview, start: i64, nodes: *&list[Node], depth: i64) -> i64
         if not starts_with(s[at:], word):
             return wrong(s, at, "expected a value")
         at += word.len
-    nodes[n].to = at
+    nodes[n].text = s[start:at]
     nodes[n].size = nodes.len - n
     return at
 
 priv func wrong(s: &strview, at: i64, reason: &strview) -> NotJson:
     line := 1
     start := 0
-    for i, c in items(s[:at]):
+    before: &bytesview = s[:at]
+    for i, c in before:
         if c == '\n':
             line += 1
             start = i + 1
     return NotJson{reason, line, at - start + 1}
 
-priv func skip(b: &listview[u8], start: i64) -> i64:
+priv func skip(b: &bytesview, start: i64) -> i64:
     for at in start..b.len:
         c := b[at]
         if c > ' ' or c != ' ' and c != '\n' and c != '\r' and c != '\t':
             return at
     return b.len
 
-priv func skip_digits(b: &listview[u8], at: i64) -> i64:
+priv func skip_digits(b: &bytesview, at: i64) -> i64:
     while at < b.len and b[at] >= '0' and b[at] <= '9':
         at += 1
     return at

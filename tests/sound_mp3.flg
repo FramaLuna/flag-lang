@@ -1,0 +1,31 @@
+use sound
+use math
+
+func main():
+    show("mono, MPEG 2.5", @embed("sound_files/mono.mp3"))
+    show("joint stereo", @embed("sound_files/joint.mp3"))
+    show("VBR, MPEG 2", @embed("sound_files/vbr.mp3"))
+    show("intensity stereo", @embed("sound_files/intensity.mp3"))
+    show("mixed blocks", @embed("sound_files/mixed.mp3"))
+    show("free format", @embed("sound_files/free.mp3"))
+    show("mono, then stereo", @embed("sound_files/switch.mp3"))
+
+# what each quarter of the sound is as loud as, by channel
+func show(name: &strview, data: &bytesview):
+    s := decode_mp3(data)
+    if s is SoundError:
+        print(name, ": ", s)
+        return
+    defer free(s)
+    channels := i64(s.channels)
+    frames := s.samples.len / channels
+    print(name, ": ", frames, " frames at ", s.rate, " Hz")
+    for c in 0..channels:
+        line: &str = heap(" ")
+        defer free(line)
+        for quarter in 0..4:
+            sum := 0.0
+            for n in frames * quarter / 4..frames * (quarter + 1) / 4:
+                sum += f64(s.samples[n * channels + c]) * f64(s.samples[n * channels + c])
+            line += " " + fixed(sqrt(sum / f64(frames / 4)), 3)
+        print(line)
