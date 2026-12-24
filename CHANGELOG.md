@@ -20,6 +20,7 @@ Literals that take their type in a call, fixes for names shared with libraries, 
 
 - **Names of your program inside libraries:** a global of your program no longer replaces a name that a library or a package uses. A program with its own `HTCAPTION` did not compile with `window`, and one with its own `func sqrt(x: f32) -> f32` changed what `font` computed. The same holds for modules: a module can also give a local variable the name of a global of the program. See [Modules](docs/Reference.md#modules).
 - **Waits on Windows:** `sleep`, `ready`, `wait_for` of `window`, and `limit` of `gpudraw` no longer wait up to 15 ms too long. A `sleep` of 16.6 ms took 31.7 ms and now takes 17.3.
+- **`set_size` on macOS:** the window grows down from its top left corner, as on the other systems. It grew up from the bottom.
 - **Code after an `if` that never runs:** when the compiler knew that an `if` was false, the code after it could read a list before it was filled, and the program stopped with a false `index 0 out of bounds for length 0`.
 - **Text in a union:** an inlined function that returns `&strview|i32` no longer gives a wrong address for its text.
 - **Operators on elements of a view:** `==` and your own operators take `view[i]`, and comparing two `&list[array[i64, 2]]` compiles.

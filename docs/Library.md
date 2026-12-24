@@ -1569,7 +1569,7 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 - `scale(w: Window) -> f64`: pixels per system point.
 - `position(w: Window) -> (i32, i32)` and `set_position(w: Window, x: i32, y: i32)`: top-left corner of the drawing area, in pixels from the top-left corner of the first screen. On Linux some window managers place a window that has a bar off by the size of that bar.
 - `set_title(w: Window, title: &strview)`: sets the window title.
-- `set_size(w: Window, width: i32, height: i32)`: resizes the drawing area, in pixels.
+- `set_size(w: Window, width: i32, height: i32)`: resizes the drawing area, in pixels. Its top left corner stays in place.
 - `set_min_size(w: Window, width: i32, height: i32)`: sets the minimum drawing area size in pixels, enforced for both user resizing and `set_size`. If the window is already smaller, it keeps its current size until the next resize. Does nothing when `resizable = false`.
 - `minimize(w: Window)`, `maximize(w: Window)`, `restore(w: Window)`, `minimized(w: Window) -> bool`, and `maximized(w: Window) -> bool`: minimizes, maximizes, restores (undoing minimize or maximize), or reports whether the window is minimized or maximized. On Linux these are requests to the window manager and take effect later, when its events are read by `poll` or `wait`; `Resized` arrives when the drawing area changes.
 - `drag(w: Window)`: call on a `MouseDown` of the left button (for example over the program's own bar) to move the window with the pointer until the button is released. The system takes the release, so `drag` itself delivers a `MouseUp` event.
