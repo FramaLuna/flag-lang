@@ -234,7 +234,7 @@ func main():
 - `heap(v: $T) -> *$T`: copies `v` onto the heap (**yours**).
 - `heap(text: &strview) -> &str`: allocates an owning `&str` copy on the heap (**yours**), e.g. `heap("text")`.
 - `heap(items: &listview[$T]) -> &list[$T]`: allocates an owning `&list` copy (**yours**).
-- `heap(items: array[$T, $$n]) -> &list[$T]`: allocates an owning `&list` copied from an array or literal (**yours**). The literal determines the element type: `heap([u8(1), 2])` is `&list[u8]`.
+- `heap(items: array[$T, $$n]) -> &list[$T]`: allocates an owning `&list` copied from an array or literal (**yours**). A literal takes the type of its place: `l: &list[u8] = heap([1, 2])`.
 - `heap(pairs: fixmap[$K, $V, $$n]) -> &map[$K, $V]`: allocates an owning `&map` copied from a fixed map or map literal (**yours**), e.g. `heap({"a": 1})`.
 - `heap(pairs: &map[$K, $V]) -> &map[$K, $V]`: allocates a copy of a `&map` (**yours**).
 - `heap(items: emptyarray) -> &list[never]`, `heap(pairs: emptyfixmap) -> &map[never, never]`, and `heap("")`: empty heap-backed owners that do not allocate until they grow (`names: &list[&strview] = heap([])`). `&list[never]` converts to any `&list[T]`, and `&map[never, never]` to any `&map[K, V]`.
@@ -672,7 +672,7 @@ func main():
 - `now() -> f64`: wall-clock seconds since the Unix epoch (1970-01-01), with fractional seconds.
 - `clock() -> f64`: monotonic seconds from an arbitrary start; never jumps backward, so use it to measure elapsed time.
 - `date() -> Date`: local calendar date and time.
-- `sleep(seconds: f64)`: pauses the calling thread for `seconds` (not cut short by signals). Flushes pending file output first.
+- `sleep(seconds: f64)`: pauses the calling thread for at least `seconds` (not cut short by signals), usually less than 1 ms more. Flushes pending file output first.
 
 `Date` fields (all `i32`):
 
@@ -1343,7 +1343,8 @@ Positions and sizes are `f64` pixels from the top-left corner. On Linux, `gpudra
 
 - `open_gpu_screen(w: Window) -> GpuScreen|DrawError`: sets up the GPU for drawing on a window opened with `open_window`. Opening the window first shows its color at once while `open_gpu_screen` connects to the GPU, which can take a few hundred milliseconds.
 - `close_gpu_screen(s: GpuScreen)`: frees what the GPU screen created and leaves the window open. Close the GPU screen before closing the window; a window may take another after one closes.
-- `frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool`: presents the frame drawn since the last call, reads the window's pending events, and starts the next frame; returns `false` once the user closes the window. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting. When nothing was drawn since the last call, `wait = true` presents nothing and the window keeps what it showed, while `wait = false` presents a black frame. A `limit` above `0.0` caps frames per second: `frame` sleeps until the next frame is due, without catching up after late frames. At `0.0` or less, the display sets the pace. While a GPU screen is open, read events through `events(s)` and the input functions instead of `poll` or `wait`.
+- `frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool`: presents the frame drawn since the last call, reads the window's pending events, and starts the next frame; returns `false` once the user closes the window, and in every call after that. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting. When nothing was drawn since the last call, `wait = true` presents nothing and the window keeps what it showed, while `wait = false` presents a black frame. A `limit` above `0.0` caps frames per second: `frame` sleeps until the next frame is due, without catching up after late frames. At `0.0` or less, the display sets the pace. While a GPU screen is open, read events through `events(s)` and the input functions instead of `poll` or `wait`.
+- `keep_open(s: GpuScreen)`: goes on after the user asked to close the window, so `frame` returns `true` again. The frame in which `frame` returned `false` still draws, so a program can ask about unsaved work.
 - `frame_time(s: GpuScreen) -> f64`: seconds elapsed since the previous frame.
 - `size(s: GpuScreen) -> (i32, i32)` and `scale(s: GpuScreen) -> f64`: window drawing area and display scale (see [window](#window)).
 - `read_screen(s: GpuScreen) -> Image`: reads the window pixels drawn so far in the current frame (**yours**), matching `read_target` for the same drawing with opaque alpha. Returns black when no frame is active (before the first frame or while the window is minimized). Waits for the GPU, so use it to save or inspect a frame, not every frame.
@@ -1506,8 +1507,20 @@ All sizes and positions are in pixels on every system. `scale` returns the numbe
 
 #### Opening and closing
 
-- `open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true) -> Window|WindowError`: opens a window with a `width` by `height` pixel drawing area. `bar = false` opens it without the system title bar and borders, so the drawing area takes the whole window and the program draws its own bar. `color` fills the window from the moment it appears until the program draws on it (its alpha is ignored). `resizable = false` fixes the window size so the user cannot resize it and `maximize` does nothing; only `set_size` and `set_fullscreen` change it. Fails when no display is available (for example, when X11 is not installed or no X server is available at `DISPLAY`).
+- `open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true, shown: bool = true) -> Window|WindowError`: opens a window with a `width` by `height` pixel drawing area. `bar = false` opens it without the system title bar and borders, so the drawing area takes the whole window and the program draws its own bar. `color` fills the window from the moment it appears until the program draws on it (its alpha is ignored). `resizable = false` fixes the window size so the user cannot resize it and `maximize` does nothing; only `set_size` and `set_fullscreen` change it. `shown = false` opens it hidden, so you can place it before the user sees it. Fails when no display is available (for example, when X11 is not installed or no X server is available at `DISPLAY`).
+- `show(w: Window)`: puts a window opened with `shown = false` on the screen, at the `set_position` and `set_size` given before, and maximized if you called `maximize`. On Linux, the window manager has the last word on the position. Call `set_fullscreen` after `show`.
 - `close(w: Window)`: closes the window and frees its resources.
+
+On Windows a new window appears at once, without the system's quarter-second fade, which hides what the program draws while it lasts.
+
+```flag
+# opens the window where the user left it
+w := try open_window("Notes", 800, 600, shown = false)
+set_position(w, saved.x, saved.y)
+if saved.maximized:
+    maximize(w)
+show(w)
+```
 
 ```flag
 type Color:
@@ -1533,7 +1546,7 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 
 | Event | Fields | When |
 |---|---|---|
-| `Closed` | | The user requested to close the window. It stays open until you call `close`. |
+| `Closed` | | The user asked to close the window. It stays open until you call `close`, so the program can ask about unsaved work first. It also comes when Windows shuts down or logs off, which leaves about five seconds to save, and when macOS quits the program, from the Dock or to shut down. |
 | `Resized` | `width: i32`, `height: i32` | The drawing area changed size, in pixels. |
 | `Focus` | `on: bool` | The window gained or lost keyboard focus. |
 | `KeyDown` | `key: Key`, `repeat: bool`, `mods: Mods` | A key was pressed. `repeat` is `true` for key repeats while the key is held. |
@@ -1556,7 +1569,7 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 - `scale(w: Window) -> f64`: pixels per system point.
 - `position(w: Window) -> (i32, i32)` and `set_position(w: Window, x: i32, y: i32)`: top-left corner of the drawing area, in pixels from the top-left corner of the first screen. On Linux some window managers place a window that has a bar off by the size of that bar.
 - `set_title(w: Window, title: &strview)`: sets the window title.
-- `set_size(w: Window, width: i32, height: i32)`: resizes the drawing area, in pixels.
+- `set_size(w: Window, width: i32, height: i32)`: resizes the drawing area, in pixels. Its top left corner stays in place.
 - `set_min_size(w: Window, width: i32, height: i32)`: sets the minimum drawing area size in pixels, enforced for both user resizing and `set_size`. If the window is already smaller, it keeps its current size until the next resize. Does nothing when `resizable = false`.
 - `minimize(w: Window)`, `maximize(w: Window)`, `restore(w: Window)`, `minimized(w: Window) -> bool`, and `maximized(w: Window) -> bool`: minimizes, maximizes, restores (undoing minimize or maximize), or reports whether the window is minimized or maximized. On Linux these are requests to the window manager and take effect later, when its events are read by `poll` or `wait`; `Resized` arrives when the drawing area changes.
 - `drag(w: Window)`: call on a `MouseDown` of the left button (for example over the program's own bar) to move the window with the pointer until the button is released. The system takes the release, so `drag` itself delivers a `MouseUp` event.

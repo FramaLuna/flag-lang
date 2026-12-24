@@ -139,11 +139,14 @@ d := u8(a)
 
 No literal allocates memory. To create a growable list, string, or map from a literal, wrap it in `heap` or `arena`: `heap([1, 2])`, `heap("hello")`, or `heap({"ana": 30})`.
 
-When you provide a target type, the literal adopts it:
+When its place has a type, the literal adopts it: a variable, the parameter of a call, what `heap` gives back, or the other side of an operator.
 
 ```flag
 a: array[u8, 3] = [1, 2, 3]
 ages: fixmap[&strview, u8, 4] = {"ana": 30}
+points: &list[Point] = heap([{0, 0}])
+append(points, {3, 4})
+print(points[1] == {3, 4}) # true, when Point has an operator ==
 ```
 
 `ptr` forwards the target type to what it points to, so an array literal or constant can become a view of another integer type:
@@ -509,7 +512,7 @@ type fatptr ring[$T]:
 
 ### Passing them to functions
 
-Passing a fat pointer by value copies its pointer and metadata. The underlying elements are shared, but if the function grows the copy, the caller's original fat pointer will not see the change.
+Passing a fat pointer by value copies its pointer and metadata. The underlying elements are shared, so the function can read them, change them and free them. It cannot change how many there are, as the caller would not see it: `append(l, 2)` on a parameter `l: &list[i32]` fails with `cannot change l; it is a copy of what the caller passed, take it as *&list[i32]`.
 
 To let a function modify or grow the caller's fat pointer, declare the parameter as `*&T`. You still pass the fat pointer directly; the compiler takes `ptr(...)` automatically, just as with any pointer (see [Pointers](#pointers)). Indexing and `for` loops work directly through `*&T`, like fields:
 
@@ -1240,7 +1243,7 @@ A `&list[T]` is a growable list backed by `heap` or an `arena`. `heap([])` creat
 ```flag
 empty: &list[i64] = heap([])
 start := heap([1, 2, 3]) # &list[i64] on the heap
-levels := heap([u8(1), 2]) # element type comes from the literal, not the target variable
+levels: &list[u8] = heap([1, 2]) # the literal takes the type of its place
 ```
 
 ```flag
@@ -1270,7 +1273,7 @@ func double(values: &listslice[i32]):
         v *= 2
 
 func main():
-    nums: &list[i32] = heap([i32(1), 2, 3])
+    nums: &list[i32] = heap([1, 2, 3])
     defer free(nums)
     double(nums[1:])
     print(nums, " ", total(nums)) # [1, 4, 6] 11

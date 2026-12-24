@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.8.1
+
+Literals that take their type in a call, fixes for names shared with libraries, exact waits on Windows, and windows that open hidden and choose when to close.
+
+### New Features
+
+- **Literals take their type in a call:** `append(points, {1, 2})`, `f([30, 40])` for an `array[i32, 2]`, `f(ptr([1, 2]))` for a `&listview[i32]`, and `points[0] == {1, 2}` compile without naming the type. So do `l: &list[u8] = heap([1, 2])` and, with a generic type of yours, `s: Set[Flag] = set([Hidden, Local])`, whose elements took their own type before. What already compiled means the same. See [Literals](docs/Reference.md#literals).
+- **Windows that open hidden:** `open_window(..., shown = false)` and `show(w)` of `window` let a program set the position and size of its window, or maximize it, before the user sees it. See [window](docs/Library.md#window).
+- **Programs that refuse to close:** `keep_open(s)` of `gpudraw` goes on after `frame` returned `false`, to ask about unsaved work first. See [gpudraw](docs/Library.md#gpudraw).
+
+### Changed
+
+- **Changing the length of a copy is an error:** `append(items, 7)` with `items: &list[i64]` as a parameter compiled, and the caller never saw the element, or was left with freed memory when the list moved. It now fails with `cannot change items; it is a copy of what the caller passed, take it as *&list[i64]`. The same holds for `&str` and `&map`, for `pop`, `remove`, `clear` and `+=`, and for an owner in a struct taken by value. See [Ownership, views, and copying](docs/Reference.md#ownership-views-and-copying).
+- **No fade on Windows:** a new window appears at once. The system faded it in over a quarter of a second, which hid what the program drew meanwhile.
+- **The system asks to close:** shutting Windows down, and Quit from the menu or the Dock of macOS, now give each window a `Closed` event, as its close button does. Before, the system ended the program without telling it.
+
+### Fixes
+
+- **Names of your program inside libraries:** a global of your program no longer replaces a name that a library or a package uses. A program with its own `HTCAPTION` did not compile with `window`, and one with its own `func sqrt(x: f32) -> f32` changed what `font` computed. The same holds for modules: a module can also give a local variable the name of a global of the program. See [Modules](docs/Reference.md#modules).
+- **Waits on Windows:** `sleep`, `ready`, `wait_for` of `window`, and `limit` of `gpudraw` no longer wait up to 15 ms too long. A `sleep` of 16.6 ms took 31.7 ms and now takes 17.3.
+- **`set_size` on macOS:** the window grows down from its top left corner, as on the other systems. It grew up from the bottom.
+- **Code after an `if` that never runs:** when the compiler knew that an `if` was false, the code after it could read a list before it was filled, and the program stopped with a false `index 0 out of bounds for length 0`.
+- **Text in a union:** an inlined function that returns `&strview|i32` no longer gives a wrong address for its text.
+- **Operators on elements of a view:** `==` and your own operators take `view[i]`, and comparing two `&list[array[i64, 2]]` compiles.
+- **Overloads with a union:** `f(x: $T)` wins over `f(x: $T?)` for a plain value, and `f(x: &listview[$T])` over `f(x: $T?)` for a view, as the documentation says. The first chose the other one, and the second was ambiguous.
+- **`defer` on a checked variable:** after `if v is Bad: return`, `defer v = v + 1` no longer fails with `error-bearing variable v is never checked`.
+- **C structs on riscv64:** the field after a nested struct is passed and returned from its own place.
+- **Compiler crashes:** `flagc` no longer stops with `index 0 out of bounds for length 0` in some functions that pass a temporary array to a call and return a struct or several values, nor when an address becomes a float, divides or shifts. An index past 2 GiB compiles on x86-64 and gives the usual index error.
+- **Compile time:** very big functions compile two to five times faster.
+- **Memory checker:** fewer false warnings and more real ones. See [The memory checker](docs/Reference.md#the-memory-checker).
+  - What `pop` and `remove` give back is apart from what stays: freeing the rest of the list no longer warns about it, and losing it does.
+  - A walk can free an owner of its element and give it a new one, also under an `if`, and losing the old one warns.
+  - Emptying a list with `remove`, using it as a queue, and splitting it into another list in a walk no longer warn.
+  - It finds an element added twice, a queue that is never emptied, and rows freed without what they hold.
+- **Errors in a map literal** point to the key or the value with the wrong type, not to the library.
+
 ## 0.8.0
 
 A major release with broad improvements to the language and its library: types that say who can change a list, a type for bytes, indexing and `for` that any type can define at full speed, and libraries for graphics, sound, images, fonts, and game controllers.

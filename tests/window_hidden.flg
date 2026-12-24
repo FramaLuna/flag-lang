@@ -1,0 +1,35 @@
+use win32
+use window
+
+# reads the events until the window is there, or a while
+func expect(w: Window, x: i32, y: i32, width: i32, height: i32, what: &strview):
+    for turn in 0..400:
+        if position(w) == {x, y} and size(w) == {width, height}:
+            return
+        _ = wait_for(w, 0.02)
+    print(what, " is at ", position(w), " with ", size(w), " instead of ", {x, y}, " with ", {width, height})
+
+func visible(w: Window) -> bool where @windows():
+    return IsWindowVisible(native(w).hwnd) != 0
+
+func main():
+    w := open_window("Flag test", 160, 120, bar = false, shown = false)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    set_position(w, 310, 280)
+    set_size(w, 240, 180)
+    where @windows():
+        maximize(w)
+        if visible(w):
+            print("it shows before show()")
+        show(w)
+        if not visible(w) or not maximized(w):
+            print("it does not show maximized")
+        restore(w)
+        expect(w, 310, 280, 240, 180, "the restored window")
+        minimize(w)
+        restore(w)
+    where not @windows():
+        show(w)
+    expect(w, 310, 280, 240, 180, "the window")

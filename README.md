@@ -76,17 +76,17 @@ Download the archive for your system from [releases](https://github.com/FramaLun
 
 | Platform | Archive |
 | --- | --- |
-| Linux (`x86_64`) | `flag-0.8.0-linux-x86_64.tar.gz` |
-| Linux (`arm64`) | `flag-0.8.0-linux-arm64.tar.gz` |
-| macOS (`arm64`) | `flag-0.8.0-macos-arm64.tar.gz` |
-| macOS (`x86_64`) | `flag-0.8.0-macos-x86_64.tar.gz` |
-| Windows (`x86_64`) | `flag-0.8.0-windows-x86_64.tar.gz` |
+| Linux (`x86_64`) | `flag-0.8.1-linux-x86_64.tar.gz` |
+| Linux (`arm64`) | `flag-0.8.1-linux-arm64.tar.gz` |
+| macOS (`arm64`) | `flag-0.8.1-macos-arm64.tar.gz` |
+| macOS (`x86_64`) | `flag-0.8.1-macos-x86_64.tar.gz` |
+| Windows (`x86_64`) | `flag-0.8.1-windows-x86_64.tar.gz` |
 
 Unpack it and add its `bin` folder to your `PATH`:
 
 ```sh
-tar -xzf flag-0.8.0-linux-x86_64.tar.gz
-export PATH="$PWD/flag-0.8.0-linux-x86_64/bin:$PATH"
+tar -xzf flag-0.8.1-linux-x86_64.tar.gz
+export PATH="$PWD/flag-0.8.1-linux-x86_64/bin:$PATH"
 flagc -version
 ```
 
@@ -94,7 +94,7 @@ flagc -version
 
 - **macOS:** if the system says it cannot check the developer, run:
   ```sh
-  xattr -d com.apple.quarantine flag-0.8.0-macos-arm64/bin/flagc
+  xattr -d com.apple.quarantine flag-0.8.1-macos-arm64/bin/flagc
   ```
 - **Windows:** unpack the archive the same way from the MSYS2 shell, or with `tar -xzf` in PowerShell.
 

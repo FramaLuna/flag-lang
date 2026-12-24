@@ -193,7 +193,7 @@ func close_gpu_screen(s: GpuScreen):
     free(st.used)
     free(st)
 
-# shows the frame drawn, reads what happened, and starts the next one; false once the window is closed. With wait it
+# shows the frame drawn, reads what happened, and starts the next one; false once the user closes the window. With wait it
 # sleeps until something happens, and after a frame that drew nothing the window keeps what it showed
 func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
     st := s.state
@@ -205,17 +205,7 @@ func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
         if left <= 0.0: # late, and the frames after do not make up for it
             st.due -= left
         else:
-            where @windows(): # sleep waits whole ticks of 15.6 milliseconds, and this timer half of one
-                timer := CreateWaitableTimerExW(0 as LPSECURITY_ATTRIBUTES, 0 as LPCWSTR, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x100002) # to set it and wait for it
-                if timer as u64 == 0: # before Windows 10 1803
-                    sleep(left)
-                else:
-                    from_now: LARGE_INTEGER = -LONGLONG(left * 1.0e7) # in units of 100 nanoseconds
-                    _ = SetWaitableTimer(timer, ptr(from_now), 0, 0 as PTIMERAPCROUTINE, 0 as LPVOID, FALSE)
-                    _ = WaitForSingleObject(timer, 0xffff_ffff)
-                    _ = CloseHandle(timer)
-            where not @windows():
-                sleep(left)
+            sleep(left)
     st.pressed.len = 0
     st.released.len = 0
     st.clicked.len = 0
@@ -227,16 +217,14 @@ func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
     st.wheel_x = 0.0
     st.wheel_y = 0.0
     st.events.len = 0
-    if wait:
+    if wait and not st.closed:
         take(st, window.wait(st.window))
     while true:
         e := poll(st.window)
         if e == null:
             break
         take(st, e)
-    st.fresh = not st.closed
-    if st.closed:
-        return false
+    st.fresh = true
     now := clock()
     st.delta = now - st.last
     st.last = now
@@ -247,7 +235,11 @@ func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
     st.clearing = true
     st.clear_color = BLACK
     st.clips.len = 0
-    return true
+    return not st.closed
+
+# goes on after the user asked to close the window
+func keep_open(s: GpuScreen):
+    s.state.closed = false
 
 priv func take(st: *State, e: Event):
     append(st.events, e)

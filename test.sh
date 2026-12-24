@@ -26,6 +26,19 @@ within() {
     ) > /dev/null 2>&1 &
     wait $job 2> /dev/null # on Windows a crash ends with its exception code, and the shell would say it was a signal
 }
+# what runs a WebAssembly module: node for wasm32, and for wasm64 a node with 64-bit memory, which before Node 24 takes a
+# flag, or none
+if [ -z "${wasm32:-}" ]; then
+    wasm32=none
+    command -v node > /dev/null && wasm32="node tests/wasm.js"
+    wasm64=none
+    for node in "node" "node --experimental-wasm-memory64"; do
+        if [ "$wasm64" = none ] && $node -e 'process.exit(WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1])) ? 0 : 1)' > /dev/null 2>&1; then
+            wasm64="$node tests/wasm.js"
+        fi
+    done
+    export wasm32 wasm64
+fi
 # with a test named, runs only it, and writes what it prints to name.report and how it went to name.counts
 if [ -n "${3:-}" ]; then
     name=$3
@@ -135,17 +148,6 @@ if [ -n "${3:-}" ]; then
 fi
 mkdir -p "$out/bin"
 cp "$compiler" "$out/bin/"
-# what runs a WebAssembly module: node for wasm32, and for wasm64 a node with 64-bit memory, which before Node 24 takes a
-# flag, or none
-wasm32=none
-command -v node > /dev/null && wasm32="node tests/wasm.js"
-wasm64=none
-for node in "node" "node --experimental-wasm-memory64"; do
-    if [ "$wasm64" = none ] && $node -e 'process.exit(WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1])) ? 0 : 1)' > /dev/null 2>&1; then
-        wasm64="$node tests/wasm.js"
-    fi
-done
-export wasm32 wasm64
 tests=$(for expected in tests/*.out tests/*.err tests/*.warn; do name=${expected#tests/}; echo "${name%.*}"; done)
 echo "$tests" | xargs -n 1 -P "${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}" sh "$0" "$compiler" "${2:-}"
 for name in $tests; do

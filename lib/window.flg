@@ -241,6 +241,8 @@ where @linux():
         scale: f64 = 1.0
         bar: bool
         resizable: bool
+        shown: bool
+        place: array[i32, 2]? # the position the program gave before the window was shown
         min_width: i32 = 1 # of the drawing area, and its only size when it is not resizable
         min_height: i32 = 1
         minimized: bool
@@ -271,7 +273,7 @@ where @linux():
     priv DIRECTIONS: array[i64, 9] = [0, 1, 2, 7, 8, 3, 6, 5, 4]
     priv EDGE_CURSORS: array[u32, 9] = [XC_top_left_corner, XC_top_side, XC_top_right_corner, XC_left_side, XC_left_ptr, XC_right_side, XC_bottom_left_corner, XC_bottom_side, XC_bottom_right_corner]
 
-    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true) -> Window|WindowError:
+    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true, shown: bool = true) -> Window|WindowError:
         loader := load_library("libX11.so.6")
         if loader is LoadError:
             return WindowError{"cannot open window; X11 is not installed (no libX11.so.6)"}
@@ -327,9 +329,18 @@ where @linux():
         w := Window{s, Native{display, handle, xlib}}
         set_title(w, title)
         set_size(w, width, height)
-        _ = xlib.XMapWindow(display, handle)
-        _ = xlib.XFlush(display)
+        if shown:
+            show(w)
         return w
+
+    func show(w: Window):
+        s := w.state
+        place := s.place
+        if place != null and not s.shown: # a set_size after it may have made the window manager forget it
+            _ = s.xlib.XMoveWindow(s.display, s.handle, place[0], place[1])
+        s.shown = true
+        _ = s.xlib.XMapWindow(s.display, s.handle)
+        _ = s.xlib.XFlush(s.display)
 
     func close(w: Window):
         s := w.state
@@ -563,6 +574,8 @@ where @linux():
         hints.min_height = s.min_height
         hints.max_width = s.min_width
         hints.max_height = s.min_height
+        if s.place != null:
+            hints.flags = hints.flags or USPosition
         if not s.resizable and not fullscreen: # a window that cannot grow may be refused the screen
             hints.flags = hints.flags or PMaxSize
         s.xlib.XSetWMNormalHints(s.display, s.handle, ptr(hints))
@@ -585,12 +598,15 @@ where @linux():
             fill(w.state, 1)
 
     func restore(w: Window):
-        s := w.state
-        _ = s.xlib.XMapWindow(s.display, s.handle)
-        fill(s, 0)
+        show(w)
+        fill(w.state, 0)
 
     priv func fill(s: *State, on: i64):
-        ask(s, s.arranged, [on, i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False)), i64(s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_HORZ", False)), 1, 0])
+        sides: array[Atom, 2] = [s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_VERT", False), s.xlib.XInternAtom(s.display, "_NET_WM_STATE_MAXIMIZED_HORZ", False)]
+        if s.shown:
+            ask(s, s.arranged, [on, i64(sides[0]), i64(sides[1]), 1, 0])
+        else: # the window manager reads it when the window shows
+            _ = s.xlib.XChangeProperty(s.display, s.handle, s.arranged, XA_ATOM, 32, PropModeReplace, ptr(sides[0]) as *u8, i32(on) * 2)
 
     func minimized(w: Window) -> bool:
         return w.state.minimized
@@ -637,6 +653,9 @@ where @linux():
 
     func set_position(w: Window, x: i32, y: i32):
         s := w.state
+        if not s.shown: # else the window manager picks one
+            s.place = [x, y]
+            limit(s, false)
         _ = s.xlib.XMoveWindow(s.display, s.handle, x, y)
         _ = s.xlib.XFlush(s.display)
 
@@ -752,6 +771,7 @@ where @windows():
         high: u32 # the first half of a character that UTF-16 writes in two
         alt_gr: bool # held, and Windows says it is Control and Alt
         fullscreen: bool
+        grown: bool # maximized before it shows
         style: LONG_PTR
         placement: RECT
         events: &list[Event] = heap([])
@@ -766,13 +786,14 @@ where @windows():
     priv context messages:
         program: LPVOID
         fiber: LPVOID
+        timer: HANDLE
         running: bool
         limit: f64
 
     # what Windows calls each part
     priv BORDERS: array[i64, 9] = [HTTOPLEFT, HTTOP, HTTOPRIGHT, HTLEFT, HTCLIENT, HTRIGHT, HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT]
 
-    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true) -> Window|WindowError:
+    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true, shown: bool = true) -> Window|WindowError:
         _ = SetProcessDpiAwarenessContext(0xffff_ffff_ffff_fffc as DPI_AWARENESS_CONTEXT) # per monitor, version 2
         instance := GetModuleHandleW(0 as LPCWSTR)
         arrow := LoadCursorW(0 as HINSTANCE, IDC_ARROW as LPCWSTR)
@@ -793,9 +814,22 @@ where @windows():
             _ = DwmExtendFrameIntoClientArea(hwnd, ptr(shadow))
         w := Window{s, Native{hwnd, instance}}
         set_size(w, width, height)
-        _ = ShowWindow(hwnd, SW_SHOW)
-        _ = UpdateWindow(hwnd)
+        if shown:
+            show(w)
         return w
+
+    # Windows fades a new window in for a quarter of a second, and what the program draws meanwhile does not show
+    func show(w: Window):
+        s := w.state
+        fades(s, false)
+        _ = ShowWindow(s.hwnd, SW_MAXIMIZE if s.grown else SW_SHOW)
+        s.grown = false
+        _ = UpdateWindow(s.hwnd)
+        fades(s, true)
+
+    priv func fades(s: *State, on: bool):
+        off := i32(not on)
+        _ = DwmSetWindowAttribute(s.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ptr(off) as *byte, @sizeof(i32))
 
     func close(w: Window):
         _ = SetWindowLongPtrW(w.state.hwnd, GWLP_USERDATA, 0)
@@ -808,6 +842,9 @@ where @windows():
         if messages.fiber as u64 == 0:
             messages.program = ConvertThreadToFiber(0 as LPVOID)
             messages.fiber = CreateFiber(0, flag_messages, 0 as LPVOID)
+            messages.timer = CreateWaitableTimerExW(0 as LPSECURITY_ATTRIBUTES, 0 as LPCWSTR, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x100002) # to set it and wait for it
+            if messages.timer as u64 == 0: # before Windows 10 1803
+                messages.timer = CreateWaitableTimerExW(0 as LPSECURITY_ATTRIBUTES, 0 as LPCWSTR, 0, 0x100002)
         messages.limit = limit
         messages.running = true
         SwitchToFiber(messages.fiber)
@@ -816,7 +853,9 @@ where @windows():
     export func flag_messages(unused: LPVOID):
         while true:
             if messages.limit > 0.0:
-                _ = MsgWaitForMultipleObjectsEx(0, 0 as *HANDLE, u32(min(messages.limit, 1.0e6) * 1000.0) + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                from_now: LARGE_INTEGER = -LONGLONG(messages.limit * 1.0e7) - 1 # in units of 100 nanoseconds
+                _ = SetWaitableTimer(messages.timer, ptr(from_now), 0, 0 as PTIMERAPCROUTINE, 0 as LPVOID, FALSE)
+                _ = MsgWaitForMultipleObjectsEx(1, ptr(messages.timer), 0xffff_ffff, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
             message: MSG
             while PeekMessageW(ptr(message), 0 as HWND, 0, 0, PM_REMOVE) != 0:
                 _ = TranslateMessage(message)
@@ -835,6 +874,11 @@ where @windows():
         case WM_CLOSE:
             append(s.events, Closed)
             return 0
+        case WM_ENDSESSION: # the system shuts down, and ends the program when this returns
+            if w != 0 and messages.running:
+                append(s.events, Closed)
+                messages.limit = 0.0
+                flag_messages(0 as LPVOID)
         case WM_SIZE:
             s.width = low
             s.height = high
@@ -1021,7 +1065,9 @@ where @windows():
         _ = ShowWindow(w.state.hwnd, SW_MINIMIZE)
 
     func maximize(w: Window):
-        if w.state.resizable:
+        if IsWindowVisible(w.state.hwnd) == 0:
+            w.state.grown = w.state.resizable
+        elif w.state.resizable:
             _ = ShowWindow(w.state.hwnd, SW_MAXIMIZE)
 
     func restore(w: Window):
@@ -1154,7 +1200,7 @@ where @macos():
     priv extern "Foundation.framework":
         NSDefaultRunLoopMode: **NSString
 
-    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true) -> Window|WindowError:
+    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true, shown: bool = true) -> Window|WindowError:
         pool := init(alloc(NSAutoreleasePool))
         app := sharedApplication(NSApplication)
         _ = setActivationPolicy(app, NSApplicationActivationPolicyRegular)
@@ -1217,6 +1263,8 @@ where @macos():
             for name in ["windowWillEnterFullScreen:", "windowDidFailToEnterFullScreen:", "windowDidExitFullScreen:"]:
                 method(delegates, cstr(name), ptr(flag_window_fullscreen), "v@:@")
             objc_registerClassPair(delegates)
+            method(object_getClass(delegates as id), "applicationShouldTerminate:", ptr(flag_application_should_terminate), "Q@:@")
+            setDelegate(app, delegates as id) # the class itself, which outlives the windows
         view := initWithFrame((objc_msgSend as extern func(Class, SEL) -> *NSView)(views, sel_registerName("alloc")), frame)
         state_slot(view as id).* = s @trust
         setContentView(made, view)
@@ -1231,10 +1279,16 @@ where @macos():
         w := Window{s, Native{made, view}}
         set_size(w, width, height) # the window took points, and on a screen of double density a point is 2 pixels
         set_title(w, title)
-        makeKeyAndOrderFront(made, 0 as id)
-        activateIgnoringOtherApps(app, true)
+        if shown:
+            show(w)
         drain(pool)
         return w
+
+    func show(w: Window):
+        pool := init(alloc(NSAutoreleasePool))
+        makeKeyAndOrderFront(w.state.window, 0 as id)
+        activateIgnoringOtherApps(w.state.app, true)
+        drain(pool)
 
     func close(w: Window):
         setDelegate(w.state.window, 0 as id) # the window does not keep its delegate
@@ -1263,6 +1317,15 @@ where @macos():
     export func flag_window_should_close(self: id, command: SEL, sender: id) -> bool:
         append(state_slot(self).*.events, Closed)
         return false # the program decides, and calls close()
+
+    # Quit in the Dock, and the system when it shuts down
+    export func flag_application_should_terminate(self: id, command: SEL, app: *NSApplication) -> NSApplicationTerminateReply:
+        opened := windows(app)
+        for k in 0..count(opened):
+            asked := delegate((objc_msgSend as extern func(*NSArray, SEL, u64) -> *NSWindow)(opened, sel_registerName("objectAtIndex:"), k))
+            if isKindOfClass(asked as *NSObject, objc_lookUpClass("FlagWindowDelegate")):
+                append(state_slot(asked).*.events, Closed)
+        return NSTerminateCancel
 
     # a window of fixed size covers the screen only while it may change its size
     export func flag_window_fullscreen(self: id, command: SEL, notice: id):
@@ -1427,8 +1490,10 @@ where @macos():
     func set_title(w: Window, title: &strview):
         setTitle(w.state.window, nsstring(title))
 
-    func set_size(w: Window, width: i32, height: i32):
+    func set_size(w: Window, width: i32, height: i32): # AppKit keeps the bottom in place, and the other systems the top
+        x, y := position(w)
         setContentSize(w.state.window, NSSize{f64(width) / w.state.scale, f64(height) / w.state.scale})
+        set_position(w, x, y)
 
     func set_min_size(w: Window, width: i32, height: i32):
         if w.state.resizable:

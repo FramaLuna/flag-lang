@@ -32,6 +32,7 @@ LONG = 64000000
 HUGE = 1 << 61 # the most bytes of a type: a multiple of every alignment, and a sum of two never wraps
 STEP = 256
 PRIVATE = STEP << 32
+FOREIGN = 4 # near() of a global of the program, for a module or the library
 
 func first_sym(name: &strview) -> i64:
     s := comp.names[name]
@@ -80,26 +81,31 @@ func visible(s: i64, module: &strview, at: i64) -> bool:
             return true
     return false
 
+# how far a symbol is from a file: a global of the program is close to a file without a module, and the last choice of a
+# module or of the library, so it never takes the place of a name they use
+func near(s: i64, at: i64) -> i64:
+    sym := comp.syms[s]
+    here := comp.files[file_of(at)]
+    if sym.module == here.module:
+        return 0
+    if sym.module.len > 0:
+        return 3
+    if sym.library:
+        return 2
+    return 1 if contains(here.module, ".") and not here.library else FOREIGN # without a module it has the name of its file
+
 func named(name: &strview, module: &strview, at: i64) -> i64|Fail:
-    here := comp.files[file_of(at)].module
-    global := 0
     found := 0
     clash := 0
     s := first_sym(name)
     while s != 0:
-        m := comp.syms[s].module
         if comp.nodes[comp.syms[s].node].kind != Func and visible(s, module, at):
-            if m == here:
-                return s
-            if m.len == 0 and (global == 0 or comp.syms[s].library == comp.files[file_of(at)].library):
-                global = s
-            elif found == 0:
+            if found == 0 or near(s, at) < near(found, at):
                 found = s
-            elif m != comp.syms[found].module:
+                clash = 0
+            elif near(s, at) == near(found, at) and comp.syms[s].module != comp.syms[found].module:
                 clash = s
         s = comp.syms[s].next
-    if global != 0:
-        return global
     if clash != 0:
         return fail(name + " is declared in both " + comp.syms[clash].module + " and " + comp.syms[found].module + "; qualify it with the module name: " + comp.syms[found].module + "." + name, at)
     return found

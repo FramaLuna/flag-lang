@@ -475,10 +475,10 @@ func coalesce():
             if sl[s].into >= 0 or sl[s].range.to == 0:
                 continue
             if overlap(r, sl[s].range):
-                clash := false
-                for m in n..s:
-                    clash = clash or sl[m].into == n and overlap(sl[m].range, sl[s].range)
-                if clash:
+                m := n
+                while m < s and not (sl[m].into == n and overlap(sl[m].range, sl[s].range)):
+                    m += 1
+                if m < s:
                     continue
             stretch(ptr(r), sl[s].range.from)
             stretch(ptr(r), sl[s].range.to - 1)
@@ -576,8 +576,7 @@ func reach(t: i64, c: i64, off: i64) -> bool:
             holder := ptr(fn.temps[i.arg[1]])
             kept := holder.defs == 1 and holder.def != 0 and is_alloc(instr_at(holder.def).op)
             for use in holder.uses[:holder.used]:
-                l := instr_at(use.at).*
-                kept = kept and use.type == ByInstr and (use.at == u.at or l.op == Oload and fn.temps[l.to].defs == 1)
+                kept = kept and use.type == ByInstr and (use.at == u.at or instr_at(use.at).op == Oload and fn.temps[instr_at(use.at).to].defs == 1)
             if not kept:
                 return false
             for use in holder.uses[:holder.used]:
@@ -1409,7 +1408,7 @@ func forward_loads():
             # the pointer and the length of the text of a literal, which nothing writes, are known
             place: Region
             alias_of(ptr(place), i.arg[0])
-            if place.type == AtSymbol and i.op == Oload and i.cls == Int64 and starts_with(asm.symbols[place.symbol], "flag.sv."):
+            if place.type == AtSymbol and place.offset % 8 == 0 and i.op == Oload and i.cls == Int64 and starts_with(asm.symbols[place.symbol], "flag.sv."):
                 id := asm.symbols[place.symbol][8:]
                 if place.offset == 8:
                     fn.blocks[b].ins[k].arg[1] = intern(comp.texts[i64(trust parse_int(id))])
@@ -1713,15 +1712,6 @@ func bit_width(v: u64) -> i64:
         v = v >> 1
     return n + i64(v)
 
-func unvisit_phis():
-    b := fn.start
-    while b != 0:
-        p := fn.blocks[b].phi
-        while p != 0:
-            fn.phis[p].visit = 0
-            p = fn.phis[p].next
-        b = fn.blocks[b].next
-
 func uses_within_walk(r: Ref, w: i64) -> bool:
     t := i64(r)
     for k in 0..fn.temps[t].used:
@@ -1732,6 +1722,7 @@ func uses_within_walk(r: Ref, w: i64) -> bool:
             # value numbering replaces a phi by another temp: the uses of the phi go to it, and its to becomes EMPTY
             if p.visit != 0 or p.to == EMPTY:
                 continue
+            append(fn.bounded, ptr([u.at, 0]))
             p.visit = 1
             if uses_within_walk(p.to, w):
                 continue
@@ -1755,7 +1746,7 @@ func uses_within_walk(r: Ref, w: i64) -> bool:
 
 func uses_within(r: Ref, w: i64) -> bool:
     ok := uses_within_walk(r, w)
-    unvisit_phis()
+    unbound_phis(0)
     return ok
 
 func defined_within_walk(r: Ref, w: i64) -> bool:
@@ -1992,6 +1983,8 @@ func fold_int(res: *Immediate, op: i64, w: bool, cl: Immediate, cr: Immediate) -
                 x = u64(not (a < b or a >= b))
         else:
             panic("cannot fold integer operation " + OPERATIONS[op].name + " in " + fn.name)
+    if typ == Addressed and i64(x) != i64(x) << 32 >> 32: # the linker reaches 32 bits from a symbol
+        return false
     res.* = Immediate{type = i32(typ), access = i32(symtype), symbol = i32(sym), bits = i64(x)}
     return true
 
@@ -2129,7 +2122,6 @@ func copied_from(r: Ref) -> Ref:
 func number_values():
     fn.zero_one[0] = intern(0)
     fn.zero_one[1] = intern(1)
-    unvisit_phis() # copy elimination marks the phis it visits
     fill_loops()
     # in a function with loops, a parameter only read in its low bytes gets an extu8 or extu16 at the start, which makes
     # further extensions redundant and keeps them out of the loops
@@ -2310,7 +2302,7 @@ func number_values():
                     if i1.cls == Int32 or i1.cls == Int64:
                         folded = fold_int(ptr(c), i64(i1.op), i1.cls == Int64, cl, cr)
                     elif cl.type != Numeric or cr.type != Numeric:
-                        panic("invalid address operand for " + o.name + " in " + fn.name)
+                        folded = false
                     elif i1.cls == Float64:
                         ld := cl.bits as f64
                         rd := cr.bits as f64
@@ -2396,7 +2388,7 @@ func number_values():
                 j = ptr(fn.blocks[b])
                 if v == 0 or z != 0:
                     j.yes = j.no
-                j.no = 0 # the live instructions of dead blocks go to the start block below
+                j.no = 0 # the live instructions of dead blocks go after their arguments below
                 j.exit.type = Jjump
                 j.exit.arg = EMPTY
         # a table at a known index becomes a jump, past its end to its last entry as br_table does
@@ -2410,13 +2402,19 @@ func number_values():
             j.exit.arg = EMPTY
     rpo: &list[i64] = heap(fn.order[:fn.ordered])
     order_blocks()
-    # the instructions of the blocks that died that are in the table, the code may compute with them
+    # the instructions of the blocks that died that are in the table, the code may compute with them; each goes after its
+    # arguments, a load among them must not move
     for d in rpo:
         if fn.blocks[d].id == -1:
             for k in 0..fn.blocks[d].ins.len:
                 i := fn.blocks[d].ins[k]
                 if not OPERATIONS[i.op].pinned and same_value(i, false) == i.to:
-                    add_instr(ptr(fn.blocks[fn.start].ins), i)
+                    last: u32 = 0
+                    for a in i.arg:
+                        if ref_kind(a) == RefTemp:
+                            last = max(last, fn.temps[a].block)
+                    fn.temps[i.to].block = last
+                    add_instr(ptr(fn.blocks[rpo[last]].ins), i)
     free(rpo)
 
 NO_BLOCK = 0xffff_ffff
