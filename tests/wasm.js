@@ -33,9 +33,18 @@ if (isMainThread) {
         put(wide, address(done), total)
         return 0
     }
+    const write = (fd, bytes) => {
+        for (;;)
+            try {
+                return fs.writeSync(fd, bytes)
+            } catch (e) {
+                if (e.code != "EAGAIN") throw e
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1) // a full pipe, which whoever reads it empties
+            }
+    }
     const args = workerData.map((a) => Buffer.from(a + "\0"))
     const wasi_snapshot_preview1 = {
-        fd_write: (fd, pieces, count, done) => moved(fd, pieces, count, done, fs.writeSync),
+        fd_write: (fd, pieces, count, done) => moved(fd, pieces, count, done, write),
         fd_read: (fd, pieces, count, done) => moved(fd, pieces, count, done, fs.readSync),
         args_sizes_get(count, size) {
             const wide = typeof count == "bigint"

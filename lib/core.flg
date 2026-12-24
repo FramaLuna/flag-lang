@@ -93,8 +93,10 @@ priv extern "c":
     func _get_osfhandle(fd: i32) -> u64
     func GetFileType(file: u64) -> u32
     func PeekNamedPipe(pipe: u64, into: *byte, size: u32, read: *u32, left: *u32, message: *u32) -> i32
-    func GetTickCount64() -> u64
-    func Sleep(milliseconds: u32)
+    func QueryPerformanceCounter(into: *i64) -> i32
+    func QueryPerformanceFrequency(into: *i64) -> i32
+    func CreateWaitableTimerExW(security: u64, name: u64, flags: u32, access: u32) -> u64
+    func SetWaitableTimer(timer: u64, due: *i64, period: i32, routine: u64, argument: u64, resume: i32) -> i32
 
 extern "pthread" where @linux():
 
@@ -2060,11 +2062,26 @@ func ready(files: &listview[File], seconds: f64 = 0.0, place: &strview = @here()
             append(found, i)
     return tmp(found)
 
+func windows_clock() -> f64 where @windows():
+    ticks := 0
+    rate := 1
+    _ = QueryPerformanceCounter(ptr(ticks))
+    _ = QueryPerformanceFrequency(ptr(rate))
+    return f64(ticks) / f64(rate)
+
+func windows_sleep(seconds: f64) where @windows():
+    timer := CreateWaitableTimerExW(0, 0, 2, 0x100002) # the precise kind, as the others wait whole ticks of 15.6 milliseconds
+    if timer == 0: # before Windows 10 1803
+        timer = CreateWaitableTimerExW(0, 0, 0, 0x100002)
+    from_now := -i64(min(seconds, 1000000000.0) * 1.0e7) - 1 # in units of 100 nanoseconds
+    _ = SetWaitableTimer(timer, ptr(from_now), 0, 0, 0, 0)
+    _ = WaitForSingleObject(timer, 0xffff_ffff)
+    _ = CloseHandle(timer)
+
 # Windows has nothing that waits for a pipe and a console, so it looks again every millisecond
 func ready(files: &listview[File], seconds: f64 = 0.0, place: &strview = @here()) -> &listview[i64] where @windows():
     flush_all_files()
-    limit := milliseconds(seconds)
-    began := GetTickCount64()
+    end := windows_clock() + seconds
     found: &list[i64] = heap([])
     defer free(found)
     while true:
@@ -2072,9 +2089,9 @@ func ready(files: &listview[File], seconds: f64 = 0.0, place: &strview = @here()
             valid(f, place = place)
             if buffered(f) or arrived(_get_osfhandle(f.fd)):
                 append(found, i)
-        if found.len > 0 or limit >= 0 and GetTickCount64() - began >= u64(limit):
+        if found.len > 0 or seconds >= 0.0 and windows_clock() >= end:
             return tmp(found)
-        Sleep(1)
+        windows_sleep(0.001)
 
 # a read never waits there: what the host gave is in the stream, or it is the end
 func ready(files: &listview[File], seconds: f64 = 0.0, place: &strview = @here()) -> &listview[i64] where @wasm():

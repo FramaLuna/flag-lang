@@ -1428,6 +1428,7 @@ func gen(n: i64, want: i64) -> Value|Fail:
             addr = load(base).at
             t = comp.types[t].elem
             base.place = true
+            base.param = 0
         elif base.element != 0:
             copy = -1 # a field of a copy, which a call cannot put back
         if comp.types[t].kind == Struct or comp.types[t].kind == Fat:
@@ -1436,7 +1437,7 @@ func gen(n: i64, want: i64) -> Value|Fail:
                 if f.name == tok.text:
                     if noted(tok.at) and not tuple(t):
                         mark(comp.nodes[field_node(t, f.name)].tok, described(f.name, f.type))
-                    return Value{type = f.type, at = offset(addr, f.n), mem = true, place = base.place, lit = base.lit and aggregate(f.type), element = copy}
+                    return Value{type = f.type, at = offset(addr, f.n), mem = true, place = base.place, lit = base.lit and aggregate(f.type), element = copy, param = base.param}
         if comp.types[t].kind == Array and tok.text == "len":
             return literal(false, u64(comp.types[t].count))
         if comp.tokens[node.tok + 1].text == "(":
@@ -1526,6 +1527,8 @@ func collection(n: i64, want: i64) -> Value|Fail:
         if node.kind == Pairs and parts.len % 2 == 0:
             wanted = want_key
         try read_in_turn(parts, c, wanted)
+        if fixed and accepts(wanted, parts[-1]) < 0: # so the error is of the key or the value, not of the []= of core
+            try assign(alloc(wanted), wanted, parts[-1], at_of(c))
         c = node_end(c)
     in_turn(parts, turns)
     keys: &list[Value] = heap([])
@@ -2299,7 +2302,6 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
         if k == Pairs:
             return in_heap(try core_type("map", ptr([Item{type = NEVER}, Item{type = NEVER}]), tok.at))
         return in_heap(try fat_type("str", VOID, tok.at))
-    turns := comp.turns.len
     c := n + 1
     while c < node_end(n):
         label: &strview
@@ -2315,6 +2317,10 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
         elif names.len > 0 and names[-1].len > 0:
             return fail("positional arguments cannot follow named arguments in call to " + name, at_of(c))
         append(names, label)
+        c = node_end(c)
+    turns := comp.turns.len
+    c = n + 1
+    for label in names:
         arg := c + i64(label.len > 0)
         k := comp.nodes[arg].kind
         names_type := k == TName or k == TUnary or k == TUnion or k == TFunc or k == TTuple
@@ -2334,40 +2340,7 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
         if names_type and types_given:
             append(values, Value{type = given_of(try spelled_type(arg))})
         else:
-            expected := VOID # the number type that every overload gives this a if c else b
-            if comp.nodes[arg].kind == Choice:
-                spelled: &list[&strview] = heap([])
-                d := n + 1
-                while d < node_end(n):
-                    if comp.nodes[d].kind == Named:
-                        append(spelled, text(d))
-                    elif comp.nodes[d].kind == Unary and text(d) == "..":
-                        append(spelled, "..")
-                    else:
-                        append(spelled, "")
-                    d = node_end(d)
-                agreed := true
-                o := first_sym(name)
-                while o != 0:
-                    decl := comp.syms[o].node
-                    if callable(o, node.module, values, tok.at):
-                        order := arrange(decl, spelled.len, spelled)
-                        if order is &list[i64]:
-                            j := 0
-                            while j < order.len and order[j] != values.len:
-                                j += 1
-                            if j >= params(decl) or text(kid(decl, j)) == ".." or gathers(kid(decl, j)) or generic(kid(decl, j)):
-                                agreed = false
-                            else:
-                                p := try resolve(kid(decl, j) + 1)
-                                agreed = agreed and (expected == VOID or expected == p)
-                                expected = p
-                    o = comp.syms[o].next
-                number := false
-                for m in members(expected):
-                    number = number or numeric(m)
-                if not agreed or not number:
-                    expected = VOID
+            expected := try awaited(arg, name, node.module, values, names, want)
             passed := comp.passed
             comp.passed = arg
             try read_in_turn(values, arg, expected)
@@ -2382,6 +2355,80 @@ func called(n: i64, want: i64, threaded: bool) -> Value|Fail:
     made := call(name, node.module, values, names, turns, tok.at, threaded)
     comp.turns.len = turns
     return made
+
+# the type that a call of name gives n, its next argument, when n is a literal, a call that takes one or a if c else b: the one that every overload that takes values asks for, or VOID
+func awaited(n: i64, name: &strview, module: &strview, values: &listview[Value], names: &listview[&strview], want: i64 = VOID) -> i64|Fail:
+    literal := n
+    shape := comp.nodes[n].kind
+    c := n + 1
+    while shape == Call and c < node_end(n):
+        literal = c + i64(comp.nodes[c].kind == Named)
+        shape = comp.nodes[literal].kind
+        if shape != Items and shape != Fill and shape != Pairs:
+            shape = Call
+        c = node_end(c)
+    if shape != Choice and shape != Items and shape != Fill and shape != Pairs or kids(literal) == 0:
+        return VOID
+    number := false # a side of the choice is written as a number, so only a number takes it
+    if shape == Choice:
+        for side in [n + 1, node_end(node_end(n + 1))]:
+            digits := side + i64(comp.nodes[side].kind == Unary and text(side) == "-")
+            k := comp.tokens[comp.nodes[digits].tok].kind
+            number = number or comp.nodes[digits].kind == Literal and (k == Int or k == Float)
+    found := VOID
+    s := first_sym(name)
+    while s != 0:
+        f := comp.syms[s].node
+        order := arrange(f, names.len, names) if callable(s, module, values, at_of(n)) else null
+        s = comp.syms[s].next
+        if order is null:
+            continue
+        saved := open_frame()
+        fits := true
+        place := 0
+        for i, k in order:
+            t := kid(f, i) + 1
+            if k == values.len and not gathers(kid(f, i)):
+                place = t
+            elif k < values.len and turn(values[k]) == 0 and not loose(t): # another one may take its $T from the literal
+                fits = fits and try match(t, values[k]) >= 0
+        gives := kid(f, params(f))
+        if fits and place != 0 and want != VOID and unbound(place) != 0 and gives < node_end(f) and generic(gives):
+            fits = false
+            for m in members(want):
+                fits = fits or try match(gives, Value{type = m}) >= 0
+        while literal == n and place != 0 and unbound(place) != 0 and starts_with(text(unbound(place)), "$$"):
+            append(comp.binds, Item{name = text(unbound(place)), type = VOID, n = kids(literal) / (2 if shape == Pairs else 1)})
+        known := place != 0 and unbound(place) == 0
+        t := try resolve(place) if fits and known else VOID
+        close_frame(saved)
+        if not fits:
+            continue
+        if not known:
+            return VOID
+        if literal == n and shape != Choice and comp.types[t].kind == Ptr: # it goes where a pointer to it goes
+            t = comp.types[t].elem
+        holds := shape == Choice and not number
+        for m in members(t):
+            k := comp.types[m].kind
+            if literal != n: # ptr gives a view, and heap or another function what is not one
+                holds = holds or k == Ptr or (sequence(m) and not owner(m)) == (text(n) == "ptr")
+            elif shape == Choice:
+                holds = holds or numeric(m)
+            elif shape == Items:
+                holds = holds or k == Array or k == Simd
+            else:
+                holds = holds or m == struct_in(t) and (k == Struct or k == Array)
+        if holds and found != VOID and found != t:
+            return VOID
+        if holds:
+            found = t
+    if shape != Choice:
+        return found
+    for m in members(found):
+        if numeric(m):
+            return found
+    return VOID
 
 # whether the program is built for the system or the processor that a builtin like @linux names, null for any other name
 func platform(name: &strview) -> bool?:
@@ -2647,7 +2694,7 @@ func operation(n: i64, want: i64) -> Value|Fail:
             right = node_end(k + 1)
             middle := comp.body.len
             calling := comp.calls
-            r := try value(right, VOID)
+            r := try value(right, try awaited(right, "==" if o == "!=" else o, "", ptr([l]), ptr(["", ""])))
             if comp.calls != calling:
                 l = ahead(l, middle, comp.body.len)
             word := comp.nodes[k].tok
@@ -3129,7 +3176,7 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
         if comp.types[t].count <= 0xffff_ffff:
             count = u32(comp.types[t].count) # -memory keeps the elements of an array apart from what follows it
         walk := walk_of(n, elem, limit == comp.types[t].count)
-        spot = Value{type = elem, at = add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = addr, b = times(i, comp.types[elem].size), count = count, first = walk, shape = elem, copy = walk != 0}), mem = true, place = base.place, lit = base.lit and aggregate(elem)}
+        spot = Value{type = elem, at = add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = addr, b = times(i, comp.types[elem].size), count = count, first = walk, shape = elem, copy = walk != 0}), mem = true, place = base.place, lit = base.lit and aggregate(elem), param = base.param}
     else:
         args: &list[Value] = heap([])
         if array:
@@ -3229,7 +3276,7 @@ func indexed(n: i64, assignment: i64) -> Value|Fail:
                 p.element = -1 # a field of it is of a copy that a call cannot put back
             if not inside:
                 return p
-            spot = Value{type = comp.types[p.type].elem, at = load(p).at, mem = true, place = true}
+            spot = Value{type = comp.types[p.type].elem, at = load(p).at, mem = true, place = true, element = p.element}
             walk := walk_of(n, spot.type, false) if owner(t) else 0
             if walk != 0:
                 spot.at = add(Ins{op = Oadd, cls = Int64, to = u32(temp().n), a = spot.at, b = int_arg(0), first = walk, shape = spot.type, copy = true})
@@ -3306,13 +3353,17 @@ func update(spot: Value, n: i64, first: i64) -> Fail?:
     d := 0
     if local_of(left) != 0:
         d = declaration(text(left))
-    wanted := VOID
-    if o == "=": # a narrowed variable takes any value of its declaration
-        wanted = comp.vars[d].type if local_of(left) != 0 else spot.type
+    wanted := spot.type
+    if o != "=":
+        wanted = try awaited(right, o[:1], "", ptr([spot]), ptr(["", ""]))
+    elif local_of(left) != 0: # a narrowed variable takes any value of its declaration
+        wanted = comp.vars[d].type
     v := ahead(try value(right, wanted), first, middle)
     if o != "=":
         at = sign
         v = try binary(o[:1], load(spot), v, at)
+    if spot.param != 0 and owner(spot.type) and accepts(spot.type, v) < 0 and comp.types[v.type].kind != Ptr: # operator = writes in the block it has
+        return only_here(spot, at)
     place := spot
     given := true
     if local_of(left) != 0:
@@ -3586,7 +3637,7 @@ func concat(n: i64, into: Value, first: i64) -> Value|Fail:
     while not textual(v.type) and k < parts.len:
         inner := comp.body.len
         calling := comp.calls
-        w := try value(parts[k], VOID)
+        w := try value(parts[k], try awaited(parts[k], "+", "", ptr([v]), ptr(["", ""])))
         if comp.calls != calling:
             v = ahead(v, inner, comp.body.len)
         k += 1
@@ -4258,9 +4309,9 @@ func run_defers(from: i64) -> Fail?:
                 return fail("'operator with' on " + comp.types[d.subject.type].name + " can return an error, which 'with' would discard; close it manually and handle the error", at)
         else:
             try statement(d.node, "deferred statement discards an error that 'defer' cannot propagate; explicitly ignore it with 'defer _ = ...' or run it without 'defer' and handle the error")
-        if comp.nodes[d.node].kind == Assign and local_of(d.node + 1) != 0:
-            kept := declaration(text(d.node + 1))
-            comp.vars[kept].unread = comp.nodes[d.node + 1].tok if must_read(comp.vars[kept].type) else 0
+        given := local_of(d.node + 1) if comp.nodes[d.node].kind == Assign else 0
+        if given != 0:
+            comp.vars[declaration(text(d.node + 1))].unread = comp.nodes[d.node + 1].tok if must_read(comp.vars[given - 1].type) else 0
         for k in stays..comp.vars.len:
             append(aside, comp.vars[k])
         put_back(d.visible, aside)
@@ -4374,7 +4425,8 @@ func held(found: i64, at: i64) -> Value:
     local := comp.vars[found - 1]
     if noted(at) and comp.tokens[local.tok].kind == Name: # the value of a, b := f() waits in a local named :=
         mark(local.tok, described(local.name, local.type))
-    return Value{type = local.type, at = local.addr, mem = true, place = local.fixed.len == 0}
+    param := local.tok if local.tok < comp.nodes[body(comp.insts[comp.inst].node)].tok else 0
+    return Value{type = local.type, at = local.addr, mem = true, place = local.fixed.len == 0, param = param}
 
 # what n, ptr(x) or ptr(x) as T, points to when that lives in the stack of this function, or 0: a variable, a parameter, a field or an element held in one, or a temporary
 func stacked(n: i64) -> i64:
@@ -4415,12 +4467,11 @@ func untaken(tok: i64) -> Fail?:
     t := comp.tokens[tok]
     if lookup(t.text) != 0:
         return fail("variable " + t.text + " is already declared in this scope", t.at)
-    library := comp.files[file_of(t.at)].library # the library does not see the names of the program
     s := first_sym(t.text)
     while s != 0:
         d := comp.syms[s].node
         k := comp.nodes[d].kind
-        if visible(s, "", t.at) and (comp.syms[s].library or not library) and (k == Constant or k == Context or k == Var):
+        if visible(s, "", t.at) and near(s, t.at) < FOREIGN and (k == Constant or k == Context or k == Var):
             if k != Context:
                 _ = fail("cannot declare variable " + t.text + " because it shadows an existing constant", t.at)
             else:

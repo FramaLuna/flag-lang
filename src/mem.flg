@@ -9,6 +9,7 @@ ALL = 0xffff_ffff
 DROPPED = 1 << 31
 AGED = 1 << 63
 POOLED = 1 << 62
+TAKEN = 1 << 32 # past the label of every walk, the ones of blocks that left their list
 
 EXACT = 4096
 FAR = 1 << 30
@@ -62,6 +63,7 @@ type Operand:
 type Op:
     pos: i64
     shape: u32 # the layout of what it copies
+    owners: u32 # and of what owns memory in it
     a: Operand
     b: Operand
     to: u32
@@ -103,6 +105,8 @@ type Target:
     killer: i64
     element: bool
     part: bool # through a slice that leaves out some of a list
+    holes: bool # a block of it was freed at an index it doesn't know
+    bare: bool # nothing was put there, or in one of the elements
 
 type Cell:
     owner: u32
@@ -138,9 +142,10 @@ type Obj:
     thread: bool
     alone: bool
     core: bool # in a context of core
-    taken: bool # pop or remove took it out of its list
+    shared: bool # another list may hold it too
     part: bool # freed through a slice that leaves out some of a list
     shape: u32 # the layout of the element of a round
+    owners: u32 # and of what owns memory in it
 
 type Marks:
     live: Set
@@ -256,7 +261,7 @@ type Fn:
     done: bool
     deep: bool # it changes memory past HOPS pointers, which its callers don't follow
     guarded: bool # of core, it copies a view of the memory it grows before it reads it, as the += of text does
-    takes: bool # of core, pop or remove
+    takes: bool # of core, pop or remove of what owns memory
     stuck: &strview = ""
     stuck_in: i64
     runs: i64
@@ -396,6 +401,7 @@ func check_memory():
             o := Op{pos = i.pos, shape = EVERY, member = i.member, ghost = i.ghost}
             if i.copy:
                 o.shape = layout(i.shape, false)
+                o.owners = layout(i.shape, true)
             if i.to != 0:
                 o.to = i.to + 1 - func.temps
                 o.blob = i.cls >= AGG
@@ -524,9 +530,12 @@ func check_memory():
                     o.a.n = i64(block_of(labels, blocks, u32(i.b.n)))
                     o.b.n = i64(block_of(labels, blocks, u32(i.c.n)))
                     test := comp.code[k - 1]
-                    if test.to == i.a.n and (test.op == Oeqi64 or test.op == Onei64) and test.a.kind == Temp and test.b.kind == Const and test.b.n == 0: # a pointer against null, whose side size - 1 is null
+                    if test.to == i.a.n and (test.op == Oeqi64 or test.op == Onei64 or test.op == Ogti64) and test.a.kind == Temp and test.b.kind == Const and test.b.n == 0: # a pointer or a length against 0, whose side size - 1 is 0
                         o.from = u32(test.a.n) + 1 - func.temps
                         o.size = 1 if test.op == Oeqi64 else 2
+                        length := comp.code[k - 2]
+                        if length.to == test.a.n and is_load(length.op) and length.number and length.a.kind == Temp:
+                            o.upto = u32(length.a.n) + 1 - func.temps
                 case Oreturn:
                     o.code = Leave
                     if f.blob: # the value goes back like a blit into the caller's place
@@ -535,6 +544,7 @@ func check_memory():
                             t = func.cls - CAGG
                         o.size = u32(comp.types[t].size)
                         o.shape = layout(t, false)
+                        o.owners = layout(t, true)
                 case Ohalt:
                     o.code = Halt
                 case Oended:
@@ -674,7 +684,10 @@ func check_memory():
         if decl != 0 and file_of(comp.tokens[comp.nodes[decl].tok].at) == 0 and (text(decl) == "+=" or text(decl) == "=" or text(decl) == "append") and params(decl) > 1:
             view := kid(decl, 1) + 1 # the type of the second parameter, a &strview or a &listview
             mem.fns[g].guarded = comp.nodes[view].kind == TUnary and text(view) == "&" and (text(view + 1) == "strview" or text(view + 1) == "listview")
-        mem.fns[g].takes = decl != 0 and file_of(comp.tokens[comp.nodes[decl].tok].at) == 0 and (text(decl) == "pop" or text(decl) == "remove")
+        if decl != 0 and file_of(comp.tokens[comp.nodes[decl].tok].at) == 0 and (text(decl) == "pop" or text(decl) == "remove"):
+            inst := comp.insts[mem.fns[g].inst]
+            for b in comp.inst_binds[inst.binds:inst.binds + inst.count]:
+                mem.fns[g].takes = mem.fns[g].takes or (b.name == "$T" or b.name == "$V") and layout(b.type, true) != 0
         for k in spans[0].first..spans[-1].end:
             if mem.ops[k].code == Call:
                 name := mem.callees[mem.ops[k].callee]
@@ -1084,9 +1097,13 @@ func analyze(f: i64) -> bool:
                 hold(mem.pool[v].slot)
             failed := out
             nulled := NONE
-            last := spans[b].end - 1
-            if spans[b].end > spans[b].first and mem.ops[last].code == Fork and mem.ops[last].size != 0 and mem.temps[mem.ops[last].from].killer != 0 and empty(mem.temps[mem.ops[last].from].dead): # realloc gave null: it moved nothing and made nothing
-                tested := mem.temps[mem.ops[last].from]
+            fork := Op{}
+            if spans[b].end > spans[b].first and mem.ops[spans[b].end - 1].code == Fork:
+                fork = mem.ops[spans[b].end - 1]
+            tested := mem.temps[fork.from]
+            length := mem.temps[fork.upto]
+            holder := sole(length)
+            if fork.size != 0 and tested.killer != 0 and empty(tested.dead): # realloc gave null: it moved nothing and made nothing
                 held := objects(tested.live)
                 made := held and mem.fn.heaps
                 for id in mem.present:
@@ -1099,7 +1116,14 @@ func analyze(f: i64) -> bool:
                         mem.interned[t] = 0
                 mem.marks.sure = mem.marks.sure - held
                 vanish(made)
-                nulled = i64(mem.ops[last].size) - 1
+                nulled = i64(fork.size) - 1
+                failed = snapshot()
+            elif holder != NONE and holder < SLOTS and mem.fn.focus[holder] and length.off >= 8 and length.stride == 0 and marked(mem.fn.objs[holder].owners, i64(length.off) / 8 - 1): # an owner of length 0 in the element of a round holds nothing
+                word := cell_at(holder, length.off - 8, 0, 0, 0)
+                v := current(word)
+                v.bare = true
+                place(word, v)
+                nulled = i64(fork.size) - 1
                 failed = snapshot()
             for side in 0..2:
                 s := spans[b].yes
@@ -1152,12 +1176,15 @@ func analyze(f: i64) -> bool:
         restore(mem.exit)
         escaping := reach(mem.ret, ByLive)
         global = reach(blank, FromGlobals)
+        took: Set # what left the lists of its callers
+        for x in mem.fn.focus and mem.exit.marks.live:
+            took[x] = apart(x)
         sum.seen = true
         for k in 0..mem.exit.ids.len:
             id := mem.exit.ids[k]
             c := mem.fn.cells[id]
             owner := i64(c.owner)
-            if owner >= SLOTS or not (owner == RETURNED or owner == OUTSIDE or mem.fn.outer[owner] or escaping[owner]):
+            if owner >= SLOTS or not (owner == RETURNED or owner == OUTSIDE or mem.fn.outer[owner] or took[owner] or escaping[owner]):
                 continue
             v := mem.pool[mem.exit.vals[k]]
             if mem.fn.outer[owner] and v == initial(owner, c.off, c.stride, c.count, c.member) and empty(v.live and (mem.exit.marks.killed or mem.exit.marks.made)):
@@ -1175,9 +1202,9 @@ func analyze(f: i64) -> bool:
         if ret.slot != 0:
             ret.slot = 0
             ret.dead = ret.dead or bit(GONE)
-        relevant = relevant or mem.fn.outer or escaping or ret.live or ret.dead
-        m := mem.exit.marks # past HOPS pointers a block tells its callers only what it frees, and they say that they don't follow the rest
-        for x in (m.made or m.killed - m.freed) and relevant and mem.fn.far:
+        m := mem.exit.marks
+        relevant = (relevant or mem.fn.outer or escaping or ret.live or ret.dead) - mem.fn.focus or took # the elements of its walks are not its callers'
+        for x in (m.made or m.killed - m.freed) and relevant and mem.fn.far: # past HOPS pointers a block tells its callers only what it frees, and they say that they don't follow the rest
             mem.fn.deep = mem.fn.deep or not mem.fn.objs[x].core
         running := mem.exit.runs.running and m.live
         for h in running:
@@ -1336,7 +1363,7 @@ func visit(block: i64):
             elif pointing(x):
                 out = plus(x, amount(y).off, amount(y).stride, o.count)
             if o.from != 0: # x[i] with the i that counts a walk is the element of its round, when x is what the round walks
-                r := rounded(u64(o.from), out, o.shape, mem.fn.names[o.a.temp])
+                r := rounded(u64(o.from), out, o.shape, o.owners, mem.fn.names[o.a.temp])
                 at := placed(mem.fn.objs[r])
                 if r != OUTSIDE and out.off == at.off and out.stride == at.stride and out.count == at.count and (not empty(objects(out.live) and at.live) or out.slot != 0 and out.slot == at.slot):
                     out = Target{live = bit(r), must = bit(r), dead = out.dead, killer = out.killer}
@@ -1403,6 +1430,8 @@ func visit(block: i64):
                 if o.named:
                     mem.who = mem.fns[g].shown
                 mem.bound = Set{}
+                if not empty(relevant and mem.fns[g].focus):
+                    visited(TAKEN or u64(i))
                 inner := mem.fns[g].group == mem.fn.group
                 stuck := mem.fns[g].stuck_in
                 if stuck != 0:
@@ -1465,6 +1494,50 @@ func visit(block: i64):
                         ended[h] = true
                 for x in relevant and outer:
                     binding(x)
+                inside: Set # the lists that it took blocks out of, and what those hold
+                copied := false # another variable, or the caller, has one of those lists with the length it had
+                for x in relevant and mem.fns[g].focus:
+                    list := obj_of(g, obj_of(g, x).parent).parent
+                    holder := sole(binding(obj_of(g, list).parent))
+                    for l in objects(binding(list).live):
+                        inside[l] = true
+                        if holder == NONE:
+                            continue
+                        ob := mem.fn.objs[l]
+                        if ob.kind == Entry and ob.depth > 0 and current(cell_at(ob.parent, ob.off, ob.stride, ob.count, ob.member)).live[l]:
+                            copied = copied or ob.parent != holder or by_value(mem.f, mem.fn.objs[ob.parent])
+                        for id in mem.refs[l]:
+                            owner := i64(mem.fn.cells[id].owner)
+                            if owner != holder and mem.ticked[id] == mem.tick and cell_value(id).live[l]:
+                                t := mem.fn.slots[owner - SLOTS] if owner >= SLOTS else 0
+                                copied = copied or owner < SLOTS or mem.fn.variables[t] and used_later(t)
+                    if copied: # what it took is still in a list
+                        mem.binds[x] = binding(obj_of(g, x).parent)
+                        mem.bound[x] = true
+                    binding(x)
+                    inside = inside or binding(obj_of(g, x).parent).live
+                took: Set
+                for f in mem.fn.focus and mem.marks.live:
+                    if mem.fn.keys[f] >> 24 == (TAKEN or u64(i)):
+                        took[f] = true
+                        inside = inside or kin(mem.fn.objs[f].parent)
+                for f in took: # what pointed to a block of the list may point to the one it took
+                    for h in family(mem.fn.objs[f].parent) - took:
+                        for k in 0..mem.refs[h].len:
+                            id := mem.refs[h][k]
+                            c := mem.fn.cells[id]
+                            if mem.ticked[id] != mem.tick or not cell_value(id).live[h] or cell_value(id).live[f] or c.owner < SLOTS and inside[i64(c.owner)]:
+                                continue
+                            if many(c):
+                                mem.fn.objs[f].shared = true
+                            else:
+                                rewrite(i64(id), beside(cell_value(id), h, f))
+                                append(mem.refs[f], id)
+                        for t in mem.active:
+                            mem.temps[t] = beside(mem.temps[t], h, f)
+                        for t in mem.fn.crossing:
+                            mem.temps[t] = beside(mem.temps[t], h, f)
+                            mem.interned[t] = 0
                 again := false # the lock was taken already, so its with lets go of nothing
                 if o.code == Locks:
                     k := lock_of(target_of(mem.args[o.first]), false)
@@ -1568,6 +1641,11 @@ func visit(block: i64):
                                         said += " through another argument"
                                     warn(view(said), o.pos, "", 0, mem.fns[g].strict)
                                     break
+                holes: Set # what it freed and is still in a place
+                for v in sum.aims:
+                    holes = holes or v.dead
+                    if v.holes:
+                        holes = holes or v.live
                 for x in relevant and outer:
                     b := mem.binds[x]
                     ob := obj_of(g, x)
@@ -1579,7 +1657,8 @@ func visit(block: i64):
                         if ob.pool:
                             killed = killed or b.live and mem.fn.arenas
                         for h in killed:
-                            condemn(h, marks.sure[x] and b.must[h], marks.freed[x])
+                            condemn(h, marks.sure[x] and b.must[h], marks.freed[x] and (ob.stride == 0 or holes[x]))
+                            mem.marks.freed[h] = mem.marks.freed[h] or marks.freed[x] # what left its list before that makes no hole in it
                             mem.fn.objs[h].element = mem.fn.objs[h].element or marks.freed[x] and b.element
                             mem.fn.objs[h].part = mem.fn.objs[h].part or marks.freed[x] and not inner and (b.part or ob.part) # a function that calls itself on the rest of a list walks it
                         if marks.made[x] and not marks.freed[x] and ob.depth > 0 and not empty(killed):
@@ -1587,9 +1666,6 @@ func visit(block: i64):
                         for h in passed:
                             mem.fn.objs[h].pool = mem.fn.objs[h].pool or ob.pool
                             mem.fn.objs[h].loose = mem.fn.objs[h].loose or ob.loose
-                    if ob.taken:
-                        for h in objects(b.live) and (mem.fn.heaps or mem.fn.outer):
-                            mem.fn.objs[h].taken = true
                     if marks.gone[x]:
                         vanish(freeable(b.must))
                     if marks.used[x]:
@@ -1606,6 +1682,11 @@ func visit(block: i64):
                     for x in relevant and outer and mem.fns[g].far:
                         vanish(freeable(binding(x).live))
                 sweep()
+                for x in relevant and heaps and mem.bound:
+                    was := i64(mem.fns[g].swaps[x]) - 1 if x < mem.fns[g].swaps.len else NONE
+                    if was >= 0 and marks.sure[was] and single(mem.binds[x].live): # a new block, not the one it freed grown
+                        for h in mem.binds[x].live and mem.binds[x].must - mem.fn.many:
+                            wipe(h)
                 if o.blob:
                     wipe(SLOTS + i64(o.slot))
                 mem.writes.len = 0
@@ -1640,12 +1721,9 @@ func visit(block: i64):
                                         warn(view(text), o.pos, "", 0, mem.fns[g].strict)
                             w = d.next
                     if x == RETURNED and o.blob:
-                        v := translate(sum.aims[k])
-                        if mem.fns[g].takes:
-                            v = taken(v)
-                        append(mem.writes, Write{v, cell_at(SLOTS + i64(o.slot), c.off, c.stride, c.count, c.member), true})
+                        append(mem.writes, Write{translate(sum.aims[k]), cell_at(SLOTS + i64(o.slot), c.off, c.stride, c.count, c.member), true})
                     ob := obj_of(g, x)
-                    if x != RETURNED and not (ob.kind == Entry and ob.depth == 0 and ob.root > 0 and mem.fns[g].copies[ob.root - 1]):
+                    if x != RETURNED and not by_value(g, ob):
                         t := binding(x)
                         v := translate(sum.aims[k])
                         p := plus(t, c.off, c.stride, c.count)
@@ -1686,7 +1764,7 @@ func visit(block: i64):
                 if o.to != 0 and o.blob:
                     define(o.to, Target{slot = o.slot + 1})
                 elif o.to != 0:
-                    define(o.to, taken(translate(mem.fns[g].ret)) if mem.fns[g].takes else translate(mem.fns[g].ret))
+                    define(o.to, translate(mem.fns[g].ret))
                 if o.code == Emptied: # the elements are not in the list any more
                     data := fetch(target_of(mem.args[o.first]))
                     d := sole(data)
@@ -1751,7 +1829,7 @@ func visit(block: i64):
             mem.marks.made = mem.marks.made or blocks and (mem.fn.outer or mem.fn.focus)
             sweep()
             out := Target{live = objects(first.live), must = first.must, killer = o.pos if o.code == Grow else 0}
-            reborn(first, blocks, ptr(out), arena, (u64(i) << 24) or SITE, Obj{kind = Heap, pos = o.pos, from = "realloc"})
+            reborn(first, blocks, ptr(out), arena, (u64(i) << 24) or SITE, Obj{kind = Heap, born = i64(i), pos = o.pos, from = "realloc"})
             if empty(out.live):
                 out.live = bit(NOWHERE)
             define(o.to, out)
@@ -1919,7 +1997,7 @@ func visit(block: i64):
             visited(walk)
             element := target_of(o.a)
             if o.to != 0: # the element in place
-                inside := rounded(walk, element, o.shape, mem.fn.names[o.a.temp])
+                inside := rounded(walk, element, o.shape, o.owners, mem.fn.names[o.a.temp])
                 define(o.to, Target{live = bit(inside), must = bit(inside), dead = element.dead, killer = element.killer})
             elif o.a.temp != 0: # a copy of the element
                 for k in 0..i64(o.size) / 8:
@@ -1931,7 +2009,7 @@ func visit(block: i64):
                 for r in focus:
                     x := mem.fn.objs[r]
                     if (mem.fn.keys[r] and 0xff) == ROUND and mem.fn.keys[r] >> 24 == walk and x.parent != NONE:
-                        rounded(walk, placed(x), x.shape, x.name)
+                        rounded(walk, placed(x), x.shape, x.owners, x.name)
         case Narrowed: # the walk's element in place holds this member now
             r := sole(target_of(o.a))
             if r != NONE and r < SLOTS and (mem.fn.keys[r] and 0xff) == ROUND:
@@ -1947,21 +2025,41 @@ func visit(block: i64):
             walk := u64(o.b.n)
             visited(walk)
             focus := mem.fn.focus
+            lists: Set # that it walked whole, when it has no break
+            rounds: Set # the elements it visited
             for r in focus: # the lists and arrays whose elements it changed in place, and those that hold these
-                if (mem.fn.keys[r] and 0xff) == ROUND and mem.fn.keys[r] >> 24 == walk:
+                kind := mem.fn.keys[r] and 0xff
+                if kind == VISITED and mem.fn.keys[r] >> 24 == walk:
+                    rounds[r] = true
+                if kind == ROUND and mem.fn.keys[r] >> 24 == walk:
+                    if not mem.fn.objs[r].part and empty(placed(mem.fn.objs[r]).live and mem.fn.many):
+                        lists = lists or placed(mem.fn.objs[r]).live
                     p := mem.fn.objs[r].parent
                     while p != NONE:
                         append(mem.walking, p)
                         if p >= SLOTS or (mem.fn.keys[p] and 0xff) != ROUND:
                             break
                         p = mem.fn.objs[p].parent
-            for v in focus:
-                key := mem.fn.keys[v]
-                if (key and 0xff) == VISITED and key >> 24 == walk and (mem.marks.live[v] or mem.marks.killed[v]):
+            held: Set # what those lists hold at its end
+            for l in lists:
+                k := mem.fn.heads[l]
+                while k != 0:
+                    if mem.ticked[k - 1] == mem.tick:
+                        held = held or cell_value(k - 1).live or cell_value(k - 1).dead
+                    k = mem.fn.cells[k - 1].next
+            for v in rounds:
+                if mem.marks.live[v] or mem.marks.killed[v]:
                     h := mem.fn.objs[v].parent
                     freed := mem.marks.freed[v]
                     born := mem.fn.objs[h].born > i64(o.from) and mem.fn.objs[h].born < i64(i) # in the walk, so maybe after the elements it visits
-                    all := o.size != 0 and freed and not mem.marks.live[v] and not born # a walk without break freed the element of every round on every path
+                    every := o.size != 0 and not born # element of the line was visited, by a walk without break
+                    if every and not held[v] and not (freed and empty(held and rounds)): # other blocks took the place of all of them
+                        for b in kin(h):
+                            for id in mem.refs[b]:
+                                owner := i64(mem.fn.cells[id].owner)
+                                if mem.ticked[id] == mem.tick and owner < SLOTS and lists[owner]:
+                                    rewrite(i64(id), rename(cell_value(id), b, Set{}, true, false))
+                    all := every and freed and not mem.marks.live[v] # in every round, on every path
                     if mem.marks.killed[v] and not all: # some may be freed or moved, and which the lists do not say, so a view from before the walk may point to them
                         for k in kin(h):
                             condemn(k, false, false)
@@ -1997,7 +2095,7 @@ func visit(block: i64):
             n = mem.fn.objs.len
             while n > 0 and mem.fn.walks: # and only then what they hold to the blocks it stands for
                 n -= 1
-                if focus[n] and (mem.fn.keys[n] and 0xff) != ROUND and (mem.marks.live[n] or mem.marks.killed[n]):
+                if focus[n] and (mem.fn.keys[n] and 0xff) != ROUND and (mem.marks.live[n] or mem.marks.killed[n]) and not (apart(n) and mem.fn.outer[mem.fn.objs[n].parent] and not mem.marks.killed[n]): # what it took from a list of its callers is apart for them too
                     back(n)
             given := target_of(o.a)
             wipe(RETURNED)
@@ -2006,6 +2104,13 @@ func visit(block: i64):
                 access(given, false, o.size)
                 transfer(Target{live = bit(RETURNED), must = bit(RETURNED)}, given, i64(o.size), o.shape)
                 given = number(0)
+            if mem.fn.takes:
+                given = focused(given, TAKEN or u64(i), 0)
+                k := mem.fn.heads[RETURNED]
+                while k != 0:
+                    if mem.ticked[k - 1] == mem.tick and marked(o.owners, i64(mem.fn.cells[k - 1].off) / 8):
+                        place(i64(k) - 1, focused(cell_value(k - 1), TAKEN or u64(i), 0))
+                    k = mem.fn.cells[k - 1].next
             if mem.final:
                 unseen := mem.fn.heaps - mem.marks.live - reach(given, ByAny)
                 mem.marks.freed = mem.marks.freed - unseen
@@ -2270,7 +2375,7 @@ func rebound(g: i64, t: Touch, locks: Set):
     if t.owner >= SLOTS: # its stack
         return
     ob := obj_of(g, i64(t.owner))
-    if ob.kind == Entry and ob.depth == 0 and ob.root > 0 and mem.fns[g].copies[ob.root - 1]: # its own copy of an argument
+    if by_value(g, ob): # its own copy of an argument
         return
     at := plus(binding(i64(t.owner)), t.off, t.stride, t.count)
     out := t
@@ -2441,8 +2546,10 @@ func missing(st: State, c: Cell) -> Target:
     return initial(i64(c.owner), c.off, c.stride, c.count, c.member)
 
 func blend(x: u32, y: u32, la: Set, lb: Set, dying: Set) -> u32:
-    if x == y and empty(mem.pool[x].live and dying):
-        return x
+    if x == y:
+        gone := mem.pool[x].live and dying
+        if empty(gone) or empty(gone - mem.pool[x].must):
+            return x
     return intern(unite(mem.pool[x], mem.pool[y], la, lb))
 
 func pack(s: Summary) -> State:
@@ -2582,6 +2689,8 @@ func unite(a: Target, b: Target, la: Set, lb: Set) -> Target:
     out.must = (a.must or not la) and (b.must or not lb) and out.live
     out.element = a.element and (b.element or not followable(b)) or b.element and not followable(a)
     out.part = a.part or b.part
+    out.holes = a.holes or b.holes
+    out.bare = a.bare or b.bare
     if a.writer != b.writer:
         out.writer = 0
     out.killer = max(a.killer, b.killer)
@@ -2643,6 +2752,7 @@ func fetch(a: Target) -> Target:
     if not exact:
         out.element = true
     out.part = out.part or a.part
+    out.holes = out.holes and a.off == ANY
     return out
 
 func gather(out: Target, owner: i64, off: i32, stride: i32, count: u32, member: u32, live: Set) -> Target:
@@ -2672,10 +2782,8 @@ func gather(out: Target, owner: i64, off: i32, stride: i32, count: u32, member: 
                 fits = c.off != ANY and (c.stride == 0 or c.stride == stride)
             if fits:
                 held := current(i64(h) - 1)
-                if c.stride != 0 and stride == 0 and off != ANY:
-                    for b in held.live and mem.marks.freed: # freed at an index it doesn't know, it may be this one
-                        if mem.fn.objs[b].element and not mem.fn.objs[b].taken:
-                            held.dead[b] = true
+                if held.holes and c.stride != 0 and stride == 0 and off != ANY: # what was freed may be this one
+                    held.dead = held.dead or held.live and mem.marks.freed
                 out = unite(out, held, live, live)
         h = c.next
     if view != 0:
@@ -2732,7 +2840,25 @@ func settle(id: i64, given: Target, exact: bool):
     elif plain(v):
         v = number(0)
         v.writer = given.writer
+        v.bare = c.owner < SLOTS and c.off != ANY and (mem.fn.heaps or mem.fn.focus)[i64(c.owner)]
     if exact and c.off != ANY and c.stride == 0:
+        if mem.fn.walks and c.owner < SLOTS and c.member == 0 and marked(mem.fn.objs[c.owner].owners, i64(c.off) / 8):
+            old := current(id)
+            for f in old.live and old.must and mem.fn.focus and mem.marks.live - mem.marks.killed - v.live if not old.bare else Set{}:
+                x := mem.fn.objs[f]
+                lost := not apart(f)
+                for h in kin(x.parent) or bit(f):
+                    for k in mem.refs[h]:
+                        owner := i64(mem.fn.cells[k].owner)
+                        if i64(k) != id and mem.ticked[k] == mem.tick and cell_value(k).live[h] and (h == f or owner >= SLOTS or not placed(mem.fn.objs[c.owner]).live[owner]):
+                            lost = lost and owner >= SLOTS and not used_later(mem.fn.slots[owner - SLOTS])
+                    for t in mem.active:
+                        lost = lost and not (mem.temps[t].live[h] and mem.fn.last[t] > mem.here)
+                    for t in mem.fn.crossing:
+                        lost = lost and not mem.temps[t].live[h]
+                if lost: # it left the list, like what a pop takes
+                    visited(TAKEN or u64(mem.here))
+                    absorb(f, bit(object(((TAKEN or u64(mem.here)) << 24) or (u64(x.parent) << 8) or FOCUS, x)), true)
         held := mem.index[(child(i64(c.owner), c.off, 0) xor FIELD) or PLACE]
         if held is u32 and mem.marks.live[i64(held)] and not v.live[i64(held)]: # the block named after this place leaves it, and the name is for the next one
             age(i64(held))
@@ -2744,7 +2870,7 @@ func settle(id: i64, given: Target, exact: bool):
         w.must = Set{}
         if many(c):
             w.must = (old.must or v.must) and w.live
-            for h in objects(v.must and old.live) and mem.fn.heaps - mem.fn.many: # one block put in the elements again
+            for h in objects(v.must and old.live) and (mem.fn.heaps or mem.fn.focus) - mem.fn.many: # one block put in the elements again
                 mem.fn.objs[h].twice = true
             if v.element or mem.fn.walks:
                 for h in objects(v.live):
@@ -2758,6 +2884,9 @@ func settle(id: i64, given: Target, exact: bool):
             if d.member != 0 and d.off == c.off and d.stride == c.stride and d.count == c.count:
                 drop(i64(h) - 1)
             h = d.next
+
+func used_later(t: u32) -> bool:
+    return mem.fn.cross[t] or mem.fn.last[t] > mem.here
 
 func many(c: Cell) -> bool:
     return c.off == ANY or c.stride != 0 or c.owner < SLOTS and mem.fn.many[i64(c.owner)]
@@ -2784,7 +2913,7 @@ func through(word: Target, member: u32) -> Target:
 
 func place(id: i64, v: Target):
     c := mem.fn.cells[id]
-    if plain(v) and v.off == 0 and v.stride == 0 and v.writer == 0 and (c.owner >= SLOTS or not mem.fn.outer[i64(c.owner)]):
+    if plain(v) and not v.bare and v.off == 0 and v.stride == 0 and v.writer == 0 and (c.owner >= SLOTS or not (mem.fn.outer or mem.fn.focus)[i64(c.owner)]):
         drop(id)
         return
     if v.slot != 0 and v.slot != ALL:
@@ -2933,6 +3062,11 @@ func age(r: i64):
     x.many = true
     t := object(mem.fn.keys[r] or AGED, x)
     if t != r:
+        for f in mem.fn.focus and (mem.marks.live or mem.marks.killed):
+            if apart(f) and mem.fn.objs[f].parent == r: # it left before the next one is made, so it is one of the older ones
+                old := mem.fn.objs[f]
+                old.parent = t
+                absorb(f, bit(object(old.key xor (u64(r) << 8) xor (u64(t) << 8), old)), false)
         absorb(r, bit(t), false)
         for k in 0..mem.footprints.len: # what the threads touched of it is of the older blocks now
             if mem.footprints[k].touch.owner == u32(r):
@@ -2951,6 +3085,8 @@ func revive(r: i64):
 func absorb(r: i64, into: Set, within: bool):
     mem.ages += 1
     lone := single(into) and empty(into and mem.fn.many) # one block, which a pointer can be sure of
+    for t in into and mem.marks.live: # but not when a block apart joins the others of its line
+        lone = lone and (not apart(r) or apart(t))
     sides := bit(r)
     if not within: # within, what points only to into is still as sure
         sides = sides or into
@@ -2988,7 +3124,7 @@ func absorb(r: i64, into: Set, within: bool):
         if mem.ticked[id] == mem.tick:
             v := cell_value(u32(id))
             drop(id)
-            for t in into:
+            for t in into if mem.marks.live[r] else Set{}: # a freed block holds nothing
                 at := cell_at(t, c.off, c.stride, c.count, c.member)
                 old := current(at)
                 w := unite(old, v, live, live)
@@ -2996,8 +3132,9 @@ func absorb(r: i64, into: Set, within: bool):
                 place(at, w)
         h = c.next
     for t in into:
-        mem.fn.objs[t].element = mem.fn.objs[t].element or mem.fn.objs[r].element
+        mem.fn.objs[t].element = mem.fn.objs[t].element or mem.fn.objs[r].element or apart(r)
         mem.fn.objs[t].twice = mem.fn.objs[t].twice or mem.fn.objs[r].twice
+        mem.fn.objs[t].shared = mem.fn.objs[t].shared or mem.fn.objs[r].shared
         mem.fn.objs[t].part = mem.fn.objs[t].part or mem.fn.objs[r].part
         mem.fn.objs[t].loose = mem.fn.objs[t].loose or mem.fn.objs[r].loose
     m := mem.marks
@@ -3007,6 +3144,13 @@ func absorb(r: i64, into: Set, within: bool):
 # the elements of the last round of a walk join the ones it visited
 func visited(walk: u64):
     focus := mem.fn.focus
+    n := mem.fn.objs.len
+    while n > 0 and mem.fn.walks: # what left the lists of an element, or left with one, the inner blocks first
+        n -= 1
+        if focus[n] and apart(n) and (mem.marks.live[n] or mem.marks.killed[n]):
+            p := mem.fn.objs[n].parent
+            if focus[p] and mem.fn.keys[p] >> 24 == walk or mem.fn.keys[n] >> 24 == walk and mem.fn.objs[n].depth > 0:
+                back(n)
     for f in focus:
         key := mem.fn.keys[f]
         if (key and 0xff) == FOCUS and key >> 24 == walk and (mem.marks.live[f] or mem.marks.killed[f]):
@@ -3026,10 +3170,20 @@ func home(r: i64):
         c := mem.fn.cells[k - 1]
         if mem.ticked[k - 1] == mem.tick and c.member == 0:
             back := cell_value(k - 1)
+            for f in (back.live or back.dead) and mem.fn.focus:
+                if apart(f) and not empty((back.live or back.dead) and family(mem.fn.objs[f].parent)): # a pop may have taken this element, and then the list doesn't hold it
+                    back.live[f] = false
+                    back.dead[f] = false
             at := plus(element, c.off, 0, 0)
             back.must = back.must - mem.fn.focus - fetch(at).live # what it held is in an element already, not one more time
             back.dead = back.dead - (mem.fn.focus - mem.marks.freed) # freed through another element, like one that pop took: this one stays
             stash(at, back)
+            for h in back.live and mem.marks.live and mem.fn.heaps:
+                if mem.fn.objs[h].born > mem.here and newest(h) == h: # made in this round, so no later one has it
+                    x := mem.fn.objs[h]
+                    x.many = true
+                    object(x.key or AGED, x) # and the line gets back the ones of every round
+                    absorb(h, bit(visits(mem.fn.keys[r] >> 24, h)), false)
         drop(i64(k) - 1)
         k = c.next
     for id in mem.refs[r]: # a variable that points to the element in place now points to where it is
@@ -3055,11 +3209,24 @@ func homed(v: Target, r: i64) -> Target:
 
 # the element r of a walk goes back to the blocks of its line, which stay freed when they were, before the walk or in it
 func back(r: i64):
-    blocks := kin(mem.fn.objs[r].parent)
-    gone := empty(blocks and mem.marks.live)
+    line := mem.fn.objs[r].parent
+    blocks := kin(line)
+    gone := empty(blocks and alive(mem.marks))
+    left := apart(r) and mem.marks.live[r] and not mem.marks.freed[r] and not mem.fn.objs[r].shared and mem.fn.heaps[line] and (gone or not mem.fn.objs[r].element) # it left its list, and nothing freed it or put it in another
+    if left and gone:
+        blocks = bit(line)
+    lost := apart(r) and mem.fn.objs[r].depth > 0 and not mem.marks.live[r] and not empty(blocks and mem.marks.live)
+    for h in blocks:
+        for id in mem.refs[h]:
+            lost = lost and not (mem.ticked[id] == mem.tick and cell_value(id).live[h])
+    if lost: # nothing holds the others of its line, and what freed it doesn't hide that
+        vanish(bit(r))
+        return
     absorb(r, blocks, true)
-    if gone:
-        mem.marks.live = mem.marks.live - blocks
+    if left:
+        revive(line)
+    elif gone:
+        vanish(blocks)
 
 # what stands for the blocks of the line of line that a walk visited
 func visits(walk: u64, line: i64) -> i64:
@@ -3076,7 +3243,7 @@ func placed(x: Obj) -> Target:
     return plus(at, x.off, x.stride, x.count)
 
 # the block that stands for the element in place at element in this round of a walk, which goes back there after it: what it holds starts as the element's own
-func rounded(walk: u64, element: Target, shape: u32, name: &strview) -> i64:
+func rounded(walk: u64, element: Target, shape: u32, owners: u32, name: &strview) -> i64:
     parent := NONE
     if element.slot != 0 and element.slot != ALL:
         parent = SLOTS + i64(element.slot) - 1
@@ -3091,6 +3258,8 @@ func rounded(walk: u64, element: Target, shape: u32, name: &strview) -> i64:
     x.stride = element.stride
     x.count = element.count
     x.shape = shape
+    x.owners = owners
+    x.part = element.part
     mem.fn.objs[r] = x
     for k in 0..64 * mem.layouts[shape].len:
         if marked(shape, k):
@@ -3117,6 +3286,8 @@ func focused(v: Target, walk: u64, depth: u32) -> Target:
         return v
     out := v
     out.element = false
+    out.holes = false
+    took := (walk and TAKEN) != 0
     for h in freeable(objects(v.live or v.dead)):
         if mem.fn.objs[h].twice:
             continue
@@ -3126,8 +3297,10 @@ func focused(v: Target, walk: u64, depth: u32) -> Target:
             out.must[h] = false
             continue
         line := newest(h) # it and the older blocks of its line stand for the one block of the element, whichever it is
+        if took and not (v.live or v.dead)[line]: # made since, so the list doesn't hold it
+            line = h
         x := mem.fn.objs[line]
-        if depth == 0 and (mem.fn.keys[line] and 0xff) == SITE and single(kin(line)) and not mem.fn.many[line]: # one block, which a list or a map on the heap may not hold, and then the walk doesn't visit it
+        if depth == 0 and not took and (mem.fn.keys[line] and 0xff) == SITE and single(kin(line)) and not mem.fn.many[line]: # one block, which a list or a map on the heap may not hold, and then the walk doesn't visit it
             for id in mem.refs[line]:
                 held := mem.fn.cells[id]
                 if mem.ticked[id] == mem.tick and held.owner < SLOTS and mem.fn.heaps[i64(held.owner)] and many(held) and cell_value(id).live[line] and not cell_value(id).must[line]:
@@ -3210,7 +3383,7 @@ func sweep():
         o := mem.ops[mem.here]
         for f in focus: # a block that the element of a round stands for, or the list it is in, goes and takes it along, but at the end of its walk it keeps what its round did
             p := mem.fn.objs[f].parent
-            if p >= 0 and p < SLOTS and not empty(kin(p) and mem.condemned) and not (o.code == Walked and mem.fn.keys[f] >> 24 == u64(o.b.n)):
+            if p >= 0 and p < SLOTS and not empty(kin(p) and mem.condemned) and not (o.code == Walked and mem.fn.keys[f] >> 24 == u64(o.b.n)) and (not apart(f) or mem.fn.objs[f].shared):
                 mem.condemned[f] = true
     condemned := mem.condemned
     for o in condemned and mem.fn.outer:
@@ -3243,8 +3416,10 @@ func sweep():
                 here := at.live[owner] if owner < SLOTS else at.slot != 0 and at.slot != ALL and owner == SLOTS + i64(at.slot) - 1
                 if here and c.off != ANY and c.stride == 0 and (at.off == ANY or at.stride == 0 and at.off == c.off or at.stride != 0 and c.off >= at.off and (c.off - at.off) % at.stride == 0):
                     hit = hit - (m.blocks - strong - mem.released)
-            if mem.ticked[id] == mem.tick and not empty(cell_value(id).live and hit):
-                rewrite(i64(id), kill(cell_value(id), hit, strong))
+            if mem.ticked[id] == mem.tick and not empty(cell_value(id).live and condemned):
+                v := kill(cell_value(id), hit, strong)
+                v.holes = v.holes or many(c) and not empty(v.live and mem.released and loose)
+                rewrite(i64(id), v)
         mem.swept[o] = (u64(mem.tick) << 32) or u64(mem.refs[o].len)
     kept := 0
     for t in mem.active:
@@ -3260,7 +3435,7 @@ func sweep():
     mem.strong = Set{}
     mem.released = Set{}
     mem.regrown.len = 0
-    for o in strong and mem.fn.heaps and mem.marks.gone - mem.marks.live: # what a block freed for sure held is gone, and the next block of its line starts empty
+    for o in strong and (mem.fn.heaps or mem.fn.focus) and mem.marks.gone - mem.marks.live: # what a block freed for sure held is gone, and the next block of its line starts empty
         wipe(o)
 
 func vanish(gone: Set):
@@ -3546,6 +3721,10 @@ func obj_of(g: i64, x: i64) -> Obj:
         return mem.fn.objs[x]
     return mem.fns[g].objs[x]
 
+# ob is the copy that g has of an argument
+func by_value(g: i64, ob: Obj) -> bool:
+    return ob.kind == Entry and ob.depth == 0 and ob.root > 0 and mem.fns[g].copies[ob.root - 1]
+
 func binding(x: i64) -> Target:
     if mem.bound[x]:
         return mem.binds[x]
@@ -3579,6 +3758,23 @@ func binding(x: i64) -> Target:
         out = number(0)
         if ob.root <= o.count:
             out = target_of(mem.args[i64(o.first) + ob.root - 1])
+    elif ob.kind == Focus and mem.fns[g].relevant[x]: # what it took out of a list, a block apart from the others of its line
+        for f in binding(ob.parent).live and mem.fn.focus:
+            if apart(f) and mem.fn.objs[f].depth == 0: # it is in a list again, and this may take it
+                mem.fn.objs[f].shared = true
+                visited(mem.fn.keys[f] >> 24)
+        out = binding(ob.parent)
+        gone := out.dead - out.live
+        out.dead = out.dead and out.live
+        for h in binding(ob.parent).live:
+            if newest(h) == h and mem.fn.objs[h].born == i64(mem.call): # it made this one after
+                out.live[h] = false
+            elif mem.fn.focus[h] and (mem.fn.keys[h] and 0xff) == VISITED: # not the one of an earlier round any more
+                out.live[h] = false
+                out.live = out.live or kin(mem.fn.objs[h].parent)
+        out = focused(out, TAKEN or u64(mem.call), ob.depth)
+        out.dead = out.dead or gone
+        out.element = true
     elif ob.kind == Entry:
         home = plus(binding(ob.parent), ob.off, ob.stride, ob.count)
         if ob.member != 0:
@@ -3606,21 +3802,30 @@ func binding(x: i64) -> Target:
         key := (u64(mem.call) << 24) or (u64(x) << 8) or SITE
         if home.off != ANY and home.stride == 0 and sole(home) != NONE:
             key = (child(sole(home), home.off, 0) xor FIELD) or PLACE
-        h := reborn(out, objects(out.live), ptr(out), arena_of(ob), key, Obj{kind = Heap, pos = o.pos, from = mem.who, name = name})
+        h := reborn(out, objects(out.live), ptr(out), arena_of(ob), key, Obj{kind = Heap, born = NONE if o.ghost else i64(mem.call), pos = o.pos, from = mem.who, name = name})
         if h != NONE:
             mem.fn.objs[h].strict = mem.fn.objs[h].strict or mem.fns[g].strict
         out.live = objects(out.live)
         mem.binds[x] = out
     return out
 
-# what pop or remove gives back: the block, no longer the element of a walk that visited it
-func taken(v: Target) -> Target:
-    for f in v.live and mem.fn.focus:
-        if mem.fn.objs[f].parent != NONE and (mem.fn.keys[f] and 0xff) == VISITED:
-            v.live[f] = false
-            v.live = v.live or kin(mem.fn.objs[f].parent)
-    for h in objects(v.live) and (mem.fn.heaps or mem.fn.outer):
-        mem.fn.objs[h].taken = true
+# the blocks of the line of h, and the elements of walks that stand for one of them
+func family(h: i64) -> Set:
+    out := kin(h)
+    for f in mem.fn.focus:
+        if mem.fn.objs[f].parent == h and (not apart(f) or mem.fn.objs[f].shared) and (mem.fn.keys[f] and 0xff) != ROUND:
+            out[f] = true
+    return out
+
+# f is a block that left its list, taken by a pop or remove or replaced by another, not the element of a round
+func apart(f: i64) -> bool:
+    return ((mem.fn.keys[f] >> 24) and TAKEN) != 0
+
+# v, that when it points to h may point to f, which was one of the blocks of h
+func beside(v: Target, h: i64, f: i64) -> Target:
+    if v.live[h]:
+        v.live[f] = true
+        v.must[f] = v.must[h]
     return v
 
 func translate(v: Target) -> Target:
@@ -3648,6 +3853,7 @@ func translate(v: Target) -> Target:
     elif v.live[NOWHERE]:
         out.live = out.live or bit(NOWHERE)
     out.writer = v.writer
+    out.holes = v.holes
     return out
 
 # a pointer into the stack that this function returns, or gives to a thread that may outlive it
@@ -3658,7 +3864,7 @@ func escape(v: Target, pos: i64, returned: bool):
     copy := false # the copy of an argument that the function takes by value, on its stack too
     for h in v.live:
         o := mem.fn.objs[h]
-        if o.kind == Entry and o.depth == 0 and o.root > 0 and mem.fn.copies[o.root - 1]:
+        if by_value(mem.f, o):
             copy = true
             name = mem.fn.names[mem.fn.params[o.root - 1]]
     if v.slot == 0 and not copy:
@@ -3740,7 +3946,7 @@ func warn(text: &strview, at: i64, note: &strview, also: i64, strict: bool):
     append(mem.fn.found, Warning{text, at, note, also, strict})
 
 func alive(m: Marks) -> Set:
-    return m.live or not (mem.fn.heaps or m.gone)
+    return m.live or not (mem.fn.heaps or mem.fn.focus or m.gone)
 
 func objects(x: Set) -> Set:
     x[NOWHERE] = false

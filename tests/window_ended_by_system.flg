@@ -1,0 +1,38 @@
+use cocoa
+use objc
+use os
+use win32
+use window
+
+func main() where @linux():
+    pass
+
+# what Windows sends when it shuts down
+func end(w: Window) where @windows():
+    _ = PostMessageW(native(w).hwnd, WM_ENDSESSION, TRUE, 0)
+
+# what macOS calls when it shuts down, and Quit in the Dock
+func end(w: Window) where @macos():
+    terminate(sharedApplication(NSApplication), 0 as id)
+
+func next(w: Window, wanted: Event) -> bool where not @linux():
+    until := clock() + 2.0
+    while clock() < until:
+        e := wait_for(w, 0.05)
+        if wanted is Closed and e is Closed or wanted is Woken and e is Woken:
+            return true
+    return false
+
+func main() where not @linux():
+    w := open_window("Flag test", 320, 240)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    while poll(w) != null:
+        pass
+    end(w)
+    if not next(w, Closed):
+        print("the system ends the program without telling it")
+    wake(w) # the program goes on, to ask or to save
+    if not next(w, Woken):
+        print("the window gives no events after that")

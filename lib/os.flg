@@ -78,9 +78,6 @@ priv extern "c":
     func GetSystemTimePreciseAsFileTime(into: *u64)
     func sysconf(name: i32) -> i64
     func GetActiveProcessorCount(group: u16) -> u32
-    func QueryPerformanceCounter(into: *i64) -> i32
-    func QueryPerformanceFrequency(into: *i64) -> i32
-    func Sleep(milliseconds: u32)
 
 priv extern "c" where not @windows():
     func dlsym(handle: *byte, name: cstr) -> *byte
@@ -614,11 +611,7 @@ func clock() -> f64 where @macos():
     return seconds(c)
 
 func clock() -> f64 where @windows():
-    ticks := 0
-    rate := 1
-    QueryPerformanceCounter(ptr(ticks))
-    QueryPerformanceFrequency(ptr(rate))
-    return f64(ticks) / f64(rate)
+    return windows_clock()
 
 func date() -> Date where not @windows():
     moment := time(0 as *i64)
@@ -647,13 +640,8 @@ func sleep(seconds: f64) where not @windows():
 
 func sleep(seconds: f64) where @windows():
     flush_all_files()
-    left := seconds
-    while left > 0.0:
-        part := left
-        if part > 1000000.0:
-            part = 1000000.0 # Sleep counts milliseconds in 32 bits
-        Sleep(u32(part * 1000.0 + 0.999)) # whole milliseconds, rounded up so a short sleep still waits
-        left -= part
+    if seconds > 0.0:
+        windows_sleep(seconds)
 
 extern "dl" where @linux():
 

@@ -768,7 +768,7 @@ func select_address(r: Ref) -> Ref:
     if ref_kind(r) != RefTemp:
         return r
     a: Addressing
-    if not match_address(ptr(a), r):
+    if not match_address(ptr(a), r) or a.offset.bits != a.offset.bits << 32 >> 32:
         return r
     if a.base != EMPTY and a.offset.type == Addressed:
         # the as of apple takes no $foo(%r0, %r1, M), it is rewritten when it can be
@@ -824,12 +824,9 @@ func amd64_select_instr(i: Instr):
             r1 = RAX
         emit(Ocopy, k, i.to, r0, EMPTY)
         emit(Ocopy, k, EMPTY, r1, EMPTY)
-        if ref_kind(i.arg[1]) == RefConstant: # immediates not allowed for divisions in x86
+        r0 = i.arg[1]
+        if ref_kind(r0) == RefConstant or slot_of(r0) != -1: # x86 divides only by a register
             r0 = new_temp(k)
-        else:
-            r0 = i.arg[1]
-        if fn.temps[r0].slot != -1:
-            panic("stack slot used as divisor of " + OPERATIONS[i.op].name + " in " + fn.name)
         if i.op == Odiv or i.op == Orem:
             emit(Oamd64idiv, k, EMPTY, r0, EMPTY)
             emit(Osign, k, RDX, RAX, EMPTY)
@@ -838,20 +835,20 @@ func amd64_select_instr(i: Instr):
             emit(Ocopy, k, RDX, ZERO, EMPTY)
         emit(Ocopy, k, RAX, i.arg[0], EMPTY)
         fix_out(fn.out.len - 1, 0, k)
-        if ref_kind(i.arg[1]) == RefConstant:
+        if r0 != i.arg[1]:
             emit(Ocopy, k, r0, i.arg[1], EMPTY)
+            fix_out(fn.out.len - 1, 0, k)
     case Osar, Oshr, Oshl:
         r0 := i.arg[1]
-        if ref_kind(r0) == RefConstant:
+        if ref_kind(r0) == RefConstant and fn.constants[ref_value(r0)].type != Addressed:
             emit_fixed(i)
             return
-        if fn.temps[r0].slot != -1:
-            panic("stack slot used as shift count of " + OPERATIONS[i.op].name + " in " + fn.name)
         i.arg[1] = RCX
         emit(Ocopy, Int32, EMPTY, RCX, EMPTY)
         emit(i)
         i1 := fn.out.len - 1
         emit(Ocopy, Int32, RCX, r0, EMPTY)
+        fix_out(fn.out.len - 1, 0, Int32)
         fix_out(i1, 0, arg_class(i, 0))
     case Ocpuid: # like the divisions, the copies after it keep rax and rcx out of other hands
         emit(Ocopy, Int32, EMPTY, RAX, EMPTY)

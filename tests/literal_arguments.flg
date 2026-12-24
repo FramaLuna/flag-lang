@@ -1,0 +1,134 @@
+type Point:
+    x: f32
+    y: f32
+
+type Line:
+    from: Point
+    to: Point
+
+type enum Flag = Hidden|Local|Shared
+type error Lost
+
+operator +(a: Point, b: Point) -> Point:
+    return {a.x + b.x, a.y + b.y}
+
+operator ==(a: Point, b: Point) -> bool:
+    return a.x == b.x and a.y == b.y
+
+func same(a: array[i32, 2]):
+    print("array ", a)
+
+func view_of(a: &listview[i32]):
+    print("view ", a)
+
+func owned(a: &list[i32]):
+    print("list ", a)
+    free(a)
+
+func pointed(a: *array[u8, 3]):
+    print("pointer ", a.*)
+
+func lanes(a: simd[f32, 4]):
+    print("simd ", a)
+
+func table(a: fixmap[&strview, i32, 4]):
+    print("table ", a)
+
+func place(p: Point):
+    print("point ", p)
+
+func maybe(p: Point?):
+    print("maybe ", p)
+
+func moved(p: *Point):
+    p.x += 1
+    print("moved ", p.*)
+
+func either(s: &strview, p: Point):
+    print("text ", s, p)
+
+func either(l: &list[i64], p: Line):
+    print("list ", l, p)
+
+func apart(p: Point):
+    print("a point ", p)
+
+func apart(p: (i64, i64)):
+    print("a tuple ", p)
+
+func any(v: $T):
+    print("any ", v)
+
+func any(v: array[i32, 3]):
+    print("three ", v)
+
+func first(items: array[$T, 2], other: $T) -> $T:
+    print("other ", other)
+    return items[0]
+
+func last(other: $T, items: array[$T, 2]) -> $T:
+    print("other ", other)
+    return items[1]
+
+func count(flags: &list[Flag]) -> i64:
+    defer free(flags)
+    return flags.len
+
+func gives(ok: bool) -> &list[i32]|Lost:
+    if not ok:
+        return Lost
+    return heap([7, 8])
+
+func main():
+    same([30, 40])
+    view_of(ptr([30, 40]))
+    owned(heap([30, 40]))
+    pointed(ptr([1, 2, 255]))
+    lanes([1, 2, 3, 4])
+    table({"a": 1, "b": 2})
+    place({1, 2})
+    place({y = 1, x = 2})
+    maybe({3, 4})
+    moved({5, 6})
+    either(heap([]), {{1, 2}, {3, 4}})
+    either(tmp("a"), {5, 6})
+
+    apart({1, 2}) # as every overload does not ask for one type, the literal keeps its own
+    any([1, 2, 3])
+    print(first([1, 2], i32(3)), last(i32(3), [5_000_000_000, 6_000_000_000]))
+    print(last(1, [1.5, 2.5]))
+
+    points: &list[Point] = heap([{1, 2}])
+    append(points, {3, 4})
+    append(points, ptr([{5, 6}, {7, 8}]))
+    insert(points, 0, {0, 0})
+    print(points, points[0] == {0, 0}, points[1] != {1, 2})
+    points[0] += {9, 9}
+    print(points[0] + {1, 1})
+    free(points)
+
+    signs: &list[i8] = heap([])
+    for n in 0..3:
+        append(signs, -1 if n == 1 else 1)
+    print(signs)
+    free(signs)
+
+    rows: &list[array[u8, 2]] = heap([])
+    append(rows, [1, 255])
+    print(rows, rows[0] == [1, 255], rows[0] != [1, 254])
+    free(rows)
+
+    ages: &map[&strview, i32] = heap({"ana": 30})
+    print(ages)
+    free(ages)
+    corners: &map[&strview, Point] = heap({"low": {0, 1}})
+    put(corners, "low", {2, 3})
+    print(corners)
+    free(corners)
+    corner: *Point = heap({8, 9})
+    print(corner.*)
+    free(corner)
+    print(count(heap([Hidden, Local])))
+    given := trust gives(true)
+    print(given)
+    free(given)

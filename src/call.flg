@@ -736,14 +736,18 @@ func call(name: &strview, module: &strview, args: &list[Value], names: &list[&st
         in_turn(args, turns, to)
     passes: &list[Pass] = heap([])
     back: &list[Value] = heap([])
+    copied := false # an operator reads a copy of x[i] by pointer, and what it gives may point into it
     extras: Value # the array of this frame that holds the extra arguments of ..items one by one
     for k in 0..order.len:
         if comp.types[taken[k]].kind == Given:
             continue # a type takes nothing at run time
         if order[k] < args.len:
             given := args[order[k]]
-            if given.element != 0:
+            if given.element != 0 and names.len > 0:
                 given = try through_copy(given, taken[k], back, at)
+            copied = copied or given.element != 0 and points_to(taken[k], given.type)
+            if given.param != 0 and owner(given.type) and points_to(taken[k], given.type) and name != "free":
+                return only_here(given, at)
             append(passes, try hand(given, taken[k], foreign, at))
         elif kids(kid(f, k)) == 1: # ..items, with no default
             elem := element(taken[k])
@@ -839,7 +843,14 @@ func call(name: &strview, module: &strview, args: &list[Value], names: &list[&st
         if gives != VOID:
             return fail("passing x[i] to " + name + " writes back via 'operator []=' on " + comp.types[element[0].type].name + ", which returns " + comp.types[gives].name + " and cannot propagate errors here; mutate a local copy and call 'try put(x, i, v)'", at)
         try invoke("[]=", three, at)
+    if copied:
+        result.element = -1
     return result
+
+# what fails when v is, or is in, a parameter taken by value and its length or its block would change
+func only_here(v: Value, at: i64) -> Fail:
+    name := comp.tokens[v.param].text
+    return fail("cannot change " + name + "; it is a copy of what the caller passed, take it as " + comp.types[pointer(comp.vars[declaration(name)].type)].name, at)
 
 # a pointer argument to x[i] where operator [] gives a copy: the call gets a pointer to the copy, and back keeps x, i and the copy to put it back after
 func through_copy(given: Value, to: i64, back: *&list[Value], at: i64) -> Value|Fail:
@@ -993,7 +1004,11 @@ func choose(name: &strview, module: &strview, args: &listview[Value], names: &li
                     if kept and comp.files[file_of(comp.tokens[comp.nodes[f].tok].at)].module == here:
                         for k in 0..score.len:
                             score[k] += PRIVATE
-                    append(score, 0 - i64(near(s, at)) - 4 * i64(variadic(f))) # at equal scores the one without extra arguments wins, and then the nearest
+                    unions := 0
+                    for k in 0..params(f):
+                        t := kid(f, k) + 1
+                        unions += i64(comp.nodes[t].kind == TUnion or comp.nodes[t].kind == TUnary and text(t) == "?")
+                    append(score, 0 - unions - 64 * (near(s, at) + 4 * i64(variadic(f)))) # at equal scores the one without extra arguments wins, then the nearest, and then the one with fewer unions
                     append(fits, s)
                     append(scores, score)
         s = comp.syms[s].next
@@ -1058,15 +1073,6 @@ func listed(args: &listview[Value]) -> &str:
             shown += ", "
         shown += brief(comp.types[a.type].name)
     return shown
-
-func near(s: i64, at: i64) -> i64:
-    sym := comp.syms[s]
-    here := comp.files[file_of(at)]
-    if sym.module == here.module:
-        return 0
-    if sym.module.len == 0:
-        return 1 + i64(sym.library != here.library)
-    return 3
 
 func hand(given: Value, to: i64, foreign: bool, at: i64) -> Pass|Fail:
     v := given
@@ -1196,7 +1202,7 @@ func turn(v: Value) -> i64:
     return i64(v.lit) + i64(v.lit and integer(v.type))
 
 # the argument of each parameter, count when it takes its default, and for ..items the one given with .., or count when the extra ones go one by one
-func arrange(f: i64, count: i64, names: &list[&strview]) -> &list[i64]?:
+func arrange(f: i64, count: i64, names: &listview[&strview]) -> &list[i64]?:
     fixed := params(f)
     last := kid(f, fixed - 1)
     gathered := fixed > 0 and gathers(last)
@@ -1395,7 +1401,7 @@ func match(n: i64, v: Value) -> i64|Fail:
         inner := try match(binder, rested)
         if inner < 0 or accepts(try resolve(n), v) < 0:
             return -1
-        return inner + STEP
+        return inner + STEP * i64(rest.len < members(v.type).len) # v is a union too, and not a value that enters one
     if node.kind == TUnary and tok.text == "*":
         if points_to(v.type, t.elem):
             inner := try match(n + 1, Value{type = t.elem, at = v.at})
@@ -1760,7 +1766,7 @@ func convert(v: Value, to: i64, dest: Arg, at: i64) -> Value|Fail:
     if numeric(v.type) and numeric(to):
         return fail("cannot implicitly convert " + from.name + " to " + target.name + "; convert explicitly with " + target.name + "(...)", at)
     if from.kind == Fat and target.kind == Fat and text(from.decl) == "list" and text(target.decl) == "list" and numeric(comp.items[from.args].type) and numeric(comp.items[target.args].type):
-        return fail("cannot assign " + from.name + " to " + target.name + "; list elements do not convert implicitly (for literals, type the first element: heap([" + comp.types[comp.items[target.args].type].name + "(1), 2]))", at)
+        return fail("cannot assign " + from.name + " to " + target.name + "; list elements do not convert implicitly, give the list its type where it is made: x: " + target.name + " = heap([...])", at)
     crossing := text_of_c(v, to)
     if crossing.len > 0:
         return fail(crossing, at)
