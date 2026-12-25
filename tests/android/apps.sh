@@ -1,0 +1,32 @@
+#!/bin/sh
+# apps.sh flagc test.flg...: runs each test as an app on the phone or emulator that adb sees, and compares what it prints
+flagc=$1
+shift
+out=build/tests/apps
+app=org.flag.test
+case $(adb shell getprop ro.product.cpu.abi) in x86_64) target=android-x86_64 ;; *) target=android-arm64 ;; esac
+fail=0
+mkdir -p $out
+"$flagc" tests/android/pack.flg -o $out/pack || exit 1
+adb shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard"
+for test in "$@"; do
+    name=$(basename "$test" .flg)
+    "$flagc" "$test" -target $target -shared -o $out/libmain.so && $out/pack $out/libmain.so $out/test.apk && adb install -r $out/test.apk > $out/$name.got || exit 1
+    adb shell "logcat -c; am start -W -n $app/android.app.NativeActivity" > $out/$name.started
+    waited=0
+    while [ -n "$(adb shell pidof $app)" ] && [ $waited -lt 60 ]; do
+        adb shell input tap 200 300 # the finger that a test may wait for
+        sleep 1
+        waited=$((waited + 1))
+    done
+    adb shell "am force-stop $app; logcat -d -v raw -s flag" | grep -v '^--------- ' > $out/$name.got
+    if [ $waited -lt 60 ] && cmp -s $out/$name.got "${test%.flg}.out"; then
+        echo "app $name: passed"
+    else
+        echo "FAIL app $name, after $waited seconds"
+        diff "${test%.flg}.out" $out/$name.got | head -20
+        fail=1
+    fi
+done
+adb uninstall $app > /dev/null
+exit $fail

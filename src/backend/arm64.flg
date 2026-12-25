@@ -1,8 +1,9 @@
 X0 = 1 # x0 to x30, then sp, v0 to v30
+X1 = 2
 X8 = 9
 X9 = 10
 X17 = 18 # the scratch of the emitter
-X18 = 19 # out of Apple, the scratch of the atomics and of far stores
+X18 = 19 # of the system on Apple and Android
 X29 = 30
 X30 = 31
 XSP = 32
@@ -366,13 +367,18 @@ func arm64_fix_arg(r: Ref, k: i64, phi: bool) -> Ref:
     switch ref_kind(r):
     case RefConstant:
         c := fn.constants[ref_value(r)]
-        if c.type == Addressed and ((c.access and ThroughGot) != 0 or m.apple and (c.access and ThreadData) != 0):
+        if c.type == Addressed and ((c.access and ThroughGot) != 0 or (m.apple or m.thread_calls) and (c.access and ThreadData) != 0):
             r0 := new_temp(Int64)
             r1 := r0
             if c.bits != 0: # the offset goes in a register, add takes only 12 bits
                 r1 = new_temp(Int64)
                 emit(Oadd, Int64, r0, r1, intern(c.bits))
                 arm64_fix_out(fn.out.len - 1, 1, Int64)
+            c.bits = 0
+            if m.thread_calls and c.access == ThreadData:
+                emit(Ocopy, Int64, r1, X0, EMPTY)
+                emit(Ocall, 0, EMPTY, intern(c), ref(RefCall, 1))
+                return r0
             if m.apple and (c.access and ThreadData) != 0:
                 emit(Ocopy, Int64, r1, X0, EMPTY)
                 f := new_temp(Int64)
@@ -380,7 +386,6 @@ func arm64_fix_arg(r: Ref, k: i64, phi: bool) -> Ref:
                 emit(Ocall, 0, EMPTY, f, ref(RefCall, 33))
                 emit(Ocopy, Int64, X0, r1, EMPTY)
                 emit(Oload, Int64, f, r1, EMPTY)
-            c.bits = 0
             emit(Ocopy, Int64, r1, intern(c), EMPTY)
             return r0
         if bank(k) == 0 and phi:
@@ -474,8 +479,12 @@ func arm64_select_instr(i: Instr):
         if i.to != EMPTY and fn.temps[i.to].used != 0:
             to = i.to
         emit(Ocopy, k, to, X0, EMPTY)
+        if not asm.machine.apple: # x1 says whether the store of the loop failed
+            emit(Ocopy, Int64, EMPTY, X1, EMPTY)
         emit(i.op, k, EMPTY, i.arg[0], i.arg[1] if i.op == Oatomiccompareswap else EMPTY)
         x := fn.out.len - 1
+        if not asm.machine.apple:
+            emit(Ocopy, Int64, X1, ZERO, EMPTY)
         if i.op != Oatomiccompareswap:
             emit(Ocopy, k, X0, i.arg[1], EMPTY)
             arm64_fix_out(fn.out.len - 1, 0, k)
@@ -794,7 +803,7 @@ func arm64_emit_instr(i: Instr):
                     if m.apple:
                         form = "\tadrp\tR, S@tlvppage\n\tldr\tR, [R, S@tlvppageoff]\n"
                     elif c.access == ThreadThroughGot:
-                        # initial-exec: the offset from the thread pointer is in the GOT, x18 is free out of Apple
+                        # initial-exec: the offset from the thread pointer is in the GOT, x18 is free on Linux
                         form = "\tadrp\tR, :gottprel:S\n\tldr\tR, [R, #:gottprel_lo12:S]\n\tmrs\tx18, tpidr_el0\n\tadd\tR, R, x18\n"
                     else:
                         form = "\tmrs\tR, tpidr_el0\n\tadd\tR, R, #:tprel_hi12:SO, lsl #12\n\tadd\tR, R, #:tprel_lo12_nc:SO\n"
@@ -902,7 +911,12 @@ func arm64_emit_instr(i: Instr):
         return
     case Ocall:
         if ref_kind(i.arg[0]) == RefConstant:
-            sym := asm.symbols[fn.constants[ref_value(i.arg[0])].symbol]
+            c := fn.constants[ref_value(i.arg[0])]
+            sym := asm.symbols[c.symbol]
+            if c.access == ThreadData: # a TLS descriptor, its function takes x0 and gives there the offset from the thread pointer
+                out("\tadrp\tx0, :tlsdesc:" + sym + "\n\tldr\tx1, [x0, #:tlsdesc_lo12:" + sym + "]\n\tadd\tx0, x0, #:tlsdesc_lo12:" + sym + "\n")
+                out("\t.tlsdesccall " + sym + "\n\tblr\tx1\n\tmrs\tx1, tpidr_el0\n\tadd\tx0, x0, x1\n")
+                return
             out("\tbl\t")
             if sym[0] != '"':
                 out(m.symbol_prefix)
@@ -930,16 +944,16 @@ func arm64_emit_instr(i: Instr):
         return
     case Oatomicadd, Oatomicswap, Oatomiccompareswap:
         # x0 holds the value given and then the one memory had, x17 what memory has; Apple has the atomics of ARMv8.1,
-        # and elsewhere it is a loop of exclusive loads and stores, through x18
+        # and elsewhere it is a loop of exclusive loads and stores, through x1
         i.to = X0
         if not m.apple:
             switch i.op:
             case Oatomicadd:
-                arm64_emit_format("1:\n\tldaxr %?, %M0\n\tadd\t%?, %?, %=\n\tstlxr\tw18, %?, %M0\n\tcbnz\tw18, 1b\n\tsub\t%=, %?, %=", ptr(i))
+                arm64_emit_format("1:\n\tldaxr %?, %M0\n\tadd\t%?, %?, %=\n\tstlxr\tw1, %?, %M0\n\tcbnz\tw1, 1b\n\tsub\t%=, %?, %=", ptr(i))
             case Oatomicswap:
-                arm64_emit_format("1:\n\tldaxr %?, %M0\n\tstlxr\tw18, %=, %M0\n\tcbnz\tw18, 1b\n\tmov\t%=, %?", ptr(i))
+                arm64_emit_format("1:\n\tldaxr %?, %M0\n\tstlxr\tw1, %=, %M0\n\tcbnz\tw1, 1b\n\tmov\t%=, %?", ptr(i))
             case:
-                arm64_emit_format("1:\n\tldaxr %?, %M0\n\tcmp\t%?, %=\n\tb.ne\t2f\n\tstlxr\tw18, %1, %M0\n\tcbnz\tw18, 1b\n2:\n\tmov\t%=, %?", ptr(i))
+                arm64_emit_format("1:\n\tldaxr %?, %M0\n\tcmp\t%?, %=\n\tb.ne\t2f\n\tstlxr\tw1, %1, %M0\n\tcbnz\tw1, 1b\n2:\n\tmov\t%=, %?", ptr(i))
         elif i.op == Oatomicadd:
             arm64_emit_format("ldaddal %=, %?, %M0\n\tmov\t%=, %?", ptr(i))
         elif i.op == Oatomicswap:
@@ -960,16 +974,13 @@ func arm64_emit_instr(i: Instr):
             arm64_emit_instr(Instr{op = Oaddr, cls = Int64, to = X17, arg = [i.arg[0], EMPTY]})
             i.arg[0] = X17
         if is_store(i.op) and arm64_far(i.arg[1], store_size(i)):
-            t: Ref = X18
-            if m.apple: # x18 belongs to the system, x17 takes the address and a value in it moves to v31
-                t = X17
-                if i.arg[0] == X17:
-                    wide := i.op == Ostorei64 or i.op == Ostoref64
-                    out("\tfmov\t" + ("d" if wide else "s") + "31, " + ("x" if wide else "w") + "17\n")
-                    i.arg[0] = V31
-                    i.op = Ostoref64 if wide else Ostoref32
-            arm64_emit_instr(Instr{op = Oaddr, cls = Int64, to = t, arg = [i.arg[1], EMPTY]})
-            i.arg[1] = t
+            if i.arg[0] == X17: # x17 takes the address, and a value in it moves to v31
+                wide := i.op == Ostorei64 or i.op == Ostoref64
+                out("\tfmov\t" + ("d" if wide else "s") + "31, " + ("x" if wide else "w") + "17\n")
+                i.arg[0] = V31
+                i.op = Ostoref64 if wide else Ostoref32
+            arm64_emit_instr(Instr{op = Oaddr, cls = Int64, to = X17, arg = [i.arg[1], EMPTY]})
+            i.arg[1] = X17
         if is_vector(i.op):
             arm64_emit_format(ARM64_VECTORS[i.op - Ovaddi8], ptr(i))
             return

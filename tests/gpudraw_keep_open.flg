@@ -5,10 +5,12 @@ use win32
 use window
 use x11
 
-func main() where @macos(): # window_ended_by_system closes a window there
+ASKS = @windows() or @linux() and not @android() # window_ended_by_system closes a window of macOS
+
+func main() where not ASKS:
     pass
 
-func ask_to_close(w: window.Window) where @linux():
+func ask_to_close(w: window.Window) where @linux() and not @android():
     n := native(w)
     asked := XClientMessageEvent{type = ClientMessage, display = n.display, window = n.window, format = 32}
     ptr(asked.data).* = [i64(n.xlib.XInternAtom(n.display, "WM_DELETE_WINDOW", False)), 0, 0, 0, 0]
@@ -19,7 +21,7 @@ func ask_to_close(w: window.Window) where @linux():
 func ask_to_close(w: window.Window) where @windows():
     _ = PostMessageW(native(w).hwnd, WM_CLOSE, 0, 0)
 
-func main() where not @macos():
+func main() where ASKS:
     w := open_window("closing test", 160, 120)
     if w is WindowError: # no display on this machine
         return

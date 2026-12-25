@@ -48,6 +48,7 @@ priv extern "c":
     func strerror(code: i32) -> cstr
     func gai_strerror(code: i32) -> cstr
     func __errno_location() -> *i32
+    func __errno() -> *i32
     func __error() -> *i32
     func _errno() -> *i32
     func FormatMessageW(flags: u32, source: *byte, code: u32, language: u32, into: wstr, size: u32, arguments: *byte) -> u32
@@ -98,7 +99,12 @@ priv extern "c":
     func CreateWaitableTimerExW(security: u64, name: u64, flags: u32, access: u32) -> u64
     func SetWaitableTimer(timer: u64, due: *i64, period: i32, routine: u64, argument: u64, resume: i32) -> i32
 
-extern "pthread" where @linux():
+extern "pthread" where @linux() and not @android():
+
+priv extern "c" where @android():
+    func usleep(microseconds: u32) -> i32
+    func getpid() -> i32
+    func gettid() -> i32
 
 priv extern "c" where @linux():
     func send(fd: i32, at: *byte, size: i64, flags: i32) -> i32
@@ -1831,7 +1837,7 @@ priv type Streams:
 # a stream is locked for reading before it is locked for writing, and nothing else is locked while the table is
 priv shared context io:
     table: Lock[Streams]
-    ended: atomic[i32] # 1 when main or exit ended the program with 0, which a failure of the standard output after it turns into 1
+    ended: atomic[i32] # 1 when main or exit ended the program with 0, which a failure of the standard output after it turns into 1, and 2 with another code
     told: atomic[i32] # 1 once the failure of the standard output was said
 
 priv standard_paths: array[&strview, 3] = ["stdin", "stdout", "stderr"]
@@ -1906,8 +1912,7 @@ priv func ending(code: i32) -> i32:
     zero := code == 0 if @windows() else (code and 255) == 0 # what the shell gets, the low byte on Linux and macOS
     if said() and zero:
         return 1
-    if zero:
-        set(io.ended, 1)
+    set(io.ended, i32(1 if zero else 2))
     return code
 
 func file(fd: i32, path: &strview, place: &strview = @here()) -> File:
@@ -2154,7 +2159,7 @@ operator with(f: File, place: &strview = @here()):
     close(f, place = place)
 
 func errno() -> i32 where @linux():
-    return __errno_location().*
+    return (__errno() if @android() else __errno_location()).*
 
 func errno() -> i32 where @macos():
     return __error().*
@@ -2196,7 +2201,7 @@ priv func failure(s: *Stream, writing: bool) -> i32 where @windows() or @wasm():
 
 priv func reason(code: i32) -> &strview where @linux():
     if code < 0:
-        return view(gai_strerror(code))
+        return view(gai_strerror(0 - code if @android() else code))
     return view(strerror(code))
 
 priv func reason(code: i32) -> &strview where @macos():
@@ -2557,9 +2562,9 @@ priv func catch_crashes() where @macos():
         catch(i32(signal))
 
 priv func catch(signal: i32) where @linux():
-    action: array[u64, 19] # struct sigaction: the handler, the mask, the flags and the restorer
-    action[0] = ptr(flag_crash) as u64
-    action[17] = 0x4800_0004 # SA_NODEFER, SA_ONSTACK, SA_SIGINFO
+    action: array[u64, 19] # struct sigaction: the handler, the mask, the flags and the restorer, but on Android the flags go first
+    action[1 if @android() else 0] = ptr(flag_crash) as u64
+    action[0 if @android() else 17] = 0x4800_0004 # SA_NODEFER, SA_ONSTACK, SA_SIGINFO
     sigaction(signal, ptr(action) as *byte, 0 as *byte)
 
 priv func catch(signal: i32) where @macos():
@@ -2723,6 +2728,9 @@ priv func crash(record: u64, context: u64) -> Crash where @windows():
 
 # asks for no memory and waits for no lock: a crash can come from inside malloc, or while a lock is held
 priv func crashed(what: &strview, c: Crash, code: i32) -> never:
+    where @android():
+        if get(io.ended) != 0 and gettid() != getpid():
+            usleep(1_000_000) # the system still runs threads of its own while the end takes its libraries apart
     tell(code)
     if what == "stack overflow":
         c.leaf = 0 # the stack pointer can be past the end of the stack
@@ -2807,6 +2815,8 @@ priv func trace(c: Crash) where not @wasm():
         report("  ... and ")
         report(u64(chain.more), 10)
         report(" more\n")
+    where @android():
+        usleep(50_000) # an app has a thread that takes this to the log of the system, and the program ends now
 
 priv func trace(c: Crash) where @wasm(): # wasm keeps its frames from the code
     return

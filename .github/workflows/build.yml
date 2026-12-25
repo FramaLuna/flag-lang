@@ -44,8 +44,9 @@ jobs:
           install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb git diffutils gzip
       - if: runner.os == 'Windows'
         run: echo "CC=gcc" >> "$GITHUB_ENV"
+      # ffmpeg brings libavcodec, which decodes the videos of the tests
       - if: runner.os == 'Linux'
-        run: command -v gdb || { sudo apt-get update -qq && sudo apt-get install -y -qq gdb > /dev/null; }
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gdb ffmpeg > /dev/null
       - run: ./build.sh package
       - run: ./test.sh build/flagc 2>&1 | tee build/test.log; exit ${PIPESTATUS[0]}
       - if: failure()
@@ -89,9 +90,41 @@ jobs:
           platforms: riscv64
       - run: docker run --rm --platform linux/riscv64 -v "$PWD:/flag" -w /flag ubuntu:24.04 sh -c 'apt-get update -qq && apt-get install -y -qq gcc gzip > /dev/null && ./build.sh'
 
+  # an emulator with the oldest Android that programs run on, and one with a new Android and pages of 16 KB
+  android:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: 29
+            image: default
+          - api: 36
+            image: google_apis_ps16k
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: ./build.sh
+      - run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.image }}
+          arch: x86_64
+          cores: 4
+          script: |
+            ./test.sh build/flagc android-x86_64 > build/test.log 2>&1 || touch build/failed
+            sh tests/android/apps.sh build/flagc tests/android/app.flg tests/gpudraw_*.flg tests/video_steps.flg >> build/test.log 2>&1 || touch build/failed
+      - run: cat build/test.log; test ! -e build/failed
+      - if: failure()
+        run: awk '{gsub(/\033\[[0-9;]*m/, ""); gsub(/%/, "%25"); gsub(/\r/, "")} / passed, [0-9]+ failed$/{next} /^FAIL /{if (m) print m; m = "::error::" $0; n = 0; next} m && n < 12 {m = m "%0A" $0; n++} END {if (m) print m}' build/test.log
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

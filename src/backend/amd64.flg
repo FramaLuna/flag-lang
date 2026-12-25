@@ -715,7 +715,7 @@ func fix_arg(r: Ref, k: i64, op: i64, n: i64, cls: i64) -> Ref:
         # the address of a fast local goes in a temp right before
         r1 = new_temp(Int64)
         emit(Oaddr, Int64, r1, ref(RefSlot, s), EMPTY)
-    elif op != Ocall and c.type == Addressed and ((c.access and ThroughGot) != 0 or (m.apple or m.windows) and c.access == ThreadData):
+    elif op != Ocall and c.type == Addressed and ((c.access and ThroughGot) != 0 or (m.apple or m.windows or m.thread_calls) and c.access == ThreadData):
         r1 = new_temp(Int64)
         r2 := r1
         if c.bits != 0 and not m.windows:
@@ -734,7 +734,12 @@ func fix_arg(r: Ref, k: i64, op: i64, n: i64, cls: i64) -> Ref:
         if not m.windows:
             cc.bits = 0
         r3 := intern(cc)
-        emit(Oaddr, Int64, r2, r3, EMPTY)
+        if m.thread_calls and c.access == ThreadData:
+            emit(Ocopy, Int64, r2, RAX, EMPTY)
+            emit(Ocall, 0, EMPTY, r3, ref(RefCall, 1))
+            fn.leaf = false
+        else:
+            emit(Oaddr, Int64, r2, r3, EMPTY)
         if ref_kind(r0) == RefAddress:
             a := ptr(fn.addresses[ref_value(r0)])
             a.offset.type = Unset
@@ -1726,6 +1731,9 @@ func emit_instr(i: Instr):
     case Ocall:
         if ref_kind(i.arg[0]) == RefConstant:
             c := fn.constants[ref_value(i.arg[0])]
+            if c.access == ThreadData: # general-dynamic TLS, with the padding that linkers look for
+                out("\tdata16 leaq " + asm.symbols[c.symbol] + "@tlsgd(%rip), %rdi\n\t.value 0x6666\n\trex64 callq __tls_get_addr@plt\n")
+                return
             out("\tcallq ")
             emit_immediate(c)
             if c.type == Addressed and (c.access and ThroughGot) != 0 and not m.apple:

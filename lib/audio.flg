@@ -455,7 +455,55 @@ priv func add(found: *&list[AudioDevice], id: &strview, name: &strview):
             return
     append(found, AudioDevice{tmp(id), tmp(name)})
 
-where @linux():
+where @android():
+    priv type Device:
+        stream: *byte
+
+    priv extern "aaudio":
+        func AAudio_createStreamBuilder(builder: **byte) -> i32
+        func AAudioStreamBuilder_setFormat(builder: *byte, format: i32)
+        func AAudioStreamBuilder_setChannelCount(builder: *byte, count: i32)
+        func AAudioStreamBuilder_setSampleRate(builder: *byte, rate: i32)
+        func AAudioStreamBuilder_setBufferCapacityInFrames(builder: *byte, frames: i32)
+        func AAudioStreamBuilder_openStream(builder: *byte, stream: **byte) -> i32
+        func AAudioStreamBuilder_delete(builder: *byte) -> i32
+        func AAudioStream_requestStart(stream: *byte) -> i32
+        func AAudioStream_write(stream: *byte, frames: *byte, count: i32, limit: i64) -> i32
+        func AAudioStream_close(stream: *byte) -> i32
+        func AAudio_convertResultToText(code: i32) -> cstr
+
+    # Android sends the sound where the user hears it, and tells only Java what there is
+    func audio_devices() -> &listview[AudioDevice]:
+        return tmp(ptr([AudioDevice{"default", "Default"}]))
+
+    priv func open_device(d: *Device, id: &strview) -> AudioError?:
+        if id != "" and id != "default":
+            return AudioError{"cannot start audio; no device " + id + " on Android, only default"}
+        builder: *byte
+        code := AAudio_createStreamBuilder(ptr(builder))
+        if code == 0:
+            AAudioStreamBuilder_setFormat(builder, 2) # AAUDIO_FORMAT_PCM_FLOAT
+            AAudioStreamBuilder_setChannelCount(builder, 2)
+            AAudioStreamBuilder_setSampleRate(builder, RATE)
+            AAudioStreamBuilder_setBufferCapacityInFrames(builder, LATENCY * BLOCK)
+            code = AAudioStreamBuilder_openStream(builder, ptr(d.stream))
+            _ = AAudioStreamBuilder_delete(builder)
+        if code == 0:
+            code = AAudioStream_requestStart(d.stream)
+            if code == 0:
+                return null
+            close_device(d)
+        return AudioError{"cannot start audio; AAudio: " + view(AAudio_convertResultToText(code))}
+
+    priv func feed(d: *Device, out: i64) -> bool:
+        block: array[f32, SAMPLES]
+        mix(out, block[:])
+        return AAudioStream_write(d.stream, ptr(block) as *byte, BLOCK, 1_000_000_000) == BLOCK
+
+    priv func close_device(d: *Device):
+        _ = AAudioStream_close(d.stream)
+
+where @linux() and not @android():
     priv type Device: # the functions of the one that plays, the other ones are null
         handle: *byte # pa_simple or snd_pcm_t
         pulse_write: extern func(*byte, *byte, i64, *i32) -> i32

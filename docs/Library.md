@@ -11,7 +11,8 @@ Every function of the standard library, module by module.
 - [json](#json): reading and writing JSON
 - [image](#image): reading PNG, JPG, BMP, GIF, and QOI images, and writing PNG
 - [sound](#sound): decoding WAV, Ogg Vorbis, and MP3, and writing WAV
-- [audio](#audio): playing sounds, music, and samples on any output device on Linux, Windows, and macOS
+- [audio](#audio): playing sounds, music, and samples on any output device on Linux, Windows, macOS, and Android
+- [video](#video): decoding H.264 and H.265 video on Linux, Windows, macOS, and Android
 - [net](#net): TCP connections, [UDP](#udp), and waiting on multiple sockets
 - [math](#math): floating-point math and random numbers
 - [utf8](#utf8): UTF-8 character helpers
@@ -19,9 +20,10 @@ Every function of the standard library, module by module.
 - [bitset](#bitset): fixed-size bit sets
 - [ring](#ring): double-ended queue
 - [gpudraw](#gpudraw): 2D drawing on the GPU for games and app interfaces
-- [window](#window): windows and events on Linux, Windows, and macOS
-- [gamepad](#gamepad): game controllers on Linux, Windows, and macOS
-- [System and GPU bindings](#system-and-gpu-bindings): `vulkan`, `d3d11`, `metal`, `objc`, `x11`, `win32`, and `cocoa`
+- [window](#window): windows and events on Linux, Windows, macOS, and Android
+- [gamepad](#gamepad): game controllers on Linux, Windows, macOS, and Android
+- [apk](#apk): packs a program into an app for Android
+- [System and GPU bindings](#system-and-gpu-bindings): `vulkan`, `d3d11`, `metal`, `objc`, `x11`, `win32`, `cocoa`, and `android`
 
 ---
 
@@ -572,7 +574,7 @@ Program environment, child processes, cryptographic random bytes, dynamic librar
 - `program_path() -> &strview`: full path to the running executable (**temporary**), or `""` if unavailable.
 - `current_dir() -> &strview`: current working directory (**temporary**), or `""` if unavailable.
 - `change_dir(path: &strview) -> FsError?`: changes the current working directory to `path`.
-- `system_name() -> &strview`: `"Linux"`, `"Darwin"`, or `"Windows"`.
+- `system_name() -> &strview`: `"Linux"`, `"Android"`, `"Darwin"`, or `"Windows"`.
 - `cores() -> i64`: number of online CPU cores, useful for sizing worker thread pools.
 
 Standard input is `read_line(stdin)` in [core](#files). On all platforms, paths returned by `os` use `/`, and on Windows paths, arguments, and environment variables are converted from UTF-16 so your program always sees UTF-8.
@@ -931,7 +933,7 @@ Printing a `SoundError` shows its reason, for example `cannot read wav; the file
 
 ## audio
 
-Plays sounds, music, and program-generated samples on any output device on Linux (PulseAudio, PipeWire, or ALSA), Windows (WASAPI), and macOS (AudioQueue). Plays audio decoded by [sound](#sound).
+Plays sounds, music, and program-generated samples on any output device on Linux (PulseAudio, PipeWire, or ALSA), Windows (WASAPI), macOS (AudioQueue), and Android (AAudio). Plays audio decoded by [sound](#sound).
 
 ```flag
 use audio
@@ -982,12 +984,12 @@ type error AudioError:
 
 Printing an `AudioError` shows its reason (**temporary**).
 
-- `audio_devices() -> &listview[AudioDevice]`: the output devices on the machine, the default one first (**temporary**). `name` is what the user sees, like `Headphones (USB Audio)`. `id` is what `start_audio_output` takes, and it stays the same across runs, so a program can save the user's choice. Returns an empty list if there is no sound system.
+- `audio_devices() -> &listview[AudioDevice]`: the output devices on the machine, the default one first (**temporary**). `name` is what the user sees, like `Headphones (USB Audio)`. `id` is what `start_audio_output` takes, and it stays the same across runs, so a program can save the user's choice. Returns an empty list if there is no sound system. On Android it holds only `default`, since the system sends the sound where the user hears it: headphones, speaker, or a Bluetooth device.
 - `start_audio_output(device: &strview = "") -> AudioOutput|AudioError`: starts a mixer thread and connects it to the device whose `id` is `device`, or to the default device for `""`. Returns `AudioError` if no device has that `id`, if the machine has no output device or sound system, or if the audio system does not respond within 5 seconds.
 - `stop_audio_output(out: AudioOutput)`: fades out the voices and streams of `out`, waits about 60 ms for the fade to play out, closes the device, and ends the thread. Exiting without stopping simply cuts off playback.
 - `set_master_volume(out: AudioOutput, volume: f64)`: sets the overall volume for everything playing on `out`, from `0.0` (silence) to `4.0` (`1.0` when it starts).
 
-On `AudioOutput{}`, which never started, or on an output that was stopped, any new voice or stream ends immediately, and `stop_audio_output` and `set_master_volume` do nothing. So a program whose output failed to start can go on with `AudioOutput{}` and no sound. If the device disconnects while an output is running, its voices and streams keep advancing in silence while its thread tries to open the device again every second. On Windows, an output on the default device also switches automatically when the default output device changes.
+On `AudioOutput{}`, which never started, or on an output that was stopped, any new voice or stream ends immediately, and `stop_audio_output` and `set_master_volume` do nothing. So a program whose output failed to start can go on with `AudioOutput{}` and no sound. If the device disconnects while an output is running, its voices and streams keep advancing in silence while its thread tries to open the device again every second. On Windows, an output on the default device also switches automatically when the default output device changes. On Android the sound goes on while the user is in another app; to stop it, pause the voices when the window gets `Resized` with `0, 0`.
 
 #### Playing
 
@@ -1035,6 +1037,72 @@ Audio at another rate or speed is resampled with a 32-tap windowed sinc filter (
 Playback latency is about 50 ms (40 ms buffered ahead by the system and up to 10 ms until the next mix block), plus device latency. Mixing 32 stereo voices at 44.1 kHz uses about 5% of one core on a 3.4 GHz Core i5-7500, and 9% at double speed.
 
 On Linux, `audio` loads `libpulse.so.0` to list devices and `libpulse-simple.so.0` to play (both cover PulseAudio and PipeWire), and falls back to `libasound.so.2` (ALSA) if no sound server responds. Together, they cover standard Ubuntu, Debian, Fedora, Arch, and openSUSE desktops. On Windows it links `ole32`, and on macOS it links the `AudioToolbox`, `CoreAudio`, and `CoreFoundation` frameworks.
+
+---
+
+## video
+
+Decodes H.264 and H.265 video with the decoder of the system: MediaCodec on Android, Media Foundation on Windows, VideoToolbox on macOS, and `libavcodec` (FFmpeg) on Linux. The first three use the video chip of the machine where the system gives it. The module decodes pictures, not files: the program brings the bytes of each picture from the network or from a file it reads itself. It has no MP4 reader and no sound.
+
+```flag
+use gpudraw
+use os
+use video
+
+func show(s: GpuScreen, d: *VideoDecoder, shown: *VideoTexture, data: &bytesview): # in a frame, with the picture that arrived
+    failed := send_picture(d.*, data, clock())
+    if failed is VideoError:
+        eprint(failed)
+    if next_picture(d):
+        update_texture(s, shown, d.picture)
+    draw_texture(s, shown.texture, 0.0, 0.0, WHITE)
+```
+
+```flag
+type VideoDecoder:
+    picture: VideoPicture
+    time: f64
+
+type VideoPicture:
+    width: i32
+    height: i32
+    bytes: &list[u8]
+    bt709: bool
+    full: bool
+
+type error VideoError:
+    reason: &strview
+```
+
+- `h264_decoder(live: bool = false) -> VideoDecoder|VideoError` and `h265_decoder(live: bool = false) -> VideoDecoder|VideoError`: opens a decoder. Returns `VideoError` if the system has none for that video.
+- `send_picture(d: VideoDecoder, data: &bytesview, time: f64) -> VideoError?`: gives the decoder one whole picture in Annex B format, where each part starts with the bytes `0 0 1` or `0 0 0 1`. `time` is when to show the picture, in seconds; it comes back in `d.time`. Send the pictures in the order the video has them. The first one must be a key picture with its parameter sets (SPS and PPS, and VPS in H.265).
+- `next_picture(d: *VideoDecoder) -> bool`: puts the next decoded picture in `d.picture` and its time in `d.time`, or returns `false` if none is ready. The decoder reuses `d.picture.bytes` for the next picture and frees them itself.
+- `end_video(d: VideoDecoder)`: says that no more pictures will come, so `next_picture` gives the ones the decoder was still holding. To play another video or to jump to another part, open a new decoder.
+- `free(d: VideoDecoder)`: closes the decoder and frees its picture.
+- `image_from_picture(p: VideoPicture) -> Image`: converts a picture into an RGBA image (**yours**). It is exact but slow, for saving a picture or looking at its pixels. To show video use `update_texture` of [gpudraw](#gpudraw), which converts it on the GPU.
+
+A decoder holds only a few pictures: call `next_picture` until it returns `false` after each `send_picture`, or `send_picture` fails with `the decoder is full`. Pictures come out in the order of their times, which is not the order they were sent in when the video has B-frames.
+
+With `live = true` the decoder gives each picture as soon as it can, and `next_picture` skips to the latest one. It is for video that is happening now, such as a game or a camera sent over the network, encoded without B-frames (`-tune zerolatency` in FFmpeg). It keeps the machine faster and uses more battery, so leave it out when you play a recording.
+
+`bytes` holds the light of each pixel, and after it the blue and the red of each block of 2 by 2, both in rows of `(width + 3) / 4 * 4` bytes. `bt709` tells which standard the colors follow, BT.709 or BT.601, and `full` whether the light goes from 0 to 255 or from 16 to 235. A video that does not say it counts as BT.709 from 720 rows up. Only video with 8 bits per color and 4:2:0 is decoded, which is what cameras, phones, and streaming use; with any other, `send_picture` returns an error.
+
+| System | What it needs |
+|---|---|
+| Android | Nothing |
+| Windows | Nothing for H.264, except in the N editions, which need the Media Feature Pack. H.265 needs HEVC Video Extensions, from the Microsoft Store. |
+| macOS | Nothing |
+| Linux | `libavcodec`, which nearly every desktop has. The processor decodes. |
+
+Each phone has its limits, such as 128x128 to 1920x1088 on a cheap one from 2022. The error for a video outside them comes from `send_picture` some pictures later. Android can also take the decoder away from an app in the background. In both cases every `send_picture` that follows fails: free the decoder, open another one, and go on from a key picture.
+
+To save battery on a phone:
+
+- Stop sending pictures while the window is `0` by `0`, and the decoder rests.
+- Pass the rate of the video as `limit` to `frame`: many screens show 90 or 120 frames per second, and a video has 60 at most.
+- Encode the video at the size it is shown. A larger one costs more to receive, to decode, and to draw.
+
+From `send_picture` to `next_picture`, a live 1280x720 picture takes about 1.5 ms on a Core i5-7500 with Linux, 2.6 ms on the same machine with Windows, and 23 ms on a phone with a Snapdragon 680, which plays 60 per second.
 
 ---
 
@@ -1310,7 +1378,7 @@ func main():
 
 ## gpudraw
 
-Immediate-mode 2D drawing on the GPU for games and app interfaces, using Vulkan on Linux, Direct3D 11 on Windows, and Metal on macOS. It draws on a window opened with [window](#window), and the program draws each frame from scratch.
+Immediate-mode 2D drawing on the GPU for games and app interfaces, using Vulkan on Linux and Android, Direct3D 11 on Windows, and Metal on macOS. It draws on a window opened with [window](#window), and the program draws each frame from scratch.
 
 ```flag
 use gpudraw
@@ -1337,13 +1405,13 @@ func main():
         draw_text(s, font, "the right arrow moves the ball", 10.0, 10.0, GRAY)
 ```
 
-Positions and sizes are `f64` pixels from the top-left corner. On Linux, `gpudraw` requires Vulkan 1.3 and loads it when the GPU screen opens; without it, the program still starts and `open_gpu_screen` returns `DrawError`.
+Positions and sizes are `f64` pixels from the top-left corner. On Linux and Android, `gpudraw` requires Vulkan 1.1 and loads it when the GPU screen opens; without it, the program still starts and `open_gpu_screen` returns `DrawError`.
 
 #### The GPU screen
 
 - `open_gpu_screen(w: Window) -> GpuScreen|DrawError`: sets up the GPU for drawing on a window opened with `open_window`. Opening the window first shows its color at once while `open_gpu_screen` connects to the GPU, which can take a few hundred milliseconds.
 - `close_gpu_screen(s: GpuScreen)`: frees what the GPU screen created and leaves the window open. Close the GPU screen before closing the window; a window may take another after one closes.
-- `frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool`: presents the frame drawn since the last call, reads the window's pending events, and starts the next frame; returns `false` once the user closes the window, and in every call after that. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting. When nothing was drawn since the last call, `wait = true` presents nothing and the window keeps what it showed, while `wait = false` presents a black frame. A `limit` above `0.0` caps frames per second: `frame` sleeps until the next frame is due, without catching up after late frames. At `0.0` or less, the display sets the pace. While a GPU screen is open, read events through `events(s)` and the input functions instead of `poll` or `wait`.
+- `frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool`: presents the frame drawn since the last call, reads the window's pending events, and starts the next frame; returns `false` once the user closes the window, and in every call after that. With `wait = true`, sleeps until an event arrives so programs that redraw only on input use no CPU while waiting. When nothing was drawn since the last call, `wait = true` presents nothing and the window keeps what it showed, while `wait = false` presents a black frame. A `limit` above `0.0` caps frames per second: `frame` sleeps until the next frame is due, without catching up after late frames. At `0.0` or less, the display sets the pace. While the window shows nothing (minimized, or behind another app), there is no display to set it, so `frame` returns 20 times per second; on Android it returns only when an event arrives, so an app behind others rests. While a GPU screen is open, read events through `events(s)` and the input functions instead of `poll` or `wait`.
 - `keep_open(s: GpuScreen)`: goes on after the user asked to close the window, so `frame` returns `true` again. The frame in which `frame` returned `false` still draws, so a program can ask about unsaved work.
 - `frame_time(s: GpuScreen) -> f64`: seconds elapsed since the previous frame.
 - `size(s: GpuScreen) -> (i32, i32)` and `scale(s: GpuScreen) -> f64`: window drawing area and display scale (see [window](#window)).
@@ -1415,6 +1483,9 @@ type Texture:
     width: i32
     height: i32
 
+type VideoTexture:
+    texture: Texture
+
 type Rect:
     x: f64
     y: f64
@@ -1425,10 +1496,13 @@ type Rect:
 - `load_texture(s: GpuScreen, path: &strview, smooth: bool = true) -> Texture|DrawError`: loads a PNG file as a texture (see [image](#image)). `smooth` blends pixels when scaled up or down; `false` keeps them sharp for pixel art.
 - `texture_from_image(s: GpuScreen, image: Image, smooth: bool = true) -> Texture` and `texture_from_pixels(s: GpuScreen, width: i32, height: i32, pixels: &listview[u8], smooth: bool = true) -> Texture`: creates a texture from 8-bit RGBA pixels, rows top to bottom.
 - `update_texture(s: GpuScreen, texture: Texture, pixels: &listview[u8])`: replaces all pixels of the texture. What the frame drew with it before the call keeps the old pixels; what it draws after uses the new ones. Use it only on textures created with `load_texture`, `texture_from_image`, or `texture_from_pixels`, not on a target's `texture`.
+- `update_texture(s: GpuScreen, v: *VideoTexture, p: VideoPicture)`: puts a picture of a [video](#video) in `v.texture`, converting its colors on the GPU. Start with `VideoTexture{}`: the first picture creates the texture, and one of another size creates it again. Call it after `frame`, as the functions that draw: while the window shows nothing, it does nothing.
 - `set_smooth(s: GpuScreen, texture: Texture, smooth: bool)`: changes whether `texture` blends pixels when scaled. Also works on a target's `texture`, for example to scale up a low-resolution target sharply.
-- `free_texture(s: GpuScreen, texture: Texture)`: frees the texture.
+- `free_texture(s: GpuScreen, texture: Texture)`: frees the texture. It also takes a `VideoTexture`.
 - `draw_texture(s, texture, x, y, tint)`: draws the whole texture at its size, multiplied by `tint` (`WHITE` leaves it unchanged).
 - `draw_texture_part(s, texture, source: Rect, dest: Rect, rotation, tint, around: Point? = null)`: draws the `source` pixels of the texture stretched into `dest`, rotated by `rotation` degrees around `around`, or around the center of `dest` if `null`.
+
+`Texture{}` draws nothing, so a video needs no check before its first picture.
 
 Smooth textures generate mipmaps so they do not shimmer when scaled down; sharp textures do not. Mipmaps use a third more GPU memory and take time to build on upload (about 5 ms for 1920x1080 opaque pixels, longer for odd dimensions or mixed alpha). When sub-rectangles of one texture are drawn much smaller, neighboring pixels bleed across their edges, so leave empty space between them.
 
@@ -1484,7 +1558,7 @@ type Camera:
 
 ## window
 
-Opens a window and reads keyboard, mouse, and window events through one API on Linux (X11), Windows, and macOS. It does not draw; pass its native handles (see `native`) to a GPU API such as `vulkan`, `d3d11`, or `metal` (see [System and GPU bindings](#system-and-gpu-bindings)).
+Opens a window and reads keyboard, mouse, touch, and window events through one API on Linux (X11), Windows, macOS, and Android. It does not draw; pass its native handles (see `native`) to a GPU API such as `vulkan`, `d3d11`, or `metal` (see [System and GPU bindings](#system-and-gpu-bindings)).
 
 ```flag
 use window
@@ -1542,7 +1616,7 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 - `wait_for(w: Window, seconds: f64) -> Event?`: like `wait`, but returns `null` when no event arrives in that time.
 - `wake(w: Window)`: may be called from any thread to wake a thread waiting in `wait` or `wait_for` with a `Woken` event. The window must stay open while other threads may call `wake`.
 
-`Event` is `Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|MouseUp|Scrolled|Woken`:
+`Event` is `Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|MouseUp|Scrolled|TouchDown|TouchMoved|TouchUp|Woken`:
 
 | Event | Fields | When |
 |---|---|---|
@@ -1555,7 +1629,8 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 | `MouseMoved` | `x: f64`, `y: f64` | The pointer moved, in pixels from the top-left corner of the drawing area. One final event arrives when the pointer leaves the drawing area, with its exit coordinates. |
 | `MouseDown`, `MouseUp` | `button: Button`, `x: f64`, `y: f64`, `mods: Mods` | A mouse button was pressed or released. |
 | `Scrolled` | `x: f64`, `y: f64` | The mouse wheel or trackpad scrolled. One wheel notch is `1.0`; positive `y` scrolls up and positive `x` scrolls left. |
-| `Woken` | | Sent by `wake`. On Linux it also arrives when the window must be drawn again, as when it appears or another window stops covering it. |
+| `TouchDown`, `TouchMoved`, `TouchUp` | `finger: i32`, `x: f64`, `y: f64`, and `cancelled: bool` in `TouchUp` | A finger touched the screen, moved, or left it (Android only). Fingers are numbered from 0, and a number is free again after its `TouchUp`. `cancelled` is `true` when the system took the finger for a gesture of its own, so the program should undo what the touch started. |
+| `Woken` | | Sent by `wake`. On Android it also arrives when a [sensor](#on-android) has readings. On Linux it also arrives when the window must be drawn again, as when it appears or another window stops covering it. |
 
 `Mods` reports which modifier keys were held: `shift`, `control`, `alt`, and `super` (Windows or Command), all `bool`. The AltGr key arrives as `KeyRightAlt` and sets neither `control` nor `alt` on Windows, so typing with it does not trigger shortcuts.
 
@@ -1574,6 +1649,8 @@ A window opened with `bar = false` still resizes from its edges, unless `resizab
 - `minimize(w: Window)`, `maximize(w: Window)`, `restore(w: Window)`, `minimized(w: Window) -> bool`, and `maximized(w: Window) -> bool`: minimizes, maximizes, restores (undoing minimize or maximize), or reports whether the window is minimized or maximized. On Linux these are requests to the window manager and take effect later, when its events are read by `poll` or `wait`; `Resized` arrives when the drawing area changes.
 - `drag(w: Window)`: call on a `MouseDown` of the left button (for example over the program's own bar) to move the window with the pointer until the button is released. The system takes the release, so `drag` itself delivers a `MouseUp` event.
 - `set_fullscreen(w: Window, on: bool)`: enters or exits fullscreen mode.
+- `safe_area(w: Window) -> (i32, i32, i32, i32)`: the `x`, `y`, width, and height, in pixels, of the part of the drawing area that the system leaves free. On Android, its bars, the camera, and the on-screen keyboard cover the rest; on other systems it is the whole drawing area. A `Woken` event arrives when it changes.
+- `show_keyboard(w: Window, on: bool)`: shows or hides the on-screen keyboard on Android, whose text arrives as `Typed`, plus `KeyDown` and `KeyUp` for Backspace and Enter. Call it with `true` again when the cursor moves to other text, so the keyboard forgets the word it was completing. Does nothing on other systems.
 - `hovered(w: Window) -> bool`: returns `true` when the pointer is over an uncovered part of the drawing area. Returns `false` on Linux while the window manager moves or resizes the window.
 - `set_cursor(w: Window, shape: CursorShape)`: sets the pointer cursor over the window. `CursorShape` is `CursorArrow|CursorText|CursorHand|CursorCrosshair|CursorResizeH|CursorResizeV|CursorResizeAll|CursorNotAllowed|CursorHidden`.
 
@@ -1599,6 +1676,50 @@ func main():
 - `clipboard(w: Window) -> &str`: returns the text on the system clipboard (**yours**), or empty text if it holds none.
 - `set_clipboard(w: Window, text: &strview)`: copies `text` to the clipboard. On Linux, the window owns the clipboard text and serves it to other programs while you keep calling `poll` or `wait`.
 
+#### On Android
+
+A window exists only inside an app (see [apk](#apk)); in a program run from the command line, `open_window` returns `WindowError`. There is one window per app, and it takes the whole screen:
+
+- `open_window` ignores its size, title, bar, and color. The functions that move, resize, minimize, or rename the window, and `set_cursor`, do nothing.
+- The first finger is also the mouse: with finger 0, `MouseMoved`, `MouseDown`, and `MouseUp` of `MouseLeft` arrive next to the touch events, so a program made for a mouse works unchanged. A cancelled touch releases the button at `-1.0, -1.0`.
+- `hovered` returns `true` while finger 0 touches the screen or a real mouse is over it.
+- The Back button and gesture arrive as `Closed`.
+- When the user goes to another app, `Resized` arrives with `0, 0` and `minimized` returns `true`. Android takes the drawing surface away then: finish what uses `native(w).surface` before asking for the next event ([gpudraw](#gpudraw) does this by itself). On return, `Resized` arrives with the new size. Android may end an app that waits behind others without telling it, so save when `Resized` brings `0, 0`.
+- `java_env() -> *JNIEnv` returns what calls Java from the current thread (see the [`android`](#system-and-gpu-bindings) bindings), for what Android offers only there.
+- `set_fullscreen` hides the bars of the system until the user swipes from the edge, draws beside the camera too, and keeps the screen on.
+
+The sensors of the phone come through the [`android`](#system-and-gpu-bindings) bindings. A queue made with `ALooper_forThread()` in the thread of the window wakes `wait` and `wait_for` with a `Woken` event when it has readings. This prints how the phone is turned, as a quaternion, 200 times per second, and lets the sensor rest while the app is in the background:
+
+```flag
+use android
+use window
+
+func main():
+    w := open_window("sensors", 0, 0)
+    if w is WindowError:
+        eprint(w)
+        return
+    defer close(w)
+    manager := ASensorManager_getInstanceForPackage("com.example.sensors") # the id of the app
+    queue := ASensorManager_createEventQueue(manager, ALooper_forThread(), 1, 0 as ALooper_callbackFunc, 0 as *byte)
+    sensor := ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_GAME_ROTATION_VECTOR) # or ASENSOR_TYPE_GYROSCOPE, in radians per second
+    while true:
+        e := wait(w)
+        if e is Closed:
+            return
+        if e is Resized:
+            if e.width == 0:
+                _ = ASensorEventQueue_disableSensor(queue, sensor)
+            else:
+                _ = ASensorEventQueue_registerSensor(queue, sensor, 5000, 0) # microseconds between readings
+        reading: ASensorEvent
+        while ASensorEventQueue_getEvents(queue, ptr(reading), 1) > 0:
+            v := array[f32, 16](reading.u)
+            print(v[0], " ", v[1], " ", v[2], " ", v[3])
+```
+
+An app that draws with [gpudraw](#gpudraw) needs no event: it reads the queue after each `frame`.
+
 #### Native handles
 
 - `native(w: Window) -> Native`: returns the OS handles for the window, for creating a GPU surface or calling system APIs directly. `Native`'s fields depend on the platform:
@@ -1608,6 +1729,7 @@ func main():
 | Linux | `display: *x11.Display`, `window: x11.Window`, `xlib: *Xlib` |
 | Windows | `hwnd: HWND`, `instance: HINSTANCE` |
 | macOS | `window: *NSWindow`, `view: *NSView` |
+| Android | `activity: *ANativeActivity`, `surface: *ANativeWindow` |
 
 On Linux, `xlib` points to a struct whose `extern func` fields hold the Xlib functions that `window` loaded under their C names (for example, `n.xlib.XFlush(n.display)`). It includes only the functions `window` uses and stays valid until the window closes.
 
@@ -1623,7 +1745,7 @@ On Linux, `window` loads `libX11.so.6` when a window opens rather than linking i
 
 ## gamepad
 
-Reads game controllers and controls rumble through one API on Linux (evdev), Windows (XInput), and macOS (GameController). Requires no window.
+Reads game controllers and controls rumble through one API on Linux (evdev), Windows (XInput), macOS (GameController), and Android. Requires no window.
 
 ```flag
 use gamepad
@@ -1661,7 +1783,7 @@ type error GamepadError:
     reason: &strview
 ```
 
-- `open_gamepad_input() -> GamepadInput|GamepadError`: opens a new input that finds the gamepads connected now and those connected later. Returns `GamepadError` if the system cannot provide gamepad input (for example, when XInput is not installed on Windows).
+- `open_gamepad_input() -> GamepadInput|GamepadError`: opens a new input that finds the gamepads connected now and those connected later. Returns `GamepadError` if the system cannot provide gamepad input (for example, when XInput is not installed on Windows, or outside of an app on Android).
 - `close_gamepad_input(input: GamepadInput)`: stops the rumble started through `input` and releases its gamepads.
 - `update_gamepads(input: GamepadInput)`: polls input events and detects newly connected or unplugged gamepads since the previous update of `input`. Call once per frame; all state returned by the functions below updates only here.
 - `gamepads(input: GamepadInput) -> &listview[Gamepad]`: returns the connected gamepads of `input` in discovery order (**a view**, valid until the next `update_gamepads` or `close_gamepad_input` of `input`). An unplugged gamepad remains in the list for one update with `pad_connected` returning `false` and all held buttons marked released, so loops over `gamepads(input)` observe those releases.
@@ -1673,7 +1795,7 @@ On `GamepadInput{}`, which never opened, or on an input that was closed, `gamepa
 #### Buttons
 
 - `pad_down(pad: Gamepad, button: PadButton) -> bool`: returns `true` while `button` is held.
-- `pad_pressed(pad: Gamepad, button: PadButton) -> bool` and `pad_released(pad: Gamepad, button: PadButton) -> bool`: report whether `button` went down or up since the previous update of the input of `pad`. On Linux, a tap shorter than one frame sets both to `true`; Windows and macOS only sample state during `update_gamepads`.
+- `pad_pressed(pad: Gamepad, button: PadButton) -> bool` and `pad_released(pad: Gamepad, button: PadButton) -> bool`: report whether `button` went down or up since the previous update of the input of `pad`. On Linux, a tap shorter than one frame sets both to `true`; the other systems only sample state during `update_gamepads`.
 
 `PadButton` names buttons by physical position regardless of their labels:
 
@@ -1702,8 +1824,52 @@ The home/guide button (with the maker's logo) is not reported because the OS res
 - **Linux**: lists any evdev device reporting `BTN_SOUTH` and a left stick (the minimum in the [Linux gamepad layout](https://docs.kernel.org/input/gamepad.html)), found at the next update after it is plugged in. Old joysticks (`BTN_JOYSTICK`) are not listed. Unreadable devices are skipped, and read-only devices work without rumble (desktop sessions usually grant read access to the active user). Sony and Nintendo drivers report north and west by position while others (such as `xpad`) report by Xbox letter; `gamepad` uses the vendor ID so both map by position. Generic HID controllers (`hid-generic`, with no dedicated kernel driver) number buttons in firmware order rather than the kernel layout, so some buttons, the right stick, or triggers may map to different names (`gamepad` has no model database). Let players rebind controls.
 - **Windows**: up to 4 XInput controllers (Xbox and compatible). PlayStation and Nintendo controllers appear only through a translation layer such as Steam. Newly plugged-in controllers take up to 1 second to appear because polling empty XInput slots is slow.
 - **macOS** (11 or later): any controller supporting GameController's extended profile. `update_gamepads` pumps the main run loop once to receive controller updates. Input is read even when the app is in the background, matching Linux and Windows.
+- **Android**: any controller the phone pairs with over Bluetooth or USB, only inside an app (see [apk](#apk)). Android names the buttons and axes of the controllers it knows, and leaves the others as Linux reports them, which `gamepad` also reads. The small remotes of VR headsets must be in their game mode; in the others they send media keys or move a mouse. While the app is behind another one it hears nothing, and all buttons read as up. Up to Android 11, `rumble` turns both motors with the higher of the two strengths. In a program that never calls `open_gamepad_input`, the system uses the controller itself: `PadEast` is the Back button, and the left stick arrives as arrow keys.
 
 On Linux, `gamepad` uses only the C library. On Windows, it loads `xinput1_4.dll` (or `xinput9_1_0.dll`) during the first `open_gamepad_input`. On macOS, it loads the GameController framework during the first `open_gamepad_input` and CoreHaptics on the first rumble, so programs start without them; it links `libobjc`, `Foundation`, and `CoreFoundation`.
+
+---
+
+## apk
+
+Packs a program into an app (`.apk`) that Android phones install. It needs no Android SDK and runs on every system; only `openssl` must be installed, to sign the app.
+
+```flag
+use apk
+
+func main():
+    app := App{id = "com.example.ball", name = "Ball", permissions = ptr(["android.permission.INTERNET"]), files = ptr([{"ball.png", "art/ball.png"}])}
+    failed := write_apk("ball.apk", app, ptr(["libball.so"]), "ball.pem")
+    if failed != null:
+        eprint(failed)
+```
+
+- `write_apk(path: &strview, app: App, libraries: &listview[&strview], key: &strview) -> (FsError|ApkError)?`: writes the app to `path`. `libraries` holds the program compiled with `flagc -target android-arm64 -shared` (every phone of today), with `-target android-x86_64 -shared` (emulators), or both. See [Android](Reference.md#android) for the whole process.
+
+`key` is a file with the private key that signs the app, created the first time. **Keep that file and do not publish it**: Android accepts a new version of an app only when the same key signed it, and anyone who has it can sign one.
+
+```flag
+type App:
+    id: &strview
+    name: &strview
+    version: &strview = "1.0"
+    build: i32 = 1
+    icon: &bytesview = []
+    permissions: &listview[&strview] = []
+    files: &listview[(&strview, &strview)] = []
+    landscape: bool
+
+type error ApkError:
+    reason: &strview
+```
+
+- `id` names the app for Android, like `com.example.ball`: two or more words with a dot between them, each a letter followed by letters, digits, or `_`. Two apps with the same `id` are versions of one app.
+- `name` appears below the icon, and `version` in the settings of the phone.
+- `build` numbers each version. Android refuses to go back to a lower one.
+- `icon` holds the bytes of a square PNG. When empty, Android shows its own.
+- `permissions` lists what the app asks Android for, by its full name, like `android.permission.INTERNET`.
+- `files` lists the files to pack: the path the program opens, and where the file is now. Android unpacks nothing by itself, so when a new version first starts, `window` writes them to the folder of the app, which is the current directory of the program: `read_file("ball.png")` works as on a computer.
+- `landscape = true` keeps the app horizontal, however the phone is held.
 
 ---
 
@@ -1720,11 +1886,12 @@ These modules declare the APIs exposed by C and Objective-C headers, letting pro
 | `x11` | Xlib, Xutil, XKB, Xrm, Xcursor, XRandR, and XInput2, including all keysyms and cursors | X11 headers |
 | `win32` | Windows, messages, input, clipboard, and DPI (`user32`), drawing contexts (`gdi32`), DLLs and errors (`kernel32`), `shcore`, `dwmapi`, `imm32`, and `shell32` | mingw-w64 headers |
 | `cocoa` | Window, event, screen, cursor, pasteboard, menu, image, and panel classes of AppKit | objc2-app-kit crate, generated from the macOS SDK |
+| `android` | `ANativeActivity`, its window, input, looper, sensors, configuration, assets, and log, plus JNI | Android NDK headers |
 
 #### What C becomes
 
 - **Functions**: keep their names in a target-guarded `extern` block, so programs targeting another OS still compile unless they call them. A library links only when the program uses one of its functions or variables (see [extern](Reference.md#extern)), so `use vulkan` does not require Vulkan to be installed until you call into it.
-- **Structs**: keep their field names and C layout. For `x11`, `vulkan`, `win32`, and `d3d11`, `tests/*_sizes.flg` verifies that every struct and union matches its C size.
+- **Structs**: keep their field names and C layout. For `x11`, `vulkan`, `win32`, `d3d11`, and `android`, `tests/*_sizes.flg` verifies that every struct and union matches its C size.
 - **Unions**: become untagged unions (`type VkClearValue = VkClearColorValue||VkClearDepthStencilValue`); read a member by converting to it (`VkClearDepthStencilValue(value)`).
 - **Bit fields**: merge into one field of their type, named after the fields it holds (`instanceCustomIndex_mask: u32`).
 - **Handles**: pointers to a void type (`type VkInstance = *VkInstance_T`, `type HWND = *HWND__`). Pass `0 as VkInstance` for C's `NULL`.
@@ -1756,4 +1923,4 @@ Each class also inherits the methods of its parent classes and `NSObject` (`reta
 
 #### Regenerating the bindings
 
-`tools/bindings/cgen.py` generates `x11`, `vulkan`, `win32`, and `d3d11` from C headers via libclang, along with their size tests. `tools/bindings/applegen.py` generates `objc`, `metal`, and `cocoa`. Both scripts list their prerequisites at the top.
+`tools/bindings/cgen.py` generates `x11`, `vulkan`, `win32`, `d3d11`, and `android` from C headers via libclang, along with their size tests. `tools/bindings/applegen.py` generates `objc`, `metal`, and `cocoa`. Both scripts list their prerequisites at the top.

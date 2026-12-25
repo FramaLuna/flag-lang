@@ -1,0 +1,64 @@
+use gpudraw
+use image
+use video
+use window
+
+type Size:
+    width: i32
+    height: i32
+
+# a picture of bands of color, with its light growing to the right
+func bands(width: i32, height: i32, bt709: bool, full: bool) -> VideoPicture:
+    p := VideoPicture{width, height, heap([]), bt709, full}
+    row := (width + 3) / 4 * 4
+    for y in 0..height:
+        for x in 0..row:
+            append(p.bytes, u8(16 + x * 200 / row))
+    for y in 0..(height + 1) / 2:
+        for x in 0..row / 2:
+            append(p.bytes, u8(60 + y / 8 * 40)) # blue
+            append(p.bytes, u8(200 - y / 8 * 40)) # and red
+    return p
+
+func main():
+    w := open_window("video test", 160, 120)
+    if w is WindowError: # no display on this machine
+        return
+    defer close(w)
+    s := open_gpu_screen(w)
+    if s is DrawError: # no GPU on this machine
+        return
+    shown: VideoTexture
+    target := new_target(s, 128, 64)
+    for turn, size in [Size{64, 48}, Size{64, 48}, Size{62, 48}, Size{50, 34}]:
+        for kind in 0..4:
+            p := bands(size.width, size.height, kind % 2 == 1, kind >= 2)
+            if frame(s):
+                begin_target(s, target)
+                clear(s, BLACK)
+                update_texture(s, shown, p)
+                draw_texture(s, shown.texture, 0.0, 0.0, WHITE)
+                draw_texture_part(s, shown.texture, Rect{0.0, 0.0, f64(size.width), f64(size.height)}, Rect{64.0, 0.0, f64(size.width) / 2.0, f64(size.height) / 2.0}, 0.0, WHITE)
+                end_target(s)
+            wanted := image_from_picture(p)
+            got := read_target(s, target)
+            worst := 0
+            for y in 0..size.height:
+                for x in 0..size.width:
+                    if y / 2 % 8 == 0 or y / 2 % 8 == 7: # there the GPU blends the colors of two bands
+                        continue
+                    for c in 0..4:
+                        worst = max(worst, abs(i64(wanted.pixels[(y * size.width + x) * 4 + c]) - i64(got.pixels[(y * 128 + x) * 4 + c])))
+            if worst > 1:
+                print("picture ", turn, " of kind ", kind, " differs by ", worst)
+            middle := (i64(size.height / 4) * 128 + 64 + size.width / 4) * 4
+            if got.pixels[middle + 3] != 255 or got.pixels[middle] == 0 and got.pixels[middle + 1] == 0:
+                print("the small one of ", turn, " is not there")
+            free(wanted)
+            free(got)
+            free(p.bytes)
+    free_texture(s, shown)
+    free_texture(s, VideoTexture{}) # as one that never had a picture
+    if frame(s):
+        draw_texture(s, Texture{}, 0.0, 0.0, WHITE)
+    close_gpu_screen(s)
