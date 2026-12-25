@@ -5,6 +5,7 @@ use math
 use os
 use image as img
 use utf8
+use video
 use window
 use vulkan
 use win32
@@ -47,6 +48,10 @@ type Texture:
     slot: i32 # its place in the textures of the GPU
     width: i32
     height: i32
+
+type VideoTexture: # {} until update_texture gives it a picture
+    texture: Texture
+    bytes: Texture # of the picture, 4 in each pixel
 
 type GpuFont:
     slot: i32 # its place in the fonts of the screen
@@ -194,7 +199,8 @@ func close_gpu_screen(s: GpuScreen):
     free(st)
 
 # shows the frame drawn, reads what happened, and starts the next one; false once the user closes the window. With wait it
-# sleeps until something happens, and after a frame that drew nothing the window keeps what it showed
+# sleeps until something happens, and after a frame that drew nothing the window keeps what it showed. While the window shows
+# nothing, minimized or behind other apps, there are 20 frames per second
 func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
     st := s.state
     if st.drawing or not wait and begin(st):
@@ -219,6 +225,10 @@ func frame(s: GpuScreen, wait: bool = false, limit: f64 = 0.0) -> bool:
     st.events.len = 0
     if wait and not st.closed:
         take(st, window.wait(st.window))
+    elif st.width == 0: # no screen to wait for sets the pace, and an app of a phone rests
+        e: Event? = window.wait(st.window) if @android() else wait_for(st.window, 0.05)
+        if e != null:
+            take(st, e)
     while true:
         e := poll(st.window)
         if e == null:
@@ -247,9 +257,10 @@ priv func take(st: *State, e: Event):
     case Closed:
         st.closed = true
     case Resized:
-        st.width = e.width
-        st.height = e.height
-        gpu_resize(ptr(st.gpu), e.width, e.height)
+        if e.width != st.width or e.height != st.height:
+            st.width = e.width
+            st.height = e.height
+            gpu_resize(ptr(st.gpu), e.width, e.height)
     case KeyDown:
         if not e.repeat:
             append(st.pressed, e.key)
@@ -291,7 +302,7 @@ priv func take(st: *State, e: Event):
             append(st.unclicked, st.buttons[:])
             clear(st.keys)
             clear(st.buttons)
-    case Woken:
+    case TouchDown, TouchMoved, TouchUp, Woken:
         pass
 
 # starts the frame on the GPU, the first time it draws; false while the window shows nothing, minimized
@@ -682,6 +693,27 @@ func update_texture(s: GpuScreen, texture: Texture, pixels: &listview[u8]):
     gpu_update(ptr(st.gpu), texture.slot, 0, 0, texture.width, texture.height, ptr(pixels.*) as *u8, smaller[:])
     t.mipped = t.smooth
 
+# draws the picture into its texture, so it does nothing outside a frame or while the window shows nothing
+func update_texture(s: GpuScreen, v: *VideoTexture, p: VideoPicture):
+    st := s.state
+    if not begin(st):
+        return
+    if v.texture.width == p.width and v.texture.height == p.height:
+        update_texture(s, v.bytes, p.bytes)
+    else:
+        free_texture(s, v.*)
+        wide := (p.width + 3) / 4
+        v.texture = new_target(s, p.width, p.height).texture
+        v.bytes = texture_from_pixels(s, wide, i32(p.bytes.len / 4) / wide, p.bytes, false)
+    end_pass(st)
+    gpu_pass(ptr(st.gpu), v.texture.slot, true, TRANSPARENT)
+    corners: array[Vertex, 6]
+    for k, c in [{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}]:
+        corners[k] = Vertex{f32(p.width * c.0), f32(p.height * c.1), f32(c.0), f32(c.1), packed(WHITE), 0.0, 0.0, f32(p.width), f32(p.height), -2.0, f32(i32(p.bt709) + 2 * i32(p.full)), 0.0}
+    gpu_draw(ptr(st.gpu), ptr(corners[0]), 6, v.bytes.slot, Clip{0, 0, p.width, p.height}, p.width, p.height)
+    gpu_end_pass(ptr(st.gpu))
+    append(st.used, v.bytes.slot)
+
 # gives the place of a texture to a new one
 priv func remake(st: *State, texture: Texture, pixels: &listview[u8]):
     g := ptr(st.gpu)
@@ -778,6 +810,11 @@ func free_texture(s: GpuScreen, texture: Texture):
     else:
         gpu_free(ptr(st.gpu), texture.slot)
 
+func free_texture(s: GpuScreen, v: VideoTexture):
+    if v.texture.width > 0:
+        free_texture(s, v.texture)
+        free_texture(s, v.bytes)
+
 func draw_texture(s: GpuScreen, texture: Texture, x: f64, y: f64, tint: Color):
     draw_texture_part(s, texture, Rect{0.0, 0.0, f64(texture.width), f64(texture.height)}, Rect{x, y, f64(texture.width), f64(texture.height)}, 0.0, tint)
 
@@ -785,7 +822,7 @@ func draw_texture(s: GpuScreen, texture: Texture, x: f64, y: f64, tint: Color):
 # center of dest when there is none
 func draw_texture_part(s: GpuScreen, texture: Texture, source: Rect, dest: Rect, rotation: f64, tint: Color, around: Point? = null):
     st := s.state
-    if not batch(st, texture.slot):
+    if texture.width == 0 or not batch(st, texture.slot): # {} has nothing to draw
         return
     c := packed(tint)
     u0 := source.x / f64(texture.width)
@@ -1027,8 +1064,9 @@ func reset_camera(s: GpuScreen):
 
 where @linux():
     priv type Gpu:
+        window: Window
         instance: VkInstance
-        surface: VkSurfaceKHR
+        surface: VkSurfaceKHR # of the window
         physical: VkPhysicalDevice
         device: VkDevice
         queue: VkQueue
@@ -1041,15 +1079,19 @@ where @linux():
         height: u32
         images: &list[VkImage] = heap([])
         views: &list[VkImageView] = heap([])
+        framebuffers: &list[VkFramebuffer] = heap([]) # of views
         done: &list[VkSemaphore] = heap([]) # each image of the swapchain, drawn
         image: u32 # of the swapchain, this frame
         acquired: bool # the frame has not waited yet for its image to be free
         pool: VkCommandPool
         frames: array[Frame, 2]
         frame: i64
+        copies: &list[Copy] = heap([])
+        copy: i64
         layout: VkDescriptorSetLayout
         sets: VkDescriptorPool
         pipeline_layout: VkPipelineLayout
+        passes: array[VkRenderPass, 2] # one draws over what the image has, and the other clears it first
         pipeline: VkPipeline
         smooth: VkSampler
         sharp: VkSampler
@@ -1068,16 +1110,15 @@ where @linux():
         vkBeginCommandBuffer: PFN_vkBeginCommandBuffer
         vkBindBufferMemory: PFN_vkBindBufferMemory
         vkBindImageMemory: PFN_vkBindImageMemory
-        vkCmdBeginRendering: PFN_vkCmdBeginRendering
+        vkCmdBeginRenderPass: PFN_vkCmdBeginRenderPass
         vkCmdBindDescriptorSets: PFN_vkCmdBindDescriptorSets
         vkCmdBindPipeline: PFN_vkCmdBindPipeline
         vkCmdBindVertexBuffers: PFN_vkCmdBindVertexBuffers
-        vkCmdClearColorImage: PFN_vkCmdClearColorImage
         vkCmdCopyBufferToImage: PFN_vkCmdCopyBufferToImage
         vkCmdCopyImageToBuffer: PFN_vkCmdCopyImageToBuffer
         vkCmdDraw: PFN_vkCmdDraw
-        vkCmdEndRendering: PFN_vkCmdEndRendering
-        vkCmdPipelineBarrier2: PFN_vkCmdPipelineBarrier2
+        vkCmdEndRenderPass: PFN_vkCmdEndRenderPass
+        vkCmdPipelineBarrier: PFN_vkCmdPipelineBarrier
         vkCmdPushConstants: PFN_vkCmdPushConstants
         vkCmdSetScissor: PFN_vkCmdSetScissor
         vkCmdSetViewport: PFN_vkCmdSetViewport
@@ -1087,27 +1128,32 @@ where @linux():
         vkCreateDescriptorSetLayout: PFN_vkCreateDescriptorSetLayout
         vkCreateDevice: PFN_vkCreateDevice
         vkCreateFence: PFN_vkCreateFence
+        vkCreateFramebuffer: PFN_vkCreateFramebuffer
         vkCreateGraphicsPipelines: PFN_vkCreateGraphicsPipelines
         vkCreateImage: PFN_vkCreateImage
         vkCreateImageView: PFN_vkCreateImageView
         vkCreateInstance: PFN_vkCreateInstance
         vkCreatePipelineLayout: PFN_vkCreatePipelineLayout
+        vkCreateRenderPass: PFN_vkCreateRenderPass
         vkCreateSampler: PFN_vkCreateSampler
         vkCreateSemaphore: PFN_vkCreateSemaphore
         vkCreateShaderModule: PFN_vkCreateShaderModule
         vkCreateSwapchainKHR: PFN_vkCreateSwapchainKHR
         vkCreateXlibSurfaceKHR: PFN_vkCreateXlibSurfaceKHR
+        vkCreateAndroidSurfaceKHR: PFN_vkCreateAndroidSurfaceKHR
         vkDestroyBuffer: PFN_vkDestroyBuffer
         vkDestroyCommandPool: PFN_vkDestroyCommandPool
         vkDestroyDescriptorPool: PFN_vkDestroyDescriptorPool
         vkDestroyDescriptorSetLayout: PFN_vkDestroyDescriptorSetLayout
         vkDestroyDevice: PFN_vkDestroyDevice
         vkDestroyFence: PFN_vkDestroyFence
+        vkDestroyFramebuffer: PFN_vkDestroyFramebuffer
         vkDestroyImage: PFN_vkDestroyImage
         vkDestroyImageView: PFN_vkDestroyImageView
         vkDestroyInstance: PFN_vkDestroyInstance
         vkDestroyPipeline: PFN_vkDestroyPipeline
         vkDestroyPipelineLayout: PFN_vkDestroyPipelineLayout
+        vkDestroyRenderPass: PFN_vkDestroyRenderPass
         vkDestroySampler: PFN_vkDestroySampler
         vkDestroySemaphore: PFN_vkDestroySemaphore
         vkDestroyShaderModule: PFN_vkDestroyShaderModule
@@ -1116,7 +1162,6 @@ where @linux():
         vkDeviceWaitIdle: PFN_vkDeviceWaitIdle
         vkEndCommandBuffer: PFN_vkEndCommandBuffer
         vkEnumeratePhysicalDevices: PFN_vkEnumeratePhysicalDevices
-        vkFreeCommandBuffers: PFN_vkFreeCommandBuffers
         vkFreeDescriptorSets: PFN_vkFreeDescriptorSets
         vkFreeMemory: PFN_vkFreeMemory
         vkGetBufferMemoryRequirements: PFN_vkGetBufferMemoryRequirements
@@ -1132,10 +1177,7 @@ where @linux():
         vkMapMemory: PFN_vkMapMemory
         vkQueuePresentKHR: PFN_vkQueuePresentKHR
         vkQueueSubmit: PFN_vkQueueSubmit
-        vkQueueWaitIdle: PFN_vkQueueWaitIdle
-        vkResetCommandBuffer: PFN_vkResetCommandBuffer
         vkResetFences: PFN_vkResetFences
-        vkUnmapMemory: PFN_vkUnmapMemory
         vkUpdateDescriptorSets: PFN_vkUpdateDescriptorSets
         vkWaitForFences: PFN_vkWaitForFences
 
@@ -1143,39 +1185,51 @@ where @linux():
         commands: VkCommandBuffer
         fence: VkFence
         acquired: VkSemaphore
-        buffer: VkBuffer
+        vertices: &list[Buffer] = heap([]) # each twice as big as the one before, made when a frame does not fit there
+        filling: i64 # the one that takes them
+        used: i64 # of it
+
+    priv type Copy: # of pixels to a texture or from one, which the GPU runs apart from the frame
+        commands: VkCommandBuffer
+        fence: VkFence
+        pixels: Buffer
+
+    priv type Buffer: # that the CPU and the GPU share
+        handle: VkBuffer
         memory: VkDeviceMemory
-        mapped: *byte
-        capacity: i64
-        used: i64
-        retired: &list[(VkBuffer, VkDeviceMemory)] = heap([]) # buffers that grew, freed when the frame comes back
+        bytes: *byte
+        size: i64
 
     priv type GpuTexture:
         image: VkImage
         memory: VkDeviceMemory
         view: VkImageView
+        framebuffer: VkFramebuffer # of a target
         sets: array[VkDescriptorSet, 2] # with the sharp sampler and with the smooth one
         width: i32
         height: i32
         smooth: bool
         mipped: bool # its mipmaps, if it needs any, are of the pixels it has
         target: bool
+        written: bool # and then it rests as a shader reads it, between passes and copies
         live: bool
 
     priv NO_ALLOCATOR = 0 as *VkAllocationCallbacks
 
     priv func gpu_open(g: *Gpu, w: Window, width: i32, height: i32) -> DrawError?:
-        loader := load_library("libvulkan.so.1")
+        name := "libvulkan.so" if @android() else "libvulkan.so.1"
+        loader := load_library(name)
         if loader is LoadError:
-            return DrawError{"cannot draw; Vulkan is not installed (no libvulkan.so.1)"}
+            return DrawError{"cannot draw; Vulkan is not installed (no " + name + ")"}
+        g.window = w
         g.loader = loader
         entry := find_symbol(loader, "vkGetInstanceProcAddr")
         if entry == null:
-            return DrawError{"cannot draw; libvulkan.so.1 has no vkGetInstanceProcAddr"}
+            return DrawError{"cannot draw; " + name + " has no vkGetInstanceProcAddr"}
         g.vk.vkGetInstanceProcAddr = entry as PFN_vkGetInstanceProcAddr
         g.vk.vkCreateInstance = called(g, "vkCreateInstance") as PFN_vkCreateInstance
-        app := VkApplicationInfo{sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, pApplicationName = "flag", apiVersion = VK_API_VERSION_1_3}
-        extensions: array[cstr, 2] = ["VK_KHR_surface", "VK_KHR_xlib_surface"]
+        app := VkApplicationInfo{sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, pApplicationName = "flag", apiVersion = VK_API_VERSION_1_1}
+        extensions: array[cstr, 2] = ["VK_KHR_surface", "VK_KHR_android_surface" if @android() else "VK_KHR_xlib_surface"]
         given := VkInstanceCreateInfo{sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, pApplicationInfo = ptr(app), enabledExtensionCount = 2, ppEnabledExtensionNames = ptr(extensions[0])}
         if g.vk.vkCreateInstance(given, NO_ALLOCATOR, ptr(g.instance)) != VK_SUCCESS:
             return DrawError{"cannot draw; Vulkan failed to create an instance (no driver installed)"}
@@ -1186,16 +1240,15 @@ where @linux():
         g.vk.vkBeginCommandBuffer = called(g, "vkBeginCommandBuffer") as PFN_vkBeginCommandBuffer
         g.vk.vkBindBufferMemory = called(g, "vkBindBufferMemory") as PFN_vkBindBufferMemory
         g.vk.vkBindImageMemory = called(g, "vkBindImageMemory") as PFN_vkBindImageMemory
-        g.vk.vkCmdBeginRendering = called(g, "vkCmdBeginRendering") as PFN_vkCmdBeginRendering
+        g.vk.vkCmdBeginRenderPass = called(g, "vkCmdBeginRenderPass") as PFN_vkCmdBeginRenderPass
         g.vk.vkCmdBindDescriptorSets = called(g, "vkCmdBindDescriptorSets") as PFN_vkCmdBindDescriptorSets
         g.vk.vkCmdBindPipeline = called(g, "vkCmdBindPipeline") as PFN_vkCmdBindPipeline
         g.vk.vkCmdBindVertexBuffers = called(g, "vkCmdBindVertexBuffers") as PFN_vkCmdBindVertexBuffers
-        g.vk.vkCmdClearColorImage = called(g, "vkCmdClearColorImage") as PFN_vkCmdClearColorImage
         g.vk.vkCmdCopyBufferToImage = called(g, "vkCmdCopyBufferToImage") as PFN_vkCmdCopyBufferToImage
         g.vk.vkCmdCopyImageToBuffer = called(g, "vkCmdCopyImageToBuffer") as PFN_vkCmdCopyImageToBuffer
         g.vk.vkCmdDraw = called(g, "vkCmdDraw") as PFN_vkCmdDraw
-        g.vk.vkCmdEndRendering = called(g, "vkCmdEndRendering") as PFN_vkCmdEndRendering
-        g.vk.vkCmdPipelineBarrier2 = called(g, "vkCmdPipelineBarrier2") as PFN_vkCmdPipelineBarrier2
+        g.vk.vkCmdEndRenderPass = called(g, "vkCmdEndRenderPass") as PFN_vkCmdEndRenderPass
+        g.vk.vkCmdPipelineBarrier = called(g, "vkCmdPipelineBarrier") as PFN_vkCmdPipelineBarrier
         g.vk.vkCmdPushConstants = called(g, "vkCmdPushConstants") as PFN_vkCmdPushConstants
         g.vk.vkCmdSetScissor = called(g, "vkCmdSetScissor") as PFN_vkCmdSetScissor
         g.vk.vkCmdSetViewport = called(g, "vkCmdSetViewport") as PFN_vkCmdSetViewport
@@ -1205,26 +1258,31 @@ where @linux():
         g.vk.vkCreateDescriptorSetLayout = called(g, "vkCreateDescriptorSetLayout") as PFN_vkCreateDescriptorSetLayout
         g.vk.vkCreateDevice = called(g, "vkCreateDevice") as PFN_vkCreateDevice
         g.vk.vkCreateFence = called(g, "vkCreateFence") as PFN_vkCreateFence
+        g.vk.vkCreateFramebuffer = called(g, "vkCreateFramebuffer") as PFN_vkCreateFramebuffer
         g.vk.vkCreateGraphicsPipelines = called(g, "vkCreateGraphicsPipelines") as PFN_vkCreateGraphicsPipelines
         g.vk.vkCreateImage = called(g, "vkCreateImage") as PFN_vkCreateImage
         g.vk.vkCreateImageView = called(g, "vkCreateImageView") as PFN_vkCreateImageView
         g.vk.vkCreatePipelineLayout = called(g, "vkCreatePipelineLayout") as PFN_vkCreatePipelineLayout
+        g.vk.vkCreateRenderPass = called(g, "vkCreateRenderPass") as PFN_vkCreateRenderPass
         g.vk.vkCreateSampler = called(g, "vkCreateSampler") as PFN_vkCreateSampler
         g.vk.vkCreateSemaphore = called(g, "vkCreateSemaphore") as PFN_vkCreateSemaphore
         g.vk.vkCreateShaderModule = called(g, "vkCreateShaderModule") as PFN_vkCreateShaderModule
         g.vk.vkCreateSwapchainKHR = called(g, "vkCreateSwapchainKHR") as PFN_vkCreateSwapchainKHR
         g.vk.vkCreateXlibSurfaceKHR = called(g, "vkCreateXlibSurfaceKHR") as PFN_vkCreateXlibSurfaceKHR
+        g.vk.vkCreateAndroidSurfaceKHR = called(g, "vkCreateAndroidSurfaceKHR") as PFN_vkCreateAndroidSurfaceKHR
         g.vk.vkDestroyBuffer = called(g, "vkDestroyBuffer") as PFN_vkDestroyBuffer
         g.vk.vkDestroyCommandPool = called(g, "vkDestroyCommandPool") as PFN_vkDestroyCommandPool
         g.vk.vkDestroyDescriptorPool = called(g, "vkDestroyDescriptorPool") as PFN_vkDestroyDescriptorPool
         g.vk.vkDestroyDescriptorSetLayout = called(g, "vkDestroyDescriptorSetLayout") as PFN_vkDestroyDescriptorSetLayout
         g.vk.vkDestroyDevice = called(g, "vkDestroyDevice") as PFN_vkDestroyDevice
         g.vk.vkDestroyFence = called(g, "vkDestroyFence") as PFN_vkDestroyFence
+        g.vk.vkDestroyFramebuffer = called(g, "vkDestroyFramebuffer") as PFN_vkDestroyFramebuffer
         g.vk.vkDestroyImage = called(g, "vkDestroyImage") as PFN_vkDestroyImage
         g.vk.vkDestroyImageView = called(g, "vkDestroyImageView") as PFN_vkDestroyImageView
         g.vk.vkDestroyInstance = called(g, "vkDestroyInstance") as PFN_vkDestroyInstance
         g.vk.vkDestroyPipeline = called(g, "vkDestroyPipeline") as PFN_vkDestroyPipeline
         g.vk.vkDestroyPipelineLayout = called(g, "vkDestroyPipelineLayout") as PFN_vkDestroyPipelineLayout
+        g.vk.vkDestroyRenderPass = called(g, "vkDestroyRenderPass") as PFN_vkDestroyRenderPass
         g.vk.vkDestroySampler = called(g, "vkDestroySampler") as PFN_vkDestroySampler
         g.vk.vkDestroySemaphore = called(g, "vkDestroySemaphore") as PFN_vkDestroySemaphore
         g.vk.vkDestroyShaderModule = called(g, "vkDestroyShaderModule") as PFN_vkDestroyShaderModule
@@ -1233,7 +1291,6 @@ where @linux():
         g.vk.vkDeviceWaitIdle = called(g, "vkDeviceWaitIdle") as PFN_vkDeviceWaitIdle
         g.vk.vkEndCommandBuffer = called(g, "vkEndCommandBuffer") as PFN_vkEndCommandBuffer
         g.vk.vkEnumeratePhysicalDevices = called(g, "vkEnumeratePhysicalDevices") as PFN_vkEnumeratePhysicalDevices
-        g.vk.vkFreeCommandBuffers = called(g, "vkFreeCommandBuffers") as PFN_vkFreeCommandBuffers
         g.vk.vkFreeDescriptorSets = called(g, "vkFreeDescriptorSets") as PFN_vkFreeDescriptorSets
         g.vk.vkFreeMemory = called(g, "vkFreeMemory") as PFN_vkFreeMemory
         g.vk.vkGetBufferMemoryRequirements = called(g, "vkGetBufferMemoryRequirements") as PFN_vkGetBufferMemoryRequirements
@@ -1249,15 +1306,10 @@ where @linux():
         g.vk.vkMapMemory = called(g, "vkMapMemory") as PFN_vkMapMemory
         g.vk.vkQueuePresentKHR = called(g, "vkQueuePresentKHR") as PFN_vkQueuePresentKHR
         g.vk.vkQueueSubmit = called(g, "vkQueueSubmit") as PFN_vkQueueSubmit
-        g.vk.vkQueueWaitIdle = called(g, "vkQueueWaitIdle") as PFN_vkQueueWaitIdle
-        g.vk.vkResetCommandBuffer = called(g, "vkResetCommandBuffer") as PFN_vkResetCommandBuffer
         g.vk.vkResetFences = called(g, "vkResetFences") as PFN_vkResetFences
-        g.vk.vkUnmapMemory = called(g, "vkUnmapMemory") as PFN_vkUnmapMemory
         g.vk.vkUpdateDescriptorSets = called(g, "vkUpdateDescriptorSets") as PFN_vkUpdateDescriptorSets
         g.vk.vkWaitForFences = called(g, "vkWaitForFences") as PFN_vkWaitForFences
-        n := native(w)
-        surface := VkXlibSurfaceCreateInfoKHR{sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR, dpy = n.display as *byte, window = n.window}
-        if g.vk.vkCreateXlibSurfaceKHR(g.instance, surface, NO_ALLOCATOR, ptr(g.surface)) != VK_SUCCESS:
+        if not make_surface(g):
             return DrawError{"cannot draw; Vulkan failed to create a window surface"}
         count: u32 = 0
         _ = g.vk.vkEnumeratePhysicalDevices(g.instance, ptr(count), 0 as *VkPhysicalDevice)
@@ -1272,7 +1324,7 @@ where @linux():
         for d in devices: # a GPU of its own first, then one in the processor, then any
             properties: VkPhysicalDeviceProperties
             g.vk.vkGetPhysicalDeviceProperties(d, ptr(properties))
-            if properties.apiVersion < VK_API_VERSION_1_3:
+            if properties.apiVersion < VK_API_VERSION_1_1:
                 continue
             families: u32 = 0
             g.vk.vkGetPhysicalDeviceQueueFamilyProperties(d, ptr(families), 0 as *VkQueueFamilyProperties)
@@ -1292,27 +1344,26 @@ where @linux():
                     found = true
                     break
         if not found:
-            return DrawError{"cannot draw; no GPU supports Vulkan 1.3 on this window"}
+            return DrawError{"cannot draw; no GPU supports Vulkan 1.1 on this window"}
         g.vk.vkGetPhysicalDeviceMemoryProperties(g.physical, ptr(g.memory))
         priority: f32 = 1.0
         queue := VkDeviceQueueCreateInfo{sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex = g.family, queueCount = 1, pQueuePriorities = ptr(priority)}
-        features := VkPhysicalDeviceVulkan13Features{sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, synchronization2 = VK_TRUE, dynamicRendering = VK_TRUE}
         swap: array[cstr, 1] = ["VK_KHR_swapchain"]
-        device := VkDeviceCreateInfo{sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, pNext = ptr(features) as *byte, queueCreateInfoCount = 1, pQueueCreateInfos = ptr(queue), enabledExtensionCount = 1, ppEnabledExtensionNames = ptr(swap[0])}
+        device := VkDeviceCreateInfo{sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, queueCreateInfoCount = 1, pQueueCreateInfos = ptr(queue), enabledExtensionCount = 1, ppEnabledExtensionNames = ptr(swap[0])}
         if g.vk.vkCreateDevice(g.physical, device, NO_ALLOCATOR, ptr(g.device)) != VK_SUCCESS:
             return DrawError{"cannot draw; Vulkan failed to create a device"}
         g.vk.vkGetDeviceQueue(g.device, g.family, 0, ptr(g.queue))
         pool := VkCommandPoolCreateInfo{sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queueFamilyIndex = g.family}
         _ = g.vk.vkCreateCommandPool(g.device, pool, NO_ALLOCATOR, ptr(g.pool))
+        for k in 0..4:
+            commands, fence := commands_of(g)
+            append(g.copies, Copy{commands = commands, fence = fence})
         for f in g.frames:
-            take_commands := VkCommandBufferAllocateInfo{sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool = g.pool, level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount = 1}
-            _ = g.vk.vkAllocateCommandBuffers(g.device, take_commands, ptr(f.commands))
-            fence := VkFenceCreateInfo{sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, flags = VK_FENCE_CREATE_SIGNALED_BIT}
-            _ = g.vk.vkCreateFence(g.device, fence, NO_ALLOCATOR, ptr(f.fence))
+            f.commands, f.fence = commands_of(g)
+            f.vertices = heap([])
+            append(f.vertices, new_buffer(g, 1 << 20))
             semaphore := VkSemaphoreCreateInfo{sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}
             _ = g.vk.vkCreateSemaphore(g.device, semaphore, NO_ALLOCATOR, ptr(f.acquired))
-            f.retired = heap([])
-            grow(g, ptr(f), 1 << 20)
         binding := VkDescriptorSetLayoutBinding{binding = 0, descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptorCount = 1, stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT}
         layout := VkDescriptorSetLayoutCreateInfo{sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, bindingCount = 1, pBindings = ptr(binding)}
         _ = g.vk.vkCreateDescriptorSetLayout(g.device, layout, NO_ALLOCATOR, ptr(g.layout))
@@ -1340,6 +1391,15 @@ where @linux():
         if failed is DrawError:
             return failed
         return swapchain(g)
+
+    priv func make_surface(g: *Gpu) -> bool:
+        n := native(g.window)
+        where @android():
+            given := VkAndroidSurfaceCreateInfoKHR{sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, window = n.surface as *vulkan.ANativeWindow}
+            return g.vk.vkCreateAndroidSurfaceKHR(g.instance, given, NO_ALLOCATOR, ptr(g.surface)) == VK_SUCCESS
+        where not @android():
+            given := VkXlibSurfaceCreateInfoKHR{sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR, dpy = n.display as *byte, window = n.window}
+            return g.vk.vkCreateXlibSurfaceKHR(g.instance, given, NO_ALLOCATOR, ptr(g.surface)) == VK_SUCCESS
 
     priv func called(g: *Gpu, name: cstr) -> *byte:
         return g.vk.vkGetInstanceProcAddr(g.instance, name) as *byte
@@ -1370,8 +1430,13 @@ where @linux():
         blend := VkPipelineColorBlendStateCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, attachmentCount = 1, pAttachments = ptr(mixing)}
         changing: array[VkDynamicState, 2] = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR]
         dynamic := VkPipelineDynamicStateCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, dynamicStateCount = 2, pDynamicStates = ptr(changing[0])}
-        rendering := VkPipelineRenderingCreateInfo{sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, colorAttachmentCount = 1, pColorAttachmentFormats = ptr(g.format)}
-        given := VkGraphicsPipelineCreateInfo{sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, pNext = ptr(rendering) as *byte, stageCount = 2, pStages = ptr(stages[0]), pVertexInputState = ptr(input), pInputAssemblyState = ptr(assembly), pViewportState = ptr(viewport), pRasterizationState = ptr(raster), pMultisampleState = ptr(samples), pColorBlendState = ptr(blend), pDynamicState = ptr(dynamic), layout = g.pipeline_layout}
+        for clears in [false, true]:
+            attachment := VkAttachmentDescription{format = g.format, samples = VK_SAMPLE_COUNT_1_BIT, loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR if clears else VK_ATTACHMENT_LOAD_OP_LOAD, storeOp = VK_ATTACHMENT_STORE_OP_STORE, stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}
+            drawn := VkAttachmentReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}
+            subpass := VkSubpassDescription{pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, colorAttachmentCount = 1, pColorAttachments = ptr(drawn)}
+            pass_given := VkRenderPassCreateInfo{sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, attachmentCount = 1, pAttachments = ptr(attachment), subpassCount = 1, pSubpasses = ptr(subpass)}
+            _ = g.vk.vkCreateRenderPass(g.device, pass_given, NO_ALLOCATOR, ptr(g.passes[i64(clears)]))
+        given := VkGraphicsPipelineCreateInfo{sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, renderPass = g.passes[0], stageCount = 2, pStages = ptr(stages[0]), pVertexInputState = ptr(input), pInputAssemblyState = ptr(assembly), pViewportState = ptr(viewport), pRasterizationState = ptr(raster), pMultisampleState = ptr(samples), pColorBlendState = ptr(blend), pDynamicState = ptr(dynamic), layout = g.pipeline_layout}
         made := g.vk.vkCreateGraphicsPipelines(g.device, 0 as VkPipelineCache, 1, given, NO_ALLOCATOR, ptr(g.pipeline))
         for m in modules:
             g.vk.vkDestroyShaderModule(g.device, m, NO_ALLOCATOR)
@@ -1381,6 +1446,24 @@ where @linux():
 
     # the images that the window shows, made again when it changes size
     priv func swapchain(g: *Gpu) -> DrawError?:
+        for f in g.framebuffers:
+            g.vk.vkDestroyFramebuffer(g.device, f, NO_ALLOCATOR)
+        for v in g.views:
+            g.vk.vkDestroyImageView(g.device, v, NO_ALLOCATOR)
+        for d in g.done:
+            g.vk.vkDestroySemaphore(g.device, d, NO_ALLOCATOR)
+        g.framebuffers.len = 0
+        g.views.len = 0
+        g.done.len = 0
+        where @android(): # it takes the surface from an app in the background, and gives another one after
+            if g.width == 0:
+                g.vk.vkDestroySwapchainKHR(g.device, g.swapchain, NO_ALLOCATOR)
+                g.vk.vkDestroySurfaceKHR(g.instance, g.surface, NO_ALLOCATOR)
+                g.swapchain = 0 as VkSwapchainKHR
+                g.surface = 0 as VkSurfaceKHR
+                return null
+            if g.surface as u64 == 0 and not make_surface(g):
+                return DrawError{"cannot draw; Vulkan failed to create a window surface"}
         caps: VkSurfaceCapabilitiesKHR
         _ = g.vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical, g.surface, ptr(caps))
         if caps.currentExtent.width != 0xffff_ffff:
@@ -1395,17 +1478,11 @@ where @linux():
         usage := caps.supportedUsageFlags and (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
         g.readable = (usage and VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0
         old := g.swapchain
-        given := VkSwapchainCreateInfoKHR{sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, surface = g.surface, minImageCount = images, imageFormat = g.format, imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, imageExtent = VkExtent2D{g.width, g.height}, imageArrayLayers = 1, imageUsage = usage, imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, preTransform = caps.currentTransform, compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, presentMode = VK_PRESENT_MODE_FIFO_KHR, clipped = VK_TRUE, oldSwapchain = old}
+        given := VkSwapchainCreateInfoKHR{sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, surface = g.surface, minImageCount = images, imageFormat = g.format, imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, imageExtent = VkExtent2D{g.width, g.height}, imageArrayLayers = 1, imageUsage = usage, imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR if (caps.supportedCompositeAlpha and VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0 else VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, presentMode = VK_PRESENT_MODE_FIFO_KHR, clipped = VK_TRUE, oldSwapchain = old}
         if g.vk.vkCreateSwapchainKHR(g.device, given, NO_ALLOCATOR, ptr(g.swapchain)) != VK_SUCCESS:
             return DrawError{"cannot draw; Vulkan failed to create the window swapchain"}
         if old as u64 != 0:
             g.vk.vkDestroySwapchainKHR(g.device, old, NO_ALLOCATOR)
-        for v in g.views:
-            g.vk.vkDestroyImageView(g.device, v, NO_ALLOCATOR)
-        for d in g.done:
-            g.vk.vkDestroySemaphore(g.device, d, NO_ALLOCATOR)
-        g.views.len = 0
-        g.done.len = 0
         _ = g.vk.vkGetSwapchainImagesKHR(g.device, g.swapchain, ptr(count), 0 as *VkImage)
         g.images.len = 0
         for k in 0..count:
@@ -1413,6 +1490,7 @@ where @linux():
         _ = g.vk.vkGetSwapchainImagesKHR(g.device, g.swapchain, ptr(count), ptr(g.images[0]))
         for image in g.images:
             append(g.views, view_of(g, image, g.format))
+            append(g.framebuffers, framebuffer_of(g, g.views[-1], g.width, g.height))
             semaphore := VkSemaphoreCreateInfo{sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}
             append(g.done, 0 as VkSemaphore)
             _ = g.vk.vkCreateSemaphore(g.device, semaphore, NO_ALLOCATOR, ptr(g.done[-1]))
@@ -1422,6 +1500,13 @@ where @linux():
         given := VkImageViewCreateInfo{sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, image = image, viewType = VK_IMAGE_VIEW_TYPE_2D, format = format, subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, u32(VK_REMAINING_MIP_LEVELS), 0, 1}}
         made := 0 as VkImageView
         _ = g.vk.vkCreateImageView(g.device, given, NO_ALLOCATOR, ptr(made))
+        return made
+
+    # what a pass draws on; both passes take it, they only differ in how they start
+    priv func framebuffer_of(g: *Gpu, view: VkImageView, width: u32, height: u32) -> VkFramebuffer:
+        given := VkFramebufferCreateInfo{sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, renderPass = g.passes[0], attachmentCount = 1, pAttachments = ptr(view), width = width, height = height, layers = 1}
+        made := 0 as VkFramebuffer
+        _ = g.vk.vkCreateFramebuffer(g.device, given, NO_ALLOCATOR, ptr(made))
         return made
 
     priv func memory_of(g: *Gpu, needs: VkMemoryRequirements, wanted: u32) -> VkDeviceMemory:
@@ -1436,43 +1521,58 @@ where @linux():
         return made
 
     # a buffer the CPU writes and the GPU reads
-    priv func host_buffer(g: *Gpu, size: i64, usage: VkBufferUsageFlags) -> (VkBuffer, VkDeviceMemory):
-        given := VkBufferCreateInfo{sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, size = u64(size), usage = usage, sharingMode = VK_SHARING_MODE_EXCLUSIVE}
-        buffer := 0 as VkBuffer
-        _ = g.vk.vkCreateBuffer(g.device, given, NO_ALLOCATOR, ptr(buffer))
+    priv func new_buffer(g: *Gpu, size: i64) -> Buffer:
+        b := Buffer{size = size}
+        given := VkBufferCreateInfo{sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, size = u64(size), usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT, sharingMode = VK_SHARING_MODE_EXCLUSIVE}
+        _ = g.vk.vkCreateBuffer(g.device, given, NO_ALLOCATOR, ptr(b.handle))
         needs: VkMemoryRequirements
-        g.vk.vkGetBufferMemoryRequirements(g.device, buffer, ptr(needs))
-        memory := memory_of(g, needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT or VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        _ = g.vk.vkBindBufferMemory(g.device, buffer, memory, 0)
-        return buffer, memory
+        g.vk.vkGetBufferMemoryRequirements(g.device, b.handle, ptr(needs))
+        b.memory = memory_of(g, needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT or VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        _ = g.vk.vkBindBufferMemory(g.device, b.handle, b.memory, 0)
+        _ = g.vk.vkMapMemory(g.device, b.memory, 0, u64(size), 0, ptr(b.bytes))
+        return b
 
-    priv func grow(g: *Gpu, f: *Frame, size: i64):
-        if f.capacity > 0:
-            append(f.retired, {f.buffer, f.memory})
-        f.buffer, f.memory = host_buffer(g, size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
-        _ = g.vk.vkMapMemory(g.device, f.memory, 0, u64(size), 0, ptr(f.mapped))
-        f.capacity = size
+    priv func free_buffer(g: *Gpu, b: Buffer):
+        g.vk.vkDestroyBuffer(g.device, b.handle, NO_ALLOCATOR)
+        g.vk.vkFreeMemory(g.device, b.memory, NO_ALLOCATOR)
 
-    # commands that run at once, apart from the frame: begin_now, record, and end_now waits for them
-    priv func begin_now(g: *Gpu) -> VkCommandBuffer:
+    # commands to record, and a fence that opens when the GPU is done with them
+    priv func commands_of(g: *Gpu) -> (VkCommandBuffer, VkFence):
         commands := 0 as VkCommandBuffer
         given := VkCommandBufferAllocateInfo{sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool = g.pool, level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount = 1}
         _ = g.vk.vkAllocateCommandBuffers(g.device, given, ptr(commands))
+        fence := 0 as VkFence
+        open := VkFenceCreateInfo{sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, flags = VK_FENCE_CREATE_SIGNALED_BIT}
+        _ = g.vk.vkCreateFence(g.device, open, NO_ALLOCATOR, ptr(fence))
+        return commands, fence
+
+    priv func wait_for(g: *Gpu, fence: VkFence):
+        _ = g.vk.vkWaitForFences(g.device, 1, ptr(fence), VK_TRUE, 0xffff_ffff_ffff_ffff)
+
+    priv func record(g: *Gpu, commands: VkCommandBuffer, fence: VkFence):
+        _ = g.vk.vkResetFences(g.device, 1, ptr(fence))
         begin := VkCommandBufferBeginInfo{sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}
         _ = g.vk.vkBeginCommandBuffer(commands, begin)
-        return commands
 
-    priv func end_now(g: *Gpu, commands: VkCommandBuffer):
-        _ = g.vk.vkEndCommandBuffer(commands)
-        sent := VkSubmitInfo{sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = ptr(commands)}
-        _ = g.vk.vkQueueSubmit(g.queue, 1, sent, 0 as VkFence)
-        _ = g.vk.vkQueueWaitIdle(g.queue)
-        g.vk.vkFreeCommandBuffers(g.device, g.pool, 1, ptr(commands))
+    # goes to the next copy, with room for size bytes; it only waits when the GPU is as many copies behind as there are
+    priv func begin_copy(g: *Gpu, size: i64):
+        g.copy = (g.copy + 1) % g.copies.len
+        c := ptr(g.copies[g.copy])
+        wait_for(g, c.fence)
+        if c.pixels.size != size:
+            free_buffer(g, c.pixels)
+            c.pixels = new_buffer(g, size)
+        record(g, c.commands, c.fence)
+
+    priv func send_copy(g: *Gpu):
+        c := ptr(g.copies[g.copy])
+        _ = g.vk.vkEndCommandBuffer(c.commands)
+        sent := VkSubmitInfo{sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = ptr(c.commands)}
+        _ = g.vk.vkQueueSubmit(g.queue, 1, sent, c.fence)
 
     priv func barrier(g: *Gpu, commands: VkCommandBuffer, image: VkImage, before: VkImageLayout, after: VkImageLayout):
-        b := VkImageMemoryBarrier2{sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT or VK_ACCESS_2_MEMORY_WRITE_BIT, oldLayout = before, newLayout = after, srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, image = image, subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, u32(VK_REMAINING_MIP_LEVELS), 0, 1}}
-        d := VkDependencyInfo{sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, imageMemoryBarrierCount = 1, pImageMemoryBarriers = ptr(b)}
-        g.vk.vkCmdPipelineBarrier2(commands, d)
+        b := VkImageMemoryBarrier{sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, dstAccessMask = VK_ACCESS_MEMORY_READ_BIT or VK_ACCESS_MEMORY_WRITE_BIT, oldLayout = before, newLayout = after, srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, image = image, subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, u32(VK_REMAINING_MIP_LEVELS), 0, 1}}
+        g.vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0 as *VkMemoryBarrier, 0, 0 as *VkBufferMemoryBarrier, 1, b)
 
     priv func gpu_texture(g: *Gpu, width: i32, height: i32, pixels: *u8, smaller: &listview[u8], target: bool, smooth: bool) -> i32:
         usage: VkImageUsageFlags = VK_IMAGE_USAGE_SAMPLED_BIT or VK_IMAGE_USAGE_TRANSFER_DST_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT
@@ -1491,6 +1591,8 @@ where @linux():
         t.memory = memory_of(g, needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
         _ = g.vk.vkBindImageMemory(g.device, t.image, t.memory, 0)
         t.view = view_of(g, t.image, format)
+        if target:
+            t.framebuffer = framebuffer_of(g, t.view, u32(width), u32(height))
         layouts: array[VkDescriptorSetLayout, 2] = [g.layout, g.layout]
         take := VkDescriptorSetAllocateInfo{sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool = g.sets, descriptorSetCount = 2, pSetLayouts = ptr(layouts[0])}
         _ = g.vk.vkAllocateDescriptorSets(g.device, take, ptr(t.sets[0]))
@@ -1507,44 +1609,34 @@ where @linux():
             append(g.textures, t)
         else:
             g.textures[slot] = t
-        commands := begin_now(g) # every texture rests as a shader reads it, between passes and copies
-        if pixels as u64 == 0:
-            barrier(g, commands, t.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-            transparent: VkClearColorValue = array[f32, 4]([0.0, 0.0, 0.0, 0.0])
-            whole := VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
-            g.vk.vkCmdClearColorImage(commands, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, transparent, 1, whole)
-            barrier(g, commands, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        if pixels as u64 == 0: # starts transparent
+            clear := calloc(i64(width) * i64(height), 4)
+            gpu_update(g, i32(slot), 0, 0, width, height, clear as *u8, smaller)
+            free(clear)
         else:
-            barrier(g, commands, t.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        end_now(g, commands)
-        if pixels as u64 != 0:
             gpu_update(g, i32(slot), 0, 0, width, height, pixels, smaller)
         return i32(slot)
 
     priv func gpu_update(g: *Gpu, slot: i32, x: i32, y: i32, width: i32, height: i32, pixels: *u8, smaller: &listview[u8]):
         first := i64(width) * i64(height) * 4
-        size := first + smaller.len
-        buffer, memory := host_buffer(g, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
-        mapped := 0 as *byte
-        _ = g.vk.vkMapMemory(g.device, memory, 0, u64(size), 0, ptr(mapped))
-        _ = memcpy(mapped, pixels as *byte, first)
-        _ = memcpy(mapped + first, ptr(smaller.*) as *byte, smaller.len)
-        g.vk.vkUnmapMemory(g.device, memory)
-        image := g.textures[slot].image
-        commands := begin_now(g)
-        barrier(g, commands, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        begin_copy(g, first + smaller.len)
+        c := ptr(g.copies[g.copy])
+        _ = memcpy(c.pixels.bytes, pixels as *byte, first)
+        _ = memcpy(c.pixels.bytes + first, ptr(smaller.*) as *byte, smaller.len)
+        t := ptr(g.textures[slot])
+        rested: VkImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL if t.written else VK_IMAGE_LAYOUT_UNDEFINED
+        t.written = true
+        barrier(g, c.commands, t.image, rested, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
         at := 0
         level: u32 = 0
-        while at < size:
+        while at < c.pixels.size:
             extent := VkExtent3D{u32(max(width >> level, 1)), u32(max(height >> level, 1)), 1}
             region := VkBufferImageCopy{bufferOffset = u64(at), imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1}, imageOffset = VkOffset3D{x, y, 0}, imageExtent = extent}
-            g.vk.vkCmdCopyBufferToImage(commands, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region)
+            g.vk.vkCmdCopyBufferToImage(c.commands, c.pixels.handle, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region)
             at += i64(extent.width) * i64(extent.height) * 4
             level += 1
-        barrier(g, commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        end_now(g, commands)
-        g.vk.vkDestroyBuffer(g.device, buffer, NO_ALLOCATOR)
-        g.vk.vkFreeMemory(g.device, memory, NO_ALLOCATOR)
+        barrier(g, c.commands, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        send_copy(g)
 
     # true when the pixels come with blue first
     priv func gpu_read(g: *Gpu, slot: i32, width: i32, height: i32, into: *u8) -> bool:
@@ -1555,26 +1647,23 @@ where @linux():
         if slot >= 0:
             image = g.textures[slot].image
             rests = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        size := i64(width) * i64(height) * 4
-        buffer, memory := host_buffer(g, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-        commands := begin_now(g)
-        barrier(g, commands, image, rests, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        begin_copy(g, i64(width) * i64(height) * 4)
+        c := ptr(g.copies[g.copy])
+        barrier(g, c.commands, image, rests, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
         region := VkBufferImageCopy{imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, imageExtent = VkExtent3D{u32(width), u32(height), 1}}
-        g.vk.vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, region)
-        barrier(g, commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rests)
-        end_now(g, commands)
-        mapped := 0 as *byte
-        _ = g.vk.vkMapMemory(g.device, memory, 0, u64(size), 0, ptr(mapped))
-        _ = memcpy(into as *byte, mapped, size)
-        g.vk.vkUnmapMemory(g.device, memory)
-        g.vk.vkDestroyBuffer(g.device, buffer, NO_ALLOCATOR)
-        g.vk.vkFreeMemory(g.device, memory, NO_ALLOCATOR)
+        g.vk.vkCmdCopyImageToBuffer(c.commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.pixels.handle, 1, region)
+        barrier(g, c.commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rests)
+        send_copy(g)
+        wait_for(g, c.fence)
+        _ = memcpy(into as *byte, c.pixels.bytes, c.pixels.size)
         return g.format == VK_FORMAT_B8G8R8A8_UNORM and (slot < 0 or g.textures[slot].target) # the format of the window
 
     priv func gpu_free(g: *Gpu, slot: i32):
         _ = g.vk.vkDeviceWaitIdle(g.device)
         t := g.textures[slot]
         _ = g.vk.vkFreeDescriptorSets(g.device, g.sets, 2, ptr(t.sets[0]))
+        if t.target:
+            g.vk.vkDestroyFramebuffer(g.device, t.framebuffer, NO_ALLOCATOR)
         g.vk.vkDestroyImageView(g.device, t.view, NO_ALLOCATOR)
         g.vk.vkDestroyImage(g.device, t.image, NO_ALLOCATOR)
         g.vk.vkFreeMemory(g.device, t.memory, NO_ALLOCATOR)
@@ -1591,19 +1680,12 @@ where @linux():
         if g.width == 0 or g.height == 0:
             return false
         f := ptr(g.frames[g.frame])
-        _ = g.vk.vkWaitForFences(g.device, 1, ptr(f.fence), VK_TRUE, 0xffff_ffff_ffff_ffff)
-        for r in f.retired:
-            g.vk.vkDestroyBuffer(g.device, r.0, NO_ALLOCATOR)
-            g.vk.vkFreeMemory(g.device, r.1, NO_ALLOCATOR)
-        f.retired.len = 0
+        wait_for(g, f.fence)
         got := g.vk.vkAcquireNextImageKHR(g.device, g.swapchain, 0xffff_ffff_ffff_ffff, f.acquired, 0 as VkFence, ptr(g.image))
         if got == VK_ERROR_OUT_OF_DATE_KHR:
             gpu_resize(g, i32(g.width), i32(g.height))
             return false
-        _ = g.vk.vkResetFences(g.device, 1, ptr(f.fence))
-        _ = g.vk.vkResetCommandBuffer(f.commands, 0)
-        begin := VkCommandBufferBeginInfo{sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}
-        _ = g.vk.vkBeginCommandBuffer(f.commands, begin)
+        record(g, f.commands, f.fence)
         f.used = 0
         g.acquired = true
         barrier(g, f.commands, g.images[g.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
@@ -1616,29 +1698,25 @@ where @linux():
         waiting: VkPipelineStageFlags = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
         sent := VkSubmitInfo{sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, waitSemaphoreCount = u32(1) if g.acquired else 0, pWaitSemaphores = ptr(f.acquired), pWaitDstStageMask = ptr(waiting), commandBufferCount = 1, pCommandBuffers = ptr(f.commands)}
         _ = g.vk.vkQueueSubmit(g.queue, 1, sent, f.fence)
-        _ = g.vk.vkWaitForFences(g.device, 1, ptr(f.fence), VK_TRUE, 0xffff_ffff_ffff_ffff)
-        _ = g.vk.vkResetFences(g.device, 1, ptr(f.fence))
+        wait_for(g, f.fence)
         g.acquired = false
-        _ = g.vk.vkResetCommandBuffer(f.commands, 0)
-        begin := VkCommandBufferBeginInfo{sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}
-        _ = g.vk.vkBeginCommandBuffer(f.commands, begin)
+        record(g, f.commands, f.fence)
 
     priv func gpu_pass(g: *Gpu, slot: i32, clear: bool, color: Color):
         f := ptr(g.frames[g.frame])
-        view := g.views[g.image]
+        framebuffer := g.framebuffers[g.image]
         width := g.width
         height := g.height
         if slot >= 0:
             t := g.textures[slot]
             barrier(g, f.commands, t.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-            view = t.view
+            framebuffer = t.framebuffer
             width = u32(t.width)
             height = u32(t.height)
         g.into = slot
         cleared: VkClearValue = array[f32, 4]([f32(color.r) / 255.0, f32(color.g) / 255.0, f32(color.b) / 255.0, f32(color.a) / 255.0])
-        attachment := VkRenderingAttachmentInfo{sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, imageView = view, imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR if clear else VK_ATTACHMENT_LOAD_OP_LOAD, storeOp = VK_ATTACHMENT_STORE_OP_STORE, clearValue = cleared}
-        rendering := VkRenderingInfo{sType = VK_STRUCTURE_TYPE_RENDERING_INFO, renderArea = VkRect2D{VkOffset2D{0, 0}, VkExtent2D{width, height}}, layerCount = 1, colorAttachmentCount = 1, pColorAttachments = ptr(attachment)}
-        g.vk.vkCmdBeginRendering(f.commands, rendering)
+        begun := VkRenderPassBeginInfo{sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, renderPass = g.passes[i64(clear)], framebuffer = framebuffer, renderArea = VkRect2D{VkOffset2D{0, 0}, VkExtent2D{width, height}}, clearValueCount = 1, pClearValues = ptr(cleared)}
+        g.vk.vkCmdBeginRenderPass(f.commands, begun, VK_SUBPASS_CONTENTS_INLINE)
         g.vk.vkCmdBindPipeline(f.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipeline)
         viewport := VkViewport{0.0, 0.0, f32(width), f32(height), 0.0, 1.0}
         g.vk.vkCmdSetViewport(f.commands, 0, 1, viewport)
@@ -1648,12 +1726,15 @@ where @linux():
     priv func gpu_draw(g: *Gpu, vertices: *Vertex, count: i64, texture: i32, clip: Clip, width: i32, height: i32):
         f := ptr(g.frames[g.frame])
         size := count * @sizeof(Vertex)
-        if f.used + size > f.capacity:
-            grow(g, f, max(f.capacity * 2, f.used + size))
+        while f.used + size > f.vertices[f.filling].size:
+            f.filling += 1
             f.used = 0
-        _ = memcpy(f.mapped + f.used, vertices as *byte, size)
+            if f.filling == f.vertices.len:
+                append(f.vertices, new_buffer(g, 1 << (20 + f.filling)))
+        into := f.vertices[f.filling]
+        _ = memcpy(into.bytes + f.used, vertices as *byte, size)
         offset := u64(f.used)
-        g.vk.vkCmdBindVertexBuffers(f.commands, 0, 1, ptr(f.buffer), ptr(offset))
+        g.vk.vkCmdBindVertexBuffers(f.commands, 0, 1, ptr(into.handle), ptr(offset))
         g.vk.vkCmdBindDescriptorSets(f.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipeline_layout, 0, 1, ptr(g.textures[texture].sets[i64(g.textures[texture].smooth)]), 0, 0 as *u32)
         scissor := VkRect2D{VkOffset2D{clip.x, clip.y}, VkExtent2D{u32(clip.width), u32(clip.height)}}
         g.vk.vkCmdSetScissor(f.commands, 0, 1, scissor)
@@ -1662,7 +1743,7 @@ where @linux():
 
     priv func gpu_end_pass(g: *Gpu):
         f := ptr(g.frames[g.frame])
-        g.vk.vkCmdEndRendering(f.commands)
+        g.vk.vkCmdEndRenderPass(f.commands)
         if g.into >= 0:
             barrier(g, f.commands, g.textures[g.into].image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 
@@ -1675,7 +1756,7 @@ where @linux():
         _ = g.vk.vkQueueSubmit(g.queue, 1, sent, f.fence)
         shown := VkPresentInfoKHR{sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, waitSemaphoreCount = 1, pWaitSemaphores = ptr(g.done[g.image]), swapchainCount = 1, pSwapchains = ptr(g.swapchain), pImageIndices = ptr(g.image)}
         presented := g.vk.vkQueuePresentKHR(g.queue, shown)
-        if presented == VK_ERROR_OUT_OF_DATE_KHR or presented == VK_SUBOPTIMAL_KHR:
+        if presented == VK_ERROR_OUT_OF_DATE_KHR:
             gpu_resize(g, i32(g.width), i32(g.height))
         g.frame = 1 - g.frame
 
@@ -1685,19 +1766,23 @@ where @linux():
             if g.textures[k].live:
                 gpu_free(g, i32(k))
         for f in g.frames:
-            for r in f.retired:
-                g.vk.vkDestroyBuffer(g.device, r.0, NO_ALLOCATOR)
-                g.vk.vkFreeMemory(g.device, r.1, NO_ALLOCATOR)
-            g.vk.vkDestroyBuffer(g.device, f.buffer, NO_ALLOCATOR)
-            g.vk.vkFreeMemory(g.device, f.memory, NO_ALLOCATOR)
+            for b in f.vertices:
+                free_buffer(g, b)
             g.vk.vkDestroyFence(g.device, f.fence, NO_ALLOCATOR)
             g.vk.vkDestroySemaphore(g.device, f.acquired, NO_ALLOCATOR)
+        for c in g.copies:
+            free_buffer(g, c.pixels)
+            g.vk.vkDestroyFence(g.device, c.fence, NO_ALLOCATOR)
+        for f in g.framebuffers:
+            g.vk.vkDestroyFramebuffer(g.device, f, NO_ALLOCATOR)
         for v in g.views:
             g.vk.vkDestroyImageView(g.device, v, NO_ALLOCATOR)
         for d in g.done:
             g.vk.vkDestroySemaphore(g.device, d, NO_ALLOCATOR)
         g.vk.vkDestroySwapchainKHR(g.device, g.swapchain, NO_ALLOCATOR)
         g.vk.vkDestroyPipeline(g.device, g.pipeline, NO_ALLOCATOR)
+        for p in g.passes:
+            g.vk.vkDestroyRenderPass(g.device, p, NO_ALLOCATOR)
         g.vk.vkDestroyPipelineLayout(g.device, g.pipeline_layout, NO_ALLOCATOR)
         g.vk.vkDestroyDescriptorPool(g.device, g.sets, NO_ALLOCATOR)
         g.vk.vkDestroyDescriptorSetLayout(g.device, g.layout, NO_ALLOCATOR)
@@ -1714,10 +1799,12 @@ where @linux():
     priv func gpu_drop(g: *Gpu):
         free(g.images)
         free(g.views)
+        free(g.framebuffers)
         free(g.done)
         free(g.textures)
+        free(g.copies)
         for f in g.frames:
-            free(f.retired)
+            free(f.vertices)
 
 # ---------- Direct3D 11 ----------
 
@@ -2002,8 +2089,25 @@ vertex Out vertex_main(In i [[stage_in]], constant float2 &size [[buffer(1)]]) {
     o.uv = i.uv; o.color = i.color; o.local = i.local; o.shape = i.shape; o.soft = i.soft;
     return o;
 }
+float2 blue_red(texture2d<float> image, float2 at, float4 shape) {
+    int2 p = int2(clamp(at, float2(0.0), floor((shape.xy - 1.0) / 2.0)));
+    float4 two = image.read(uint2(p.x / 2, int(shape.y) + p.y));
+    return p.x % 2 == 0 ? two.xy : two.zw;
+}
+float3 video(texture2d<float> image, float2 uv, float4 shape) {
+    int2 p = int2(uv * shape.xy);
+    float y = image.read(uint2(p.x / 4, p.y))[p.x % 4];
+    float2 at = (float2(p) - 0.5) / 2.0;
+    float2 corner = floor(at);
+    float2 part = at - corner;
+    float2 c = mix(mix(blue_red(image, corner, shape), blue_red(image, corner + float2(1.0, 0.0), shape), part.x), mix(blue_red(image, corner + float2(0.0, 1.0), shape), blue_red(image, corner + 1.0, shape), part.x), part.y) - 128.0 / 255.0;
+    if (shape.w < 2.0) { y = (y - 16.0 / 255.0) * 255.0 / 219.0; c *= 255.0 / 224.0; }
+    return fmod(shape.w, 2.0) == 1.0 ? float3(y + 1.5748 * c.y, y - 0.187324 * c.x - 0.468124 * c.y, y + 1.8556 * c.x) : float3(y + 1.402 * c.y, y - 0.344136 * c.x - 0.714136 * c.y, y + 1.772 * c.x);
+}
 fragment float4 pixel_main(Out i [[stage_in]], texture2d<float> image [[texture(0)]], sampler taken [[sampler(0)]]) {
-    float4 c = i.color * image.sample(taken, i.uv);
+    float4 c = image.sample(taken, i.uv);
+    if (i.shape.z == -2.0) { c = float4(saturate(video(image, i.uv, i.shape)), 1.0); }
+    c *= i.color;
     if (i.shape.z >= 0.0) {
         float2 q = abs(i.local) - i.shape.xy + i.shape.z;
         float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - i.shape.z;

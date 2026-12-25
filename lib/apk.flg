@@ -1,0 +1,372 @@
+module apk
+use fs
+use os
+
+# what Android shows and knows of an app
+type App:
+    id: &strview # like com.example.ball: two apps with the same one are versions of one
+    name: &strview # below its icon
+    version: &strview = "1.0"
+    build: i32 = 1 # of each version; Android does not go back to a lower one
+    icon: &bytesview = [] # a square png
+    permissions: &listview[&strview] = [] # like android.permission.INTERNET
+    files: &listview[(&strview, &strview)] = [] # that the program finds in its folder: the path there, and where it is now
+    landscape: bool # lying down, whatever way the phone is held
+
+type error ApkError:
+    reason: &strview
+
+operator +=(s: *&str, e: ApkError):
+    s.* += e.reason
+
+# a value of the manifest that is in resources.arsc, or in Android
+priv type Resource:
+    number: i32
+
+priv type Attribute:
+    name: &strview
+    value: &strview|i32|bool|Resource
+
+# the attributes the manifest uses with their numbers, in the order of these, as Android looks for them
+priv ATTRIBUTES: array[(&strview, i64), 16] = [{"theme", 0x0101_0000}, {"label", 0x0101_0001}, {"icon", 0x0101_0002}, {"name", 0x0101_0003}, {"hasCode", 0x0101_000c}, {"exported", 0x0101_0010}, {"launchMode", 0x0101_001d}, {"screenOrientation", 0x0101_001e}, {"configChanges", 0x0101_001f}, {"value", 0x0101_0024}, {"minSdkVersion", 0x0101_020c}, {"versionCode", 0x0101_021b}, {"versionName", 0x0101_021c}, {"targetSdkVersion", 0x0101_0270}, {"extractNativeLibs", 0x0101_04ea}, {"package", 0}]
+
+priv NOTHING = 0xffff_ffff
+
+priv type Manifest:
+    arena: *Arena
+    words: &list[&strview]
+    tags: &bytes
+
+priv type Zip:
+    files: &bytes
+    index: &bytes
+    count: i64
+
+# packs the library that flagc -shared makes of a program, one for each processor, in an app that a phone installs. The
+# file key signs it, and is made when it is not there: Android takes a version only with the key of the one before
+func write_apk(path: &strview, app: App, libraries: &listview[&strview], key: &strview) -> (FsError|ApkError)?:
+    work: Arena
+    defer free(work)
+    a := ptr(work)
+    parts := split(app.id, ".")
+    for part in parts:
+        good := parts.len > 1 and part.len > 0
+        for k, b in part as &bytesview:
+            good = good and (b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or k > 0 and (b == '_' or b >= '0' and b <= '9'))
+        if not good:
+            return ApkError{"cannot pack " + app.id + "; the id of an app is two words or more with a dot between, like com.example.ball, and each one is a letter and more letters, digits or _"}
+    if not path_exists(key):
+        _ = try openssl(a, ptr(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "10950", "-subj", "/CN=" + app.id, "-keyout", key, "-out", key]))
+    m := Manifest{a, arena(a, []), arena(a, [])}
+    for known in ATTRIBUTES:
+        append(m.words, known.0)
+    space := [number(ptr(m), "android"), number(ptr(m), "http://schemas.android.com/apk/res/android")]
+    place: &bytes = arena(a, [])
+    put(place, space[0], 4)
+    put(place, space[1], 4)
+    append(m.tags, chunk(a, 0x0100, LINE, place))
+    open(ptr(m), "manifest", ptr([{"versionCode", app.build}, {"versionName", app.version}, {"package", app.id}]))
+    open(ptr(m), "uses-sdk", ptr([{"minSdkVersion", 29}, {"targetSdkVersion", 34}]))
+    close(ptr(m), "uses-sdk")
+    for p in app.permissions:
+        open(ptr(m), "uses-permission", ptr([{"name", p}]))
+        close(ptr(m), "uses-permission")
+    icon: &list[Attribute] = arena(a, ptr([Attribute{"label", app.name}]))
+    if app.icon.len > 0:
+        append(icon, Attribute{"icon", Resource{0x7f01_0000}})
+    append(icon, ptr([Attribute{"hasCode", false}, Attribute{"extractNativeLibs", false}]))
+    open(ptr(m), "application", icon)
+    open(ptr(m), "activity", ptr([{"theme", Resource{0x0103_0129}}, {"name", "android.app.NativeActivity"}, {"exported", true}, {"launchMode", 2}, {"screenOrientation", 6 if app.landscape else -1}, {"configChanges", 0x4000_3fff}])) # Theme.DeviceDefault.NoActionBar, singleTask, sensorLandscape, and the program sees every change itself
+    open(ptr(m), "meta-data", ptr([{"name", "android.app.lib_name"}, {"value", "main"}]))
+    close(ptr(m), "meta-data")
+    open(ptr(m), "intent-filter", [])
+    open(ptr(m), "action", ptr([{"name", "android.intent.action.MAIN"}]))
+    close(ptr(m), "action")
+    open(ptr(m), "category", ptr([{"name", "android.intent.category.LAUNCHER"}]))
+    close(ptr(m), "category")
+    for name in ["intent-filter", "activity", "application", "manifest"]:
+        close(ptr(m), name)
+    append(m.tags, chunk(a, 0x0101, LINE, place))
+    xml: &bytes = arena(a, words_chunk(a, m.words))
+    numbers: &bytes = arena(a, [])
+    for known in ATTRIBUTES:
+        if known.1 != 0:
+            put(numbers, known.1, 4)
+    append(xml, chunk(a, 0x0180, "", numbers))
+    append(xml, m.tags)
+    z := Zip{files = arena(a, []), index = arena(a, [])}
+    add_file(a, ptr(z), "AndroidManifest.xml", chunk(a, 0x0003, "", xml), 4)
+    if app.icon.len > 0:
+        kinds := words_chunk(a, ptr(["mipmap"])) # its only resource is the icon, with the number 0x7f010000
+        names := words_chunk(a, ptr(["icon"]))
+        head: &bytes = arena(a, [])
+        put(head, 0x7f, 4)
+        put(head, 0, 256) # the name of the package, which Android does not need
+        put(head, 288, 4)
+        put(head, 1, 4)
+        put(head, 288 + kinds.len, 4)
+        put(head, 1, 4)
+        put(head, 0, 4)
+        body: &bytes = arena(a, kinds)
+        append(body, names)
+        one: &bytes = arena(a, [])
+        put(one, 1, 4)
+        put(one, 1, 4)
+        append(body, chunk(a, 0x0202, one, "\x00\x00\x00\x00"))
+        put(one, 88, 4) # where the entries start, and for every screen
+        put(one, 64, 4)
+        put(one, 0, 60)
+        entry: &bytes = arena(a, [])
+        put(entry, 0, 4)
+        put(entry, 8, 4)
+        put(entry, 0, 4)
+        put(entry, 8, 3)
+        put(entry, 0x03, 1)
+        put(entry, 0, 4)
+        append(body, chunk(a, 0x0201, one, entry))
+        all: &bytes = arena(a, words_chunk(a, ptr(["icon.png"])))
+        append(all, chunk(a, 0x0200, head, body))
+        add_file(a, ptr(z), "resources.arsc", chunk(a, 0x0002, "\x01\x00\x00\x00", all), 4)
+        add_file(a, ptr(z), "icon.png", app.icon, 4)
+    if app.files.len > 0:
+        names: &str = arena(a, "")
+        sum: u64 = 0
+        for file in app.files:
+            data := try read_file(file.1)
+            defer free(data)
+            sum = hash({sum, hash(view(data))})
+            names += "\n" + file.0
+            add_file(a, ptr(z), "assets/" + file.0, data, 4)
+        add_file(a, ptr(z), "assets/flag.files", "" + sum + names, 4)
+    for library in libraries:
+        code := try read_file(library)
+        defer free(code)
+        machine := code[18] if code.len > 18 and starts_with(view(code), "\x7fELF") else 0
+        if machine != 183 and machine != 62: # EM_AARCH64, EM_X86_64
+            return ApkError{"cannot pack " + library + "; it is not a library of -target android-arm64 or android-x86_64"}
+        add_file(a, ptr(z), "lib/" + ("arm64-v8a" if machine == 183 else "x86_64") + "/libmain.so", code, 16384) # at a page of memory, so Android maps it from here
+    digests: &bytes = arena(a, []) # version 2 of the signature of Android, between the files and the index
+    count := 0
+    for part in [z.files[:], z.index[:], ending(a, z, z.files.len)]:
+        for at in 0..(part.len + PART - 1) / PART:
+            data := part[at * PART:min(part.len, (at + 1) * PART)]
+            head: &bytes = arena(a, [byte(0xa5)])
+            put(head, data.len, 4)
+            append(digests, sha256(a, head, data))
+            count += 1
+    head: &bytes = arena(a, [byte(0x5a)])
+    put(head, count, 4)
+    facts := boxed(a, boxed(a, joined(a, ECDSA, boxed(a, sha256(a, head, digests)))))
+    append(facts, boxed(a, boxed(a, try openssl(a, ptr(["x509", "-in", key, "-outform", "DER"])))))
+    put(facts, 0, 4) # no more attributes
+    given := key + ".data"
+    try write_file(given, facts)
+    written := openssl(a, ptr(["dgst", "-sha256", "-sign", key, given]))
+    _ = remove_file(given)
+    signer := boxed(a, facts)
+    append(signer, boxed(a, boxed(a, joined(a, ECDSA, boxed(a, try written)))))
+    append(signer, boxed(a, try openssl(a, ptr(["pkey", "-in", key, "-pubout", "-outform", "DER"]))))
+    pair := joined(a, 0x7109_871a, boxed(a, boxed(a, signer)))
+    put(z.files, pair.len + 32, 8)
+    put(z.files, pair.len, 8)
+    append(z.files, pair)
+    put(z.files, pair.len + 32, 8)
+    append(z.files, "APK Sig Block 42")
+    start := z.files.len
+    append(z.files, z.index)
+    append(z.files, ending(a, z, start))
+    return write_file(path, z.files)
+
+# ---------- the zip ----------
+
+priv func put(out: *&bytes, value: i64, size: i64):
+    for k in 0..size:
+        append(out, byte((value >> (k * 8)) and 255))
+
+priv func add_file(a: *Arena, z: *Zip, name: &strview, data: &bytesview, align: i64):
+    crc: u32 = 0xffff_ffff
+    for b in data:
+        crc = crc xor u32(b)
+        for bit in 0..8:
+            crc = (crc >> 1) xor (0xedb8_8320 * (crc and 1))
+    facts: &bytes = arena(a, [])
+    put(facts, 10, 2) # the version of zip, no flags, not compressed, and the first day it can say
+    put(facts, 0, 6)
+    put(facts, 0x21, 2)
+    put(facts, i64(not crc), 4)
+    put(facts, data.len, 4)
+    put(facts, data.len, 4)
+    put(facts, name.len, 2)
+    at := z.files.len
+    put(z.files, 0x0403_4b50, 4)
+    append(z.files, facts)
+    space := -(z.files.len + 2 + name.len) % align
+    if space < 0:
+        space += align
+    put(z.files, space, 2)
+    append(z.files, name)
+    put(z.files, 0, space)
+    append(z.files, data)
+    put(z.index, 0x0201_4b50, 4)
+    put(z.index, 10, 2)
+    append(z.index, facts)
+    put(z.index, 0, 12)
+    put(z.index, at, 4)
+    append(z.index, name)
+    z.count += 1
+
+# what ends the file, which has its index at start
+priv func ending(a: *Arena, z: Zip, start: i64) -> &bytesview:
+    out: &bytes = arena(a, [])
+    put(out, 0x0605_4b50, 4)
+    put(out, 0, 4)
+    put(out, z.count, 2)
+    put(out, z.count, 2)
+    put(out, z.index.len, 4)
+    put(out, start, 4)
+    put(out, 0, 2)
+    return out
+
+# ---------- the signature ----------
+
+priv PART = 1 << 20
+
+priv ECDSA = 0x0201 # with SHA-256
+
+priv func joined(a: *Arena, number: i64, data: &bytesview) -> &bytes:
+    out: &bytes = arena(a, [])
+    put(out, number, 4)
+    append(out, data)
+    return out
+
+priv func boxed(a: *Arena, data: &bytesview) -> &bytes:
+    return joined(a, data.len, data)
+
+priv func openssl(a: *Arena, arguments: &listview[&strview]) -> &bytesview|ApkError:
+    command: &list[&strview] = arena(a, ptr(["openssl"]))
+    append(command, arguments)
+    done := run_with_output(command)
+    if done is FsError:
+        return ApkError{"cannot sign the apk; " + done}
+    defer free(done.1)
+    if done.0 != 0:
+        return ApkError{"cannot sign the apk; openssl " + arguments[0] + " failed: " + done.1}
+    return arena(a, done.1)
+
+priv ROUNDS: array[u32, 64] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+
+priv func sha256(a: *Arena, head: &bytesview, data: &bytesview) -> &bytesview:
+    all: &bytes = arena(a, head)
+    append(all, data)
+    size := all.len * 8
+    append(all, byte(0x80))
+    while all.len % 64 != 56:
+        append(all, byte(0))
+    for k in 0..8:
+        append(all, byte((size >> (56 - k * 8)) and 255))
+    sums: array[u32, 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    words: array[u32, 64]
+    for block in 0..all.len / 64:
+        for k in 0..16:
+            at := block * 64 + k * 4
+            words[k] = u32(all[at]) << 24 or u32(all[at + 1]) << 16 or u32(all[at + 2]) << 8 or u32(all[at + 3])
+        for k in 16..64:
+            early := words[k - 15]
+            late := words[k - 2]
+            words[k] = words[k - 16] + words[k - 7] + (turned(early, 7) xor turned(early, 18) xor (early >> 3)) + (turned(late, 17) xor turned(late, 19) xor (late >> 10))
+        s := sums
+        for k in 0..64:
+            first := s[7] + (turned(s[4], 6) xor turned(s[4], 11) xor turned(s[4], 25)) + ((s[4] and s[5]) xor (not s[4] and s[6])) + ROUNDS[k] + words[k]
+            second := (turned(s[0], 2) xor turned(s[0], 13) xor turned(s[0], 22)) + ((s[0] and s[1]) xor (s[0] and s[2]) xor (s[1] and s[2]))
+            s = [first + second, s[0], s[1], s[2], s[3] + first, s[4], s[5], s[6]]
+        for k in 0..8:
+            sums[k] += s[k]
+    out: &bytes = arena(a, [])
+    for sum in sums:
+        for k in 0..4:
+            append(out, byte((sum >> (24 - k * 8)) and 255))
+    return out
+
+priv inline func turned(word: u32, bits: u32) -> u32:
+    return word >> bits or word << (32 - bits)
+
+# ---------- the binary form of xml and resources ----------
+
+priv LINE = "\x00\x00\x00\x00\xff\xff\xff\xff" # of the source, and no comment
+
+# the place of the text among those of the manifest
+priv func number(m: *Manifest, text: &strview) -> i64:
+    for k, word in m.words:
+        if word == text:
+            return k
+    append(m.words, text)
+    return m.words.len - 1
+
+priv func open(m: *Manifest, name: &strview, attributes: &listview[Attribute]):
+    out: &bytes = arena(m.arena, [])
+    put(out, NOTHING, 4)
+    put(out, number(m, name), 4)
+    put(out, 20, 2) # where the attributes start, and the size of each one
+    put(out, 20, 2)
+    put(out, attributes.len, 2)
+    put(out, 0, 6)
+    for a in attributes:
+        put(out, NOTHING if a.name == "package" else number(m, "http://schemas.android.com/apk/res/android"), 4)
+        put(out, number(m, a.name), 4)
+        v := a.value
+        put(out, number(m, v) if v is &strview else NOTHING, 4)
+        put(out, 8, 3)
+        switch v:
+        case &strview:
+            put(out, 0x03, 1)
+            put(out, number(m, v), 4)
+        case i32:
+            put(out, 0x10, 1)
+            put(out, v, 4)
+        case bool:
+            put(out, 0x12, 1)
+            put(out, -i64(v), 4)
+        case Resource:
+            put(out, 0x01, 1)
+            put(out, v.number, 4)
+    append(m.tags, chunk(m.arena, 0x0102, LINE, out))
+
+priv func close(m: *Manifest, name: &strview):
+    out: &bytes = arena(m.arena, [])
+    put(out, NOTHING, 4)
+    put(out, number(m, name), 4)
+    append(m.tags, chunk(m.arena, 0x0103, LINE, out))
+
+# everything there is a chunk: its kind, the size of its head, its size, the rest of the head, and what it holds
+priv func chunk(a: *Arena, kind: i64, head: &bytesview, body: &bytesview) -> &bytesview:
+    out: &bytes = arena(a, [])
+    put(out, kind, 2)
+    put(out, 8 + head.len, 2)
+    put(out, 8 + head.len + body.len, 4)
+    append(out, head)
+    append(out, body)
+    return out
+
+priv func words_chunk(a: *Arena, words: &listview[&strview]) -> &bytesview:
+    starts: &bytes = arena(a, [])
+    texts: &bytes = arena(a, [])
+    for word in words:
+        put(starts, texts.len, 4)
+        units := 0 # of UTF-16
+        for c in word:
+            units += 2 if c.len == 4 else 1
+        for size in [units, word.len]: # a byte, or two past 127
+            if size > 127:
+                put(texts, size >> 8 or 128, 1)
+            put(texts, size and 255, 1)
+        append(texts, word)
+        put(texts, 0, 1)
+    put(texts, 0, (4 - texts.len % 4) % 4)
+    head: &bytes = arena(a, [])
+    put(head, words.len, 4)
+    put(head, 0, 4)
+    put(head, 0x100, 4) # in UTF-8
+    put(head, 28 + starts.len, 4)
+    put(head, 0, 4)
+    append(starts, texts)
+    return chunk(a, 0x0001, head, starts)

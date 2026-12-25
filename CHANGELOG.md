@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.0
+
+Apps for Android, video, and drawing on Linux that asks for less of the GPU.
+
+### New Features
+
+- **Android targets:** `-target android-arm64` and `-target android-x86_64` build programs and libraries for Android 10 or newer. `flagc` links them with the Android NDK whose folder `ANDROID_NDK_HOME` names. `@android()` tells Android apart, and `@linux()` is `true` there too. See [Android](docs/Reference.md#android).
+- **Apps:** the module `apk` packs a program into an app that a phone installs, with its icon, permissions, and files, without the Android SDK. `window`, `gpudraw`, `audio`, and `gamepad` work in it. See [apk](docs/Library.md#apk).
+- **Touch screens:** `window` gives `TouchDown`, `TouchMoved`, and `TouchUp` for each finger. `safe_area` tells which part of the screen the system leaves free, and `show_keyboard` shows the keyboard of the phone. See [window](docs/Library.md#window).
+- **Video:** the module `video` decodes H.264 and H.265 with the decoder of the system on Android, Windows, macOS, and Linux. `update_texture` of `gpudraw` puts its pictures in a texture and converts their colors on the GPU. See [video](docs/Library.md#video).
+- **`android` bindings:** the native activity, its input, sensors, and log, plus JNI, generated from the NDK headers. See [System and GPU bindings](docs/Library.md#system-and-gpu-bindings).
+
+### Changed
+
+- **`Event` of `window` has three more variants:** a `switch` over an `Event` that lists every variant no longer compiles until it handles the touches, or ends in `case:`.
+- **Textures without waits on Linux:** `update_texture`, `load_texture`, and new letters of a font no longer wait until the GPU has drawn the frame before.
+- **Vulkan 1.1 on Linux:** `gpudraw` asked for Vulkan 1.3. It now draws the same with 1.1, so it opens on older GPUs.
+
+### Fixes
+
+- **Minimized windows:** while the window showed nothing, `frame` of `gpudraw` returned at once every time, and a program that draws without pause used a whole core. It now returns 20 times per second.
+
 ## 0.8.1
 
 Literals that take their type in a call, fixes for names shared with libraries, exact waits on Windows, and windows that open hidden and choose when to close.

@@ -1,9 +1,11 @@
 module gamepad
 use bitset
 use fs
+use android
 use math
 use objc
 use os
+use window
 
 type GamepadInput:
     id: i64
@@ -194,6 +196,139 @@ priv func stick(pad: Gamepad, k: i64, dead: f64) -> (f64, f64):
         return 0.0, 0.0
     return x / push * live, y / push * live
 
+# ---------- Android ----------
+
+where @android():
+    priv type System:
+        env: *JNIEnv
+        screen: jclass # of tools/android/Screen.java
+
+    priv type Device:
+        id: i32
+        axes: array[i32, 6] # the number of each axis of State
+        system: System
+
+    priv type Sent:
+        id: i32
+        keys: BitSet[256] # held
+        axes: array[f32, 24]
+
+    # what each pad sent last, which comes to the thread of the screen
+    priv shared context sent:
+        pads: Lock[&list[Sent]] = {value = heap([])}
+
+    priv ANDROID_BUTTONS: array[(i32, PadButton), 10] = [{AKEYCODE_BUTTON_A, PadSouth}, {AKEYCODE_BUTTON_B, PadEast}, {AKEYCODE_BUTTON_X, PadWest}, {AKEYCODE_BUTTON_Y, PadNorth}, {AKEYCODE_BUTTON_L1, PadLeftShoulder}, {AKEYCODE_BUTTON_R1, PadRightShoulder}, {AKEYCODE_BUTTON_THUMBL, PadLeftStick}, {AKEYCODE_BUTTON_THUMBR, PadRightStick}, {AKEYCODE_BUTTON_SELECT, PadSelect}, {AKEYCODE_BUTTON_START, PadStart}]
+
+    priv func start() -> System|GamepadError:
+        screen := take_pads(took)
+        if screen as u64 == 0:
+            return GamepadError{"cannot open gamepads; on Android only an app has them, and this program runs outside of an APK"}
+        return System{java_env(), screen}
+
+    priv func stop(y: System):
+        return
+
+    # whether the event was of a pad
+    priv func took(e: *AInputEvent) -> bool:
+        with lock(sent.pads):
+            if e as u64 == 0:
+                sent.pads.value.len = 0
+                return false
+            source := AInputEvent_getSource(e)
+            moved := AInputEvent_getType(e) == AINPUT_EVENT_TYPE_MOTION
+            if (source and (AINPUT_SOURCE_CLASS_JOYSTICK if moved else AINPUT_SOURCE_GAMEPAD - AINPUT_SOURCE_CLASS_BUTTON)) == 0:
+                return false
+            p := Sent{id = AInputEvent_getDeviceId(e)}
+            at := sent.pads.value.len
+            for k, other in sent.pads.value:
+                if other.id == p.id:
+                    p = other
+                    at = k
+            if moved:
+                for axis in i32(0)..24:
+                    p.axes[axis] = AMotionEvent_getAxisValue(e, axis, 0)
+            else:
+                code := AKeyEvent_getKeyCode(e)
+                if code == AKEYCODE_BACK: # that of an old Xbox pad
+                    code = AKEYCODE_BUTTON_SELECT
+                if not (code >= AKEYCODE_DPAD_UP and code <= AKEYCODE_DPAD_RIGHT or code >= AKEYCODE_BUTTON_A and code <= AKEYCODE_BUTTON_MODE):
+                    return false
+                p.keys[code] = AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN
+            if at == sent.pads.value.len:
+                append(sent.pads.value, p)
+            else:
+                sent.pads.value[at] = p
+            return true
+
+    priv func ask(y: System, name: cstr, kinds: cstr, id: i32 = 0) -> jobject:
+        given: jvalue = id
+        return y.env.*.CallStaticObjectMethodA(y.env, y.screen, y.env.*.GetStaticMethodID(y.env, y.screen, name, kinds), ptr(given))
+
+    priv func poll(o: *Input):
+        y := o.system
+        found := ask(y, "pads", "()[I")
+        ids: &list[i32] = heap([])
+        defer free(ids)
+        for k in 0..y.env.*.GetArrayLength(y.env, found):
+            append(ids, 0)
+            y.env.*.GetIntArrayRegion(y.env, found, k, 1, ptr(ids[-1]))
+        y.env.*.DeleteLocalRef(y.env, found)
+        for s in o.states:
+            k := find(ids[:], s.device.id)
+            if k is i64:
+                _ = remove(ids, k)
+            else:
+                unplug(s)
+        for id in ids:
+            given: jvalue = id
+            axes := y.env.*.CallStaticIntMethodA(y.env, y.screen, y.env.*.GetStaticMethodID(y.env, y.screen, "axes", "(I)I"), ptr(given))
+            d := Device{id, [AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ, AMOTION_EVENT_AXIS_BRAKE, AMOTION_EVENT_AXIS_GAS], y}
+            if (axes >> AMOTION_EVENT_AXIS_RX and 1) != 0 and (axes >> AMOTION_EVENT_AXIS_RY and 1) != 0: # Android does not know this pad, and leaves the axes of Linux
+                d.axes[2] = AMOTION_EVENT_AXIS_RX
+                d.axes[3] = AMOTION_EVENT_AXIS_RY
+                if (axes >> AMOTION_EVENT_AXIS_BRAKE and 1) == 0:
+                    d.axes[4] = AMOTION_EVENT_AXIS_Z
+                    d.axes[5] = AMOTION_EVENT_AXIS_RZ
+            _ = add(o, d)
+        with lock(sent.pads):
+            for s in o.states:
+                if not s.connected:
+                    continue
+                p: Sent
+                for other in sent.pads.value:
+                    if other.id == s.device.id:
+                        p = other
+                for b in ANDROID_BUTTONS:
+                    set_button(s, b.1, p.keys[b.0])
+                set_button(s, PadUp, p.keys[AKEYCODE_DPAD_UP] or p.axes[AMOTION_EVENT_AXIS_HAT_Y] < 0.0)
+                set_button(s, PadDown, p.keys[AKEYCODE_DPAD_DOWN] or p.axes[AMOTION_EVENT_AXIS_HAT_Y] > 0.0)
+                set_button(s, PadLeft, p.keys[AKEYCODE_DPAD_LEFT] or p.axes[AMOTION_EVENT_AXIS_HAT_X] < 0.0)
+                set_button(s, PadRight, p.keys[AKEYCODE_DPAD_RIGHT] or p.axes[AMOTION_EVENT_AXIS_HAT_X] > 0.0)
+                for k, axis in s.device.axes:
+                    v := f64(p.axes[axis])
+                    if v != 0.0 and k >= 4 and axis != AMOTION_EVENT_AXIS_BRAKE and axis != AMOTION_EVENT_AXIS_GAS: # -1.0 at rest, and 0.0 until it first moves
+                        v = (v + 1.0) / 2.0
+                    if k >= 4 and v == 0.0 and p.keys[AKEYCODE_BUTTON_L2 + k - 4]:
+                        v = 1.0
+                    set_axis(s, k, v)
+
+    priv func name(d: *Device) -> &strview:
+        env := d.system.env
+        found := ask(d.system, "name", "(I)Ljava/lang/String;", d.id)
+        text := env.*.GetStringUTFChars(env, found, 0 as *jboolean)
+        name := tmp(view(text))
+        env.*.ReleaseStringUTFChars(env, found, text)
+        env.*.DeleteLocalRef(env, found)
+        return name
+
+    priv func drop(d: *Device):
+        return
+
+    priv func motors(d: *Device, low: f64, high: f64):
+        env := d.system.env
+        given: array[jvalue, 3] = [d.id, i32(low * 255.0), i32(high * 255.0)]
+        env.*.CallStaticVoidMethodA(env, d.system.screen, env.*.GetStaticMethodID(env, d.system.screen, "rumble", "(III)V"), ptr(given[0]))
+
 # ---------- Linux ----------
 
 # from linux/input-event-codes.h
@@ -305,7 +440,7 @@ priv func apply(s: *State, l: *Layout, kind: u16, code: u16, value: i32):
                     part := (f64(value) - low) / (high - low)
                     set_axis(s, k, part if k >= 4 else 2.0 * part - 1.0)
 
-where @linux():
+where @linux() and not @android():
     priv type System:
         notices: i32
         watch: i32

@@ -178,7 +178,7 @@ Calls starting with `@` are evaluated by the compiler at compile time. Arguments
 | `@sizeof(T)` | Size of `T` in bytes as an untyped integer literal (see [Sizes](#sizes)). |
 | `@offset_of(T, field)` | Byte offset of `field` in a struct or fat pointer, as an untyped integer literal. |
 | `@can_assign(A, B)` | Compile-time `bool`: whether a value of type `B` can be assigned to `A` (see [where](#where)). |
-| `@linux()`, `@macos()`, `@windows()`, `@wasm()`, `@x86_64()`, `@arm64()`, `@riscv64()`, `@wasm32()`, `@wasm64()` | Compile-time `bool`: whether the build targets that OS or CPU architecture. |
+| `@linux()`, `@android()`, `@macos()`, `@windows()`, `@wasm()`, `@x86_64()`, `@arm64()`, `@riscv64()`, `@wasm32()`, `@wasm64()` | Compile-time `bool`: whether the build targets that OS or CPU architecture. On Android, `@linux()` is also `true`. |
 | `@here()` | Source location as `&strview` (e.g. `"main.flg:12:5"`). In a parameter default, evaluates to the call site. |
 | `@embed("path")` | Contents of a file embedded at compile time as `&bytesview` (see [Files in the program](#files-in-the-program)). |
 | `@argc()`, `@argv()` | Raw C `main` arguments: `i32` count and `*byte` pointer array. On WebAssembly, what WASI's `args_get` gives, asked the first time. |
@@ -786,7 +786,7 @@ A `where` clause filters overloads or compiles conditional blocks using compile-
 - `$T is i8|i16` (type membership in a union)
 - `$T == i32` and `$T != i32` (`$T` on either side)
 - `@can_assign(&strview, $T)`
-- Platform builtins: `@linux()`, `@macos()`, `@windows()`, `@wasm()`, `@x86_64()`, `@arm64()`, `@riscv64()`, `@wasm32()`, `@wasm64()`
+- Platform builtins: `@linux()`, `@android()`, `@macos()`, `@windows()`, `@wasm()`, `@x86_64()`, `@arm64()`, `@riscv64()`, `@wasm32()`, `@wasm64()`
 - `not`, `and`, `or`, and parentheses
 - Any compile-time boolean over types, `$$n`, and constants (`@sizeof($T) >= 8`, `$$n <= 16`, `SCALE > 1.0` with `SCALE: f32 = 2.5`)
 
@@ -1418,10 +1418,11 @@ shared context stats:    # single instance shared across all threads
 | `shared context` | Whole process | Static data written at compile time (nothing runs before `main`) | Address valid for whole program; visible as a global in debuggers. Unsynchronized: guard shared mutable state with `Lock[T]` or `atomic[T]` (e.g., `math`'s RNG). Writes in `main` before its first `parallel` are visible to spawned threads. |
 
 - **Linux**: ELF TLS (initial-exec in `-shared` libraries; see [Runtime and ABI details](#runtime-and-abi-details)).
+- **Android**: ELF TLS, which the system has since Android 10. A `-shared` library asks for each address with a call: a TLS descriptor on `arm64`, and `__tls_get_addr` on `x86_64`.
 - **macOS**: Mach-O thread-local variables (zero-initialized contexts take no space in the binary).
 - **Windows**: the `.tls$` section, whose block for the current thread is entry `_tls_index` of the table at `gs:88`.
 
-On macOS and Windows, where resolving the TLS address requires a call or lookup, each function computes the address once after its parameters.
+On macOS, on Windows, and in the libraries of Android, where resolving the TLS address requires a call or lookup, each function computes the address once after its parameters.
 
 To change a context temporarily for a call subtree, save and restore with `defer`:
 
@@ -1561,7 +1562,7 @@ All Apple Silicon Macs support ARMv8.1 atomics, while Linux `arm64` targets incl
   - A user module with the same name as a standard library module (e.g., `module math`) shadows it in user files, while standard library files (such as `gpudraw.flg`) continue using the standard library module (called `lib$math` in diagnostics). User files cannot reach the shadowed library module (`sqrt is in standard library module math, which is shadowed by this program's own module math`).
 - **Missing `use` hints**: referencing a name from an unimported module (including unloaded standard library modules) names the module: `T belongs to module a; add: use a`, `one belongs to module a; access it through its alias: m.one`, `sqrt belongs to module math; add: use math`. `priv` names are not revealed.
 
-The standard library modules are `fs`, `os`, `json`, `image`, `sound`, `audio`, `net`, `math`, `utf8`, `font`, `bitset`, `ring`, `gpudraw`, `window`, `gamepad`, plus the system and GPU bindings `vulkan`, `d3d11`, `metal`, `objc`, `x11`, `win32`, and `cocoa` (see [Library](Library.md)).
+The standard library modules are `fs`, `os`, `json`, `image`, `sound`, `audio`, `video`, `net`, `math`, `utf8`, `font`, `bitset`, `ring`, `gpudraw`, `window`, `gamepad`, `apk`, plus the system and GPU bindings `vulkan`, `d3d11`, `metal`, `objc`, `x11`, `win32`, `cocoa`, and `android` (see [Library](Library.md)).
 
 ## Memory
 
@@ -2173,13 +2174,15 @@ func main():
 | `macos-x86_64` | `amd64_apple` | First class |
 | `macos-arm64` | `arm64_apple` | First class |
 | `windows-x86_64` | `amd64_win` | First class |
+| `android-arm64` | `arm64` | Second class |
+| `android-x86_64` | `amd64_sysv` | Second class |
 | `wasm-wasm32` | `wasm` | Second class |
 | `wasm-wasm64` | `wasm` | Second class |
 
 Every backend is built into `flagc`: native backends live in `src/backend/` (see [The backend](#the-backend)), and `src/wasm.flg` emits WebAssembly modules directly. Every native target has a bootstrap seed in `boot/`, so `./build.sh` can bootstrap on any of them (see [Building the compiler](#building-the-compiler)).
 
 - **First-class targets** have release archives and CI building the compiler and running all tests natively.
-- **Second-class targets** have no release archive. CI bootstraps the compiler on `linux-riscv64` under QEMU, and builds its tests with a cross `gcc` to run each test program under QEMU. It runs `wasm-wasm32` and `wasm-wasm64` tests under Node on every first-class system. `./test.sh` runs WebAssembly tests when it finds `node` (and for `wasm64`, a `node` with 64-bit memory; see [WebAssembly](#webassembly)). A target moves to first class when CI runs it natively and releases include its archive.
+- **Second-class targets** have no release archive. CI bootstraps the compiler on `linux-riscv64` under QEMU, and builds its tests with a cross `gcc` to run each test program under QEMU. It runs the tests of `android-x86_64`, and some of them as apps, in an emulator with Android 10 and in one with Android 16 and 16 KB pages. It runs `wasm-wasm32` and `wasm-wasm64` tests under Node on every first-class system. `./test.sh` runs WebAssembly tests when it finds `node` (and for `wasm64`, a `node` with 64-bit memory; see [WebAssembly](#webassembly)). A target moves to first class when CI runs it natively and releases include its archive.
 
 By default, `flagc` targets the host platform. On `x86_64`, programs using `simd` require `x86-64-v2` (see [SIMD](#simd)). Use platform builtins (in a `where` or in any expression) and `where` blocks to specialize code per platform, as the standard library does.
 
@@ -2190,6 +2193,33 @@ Pass `-target` together with a cross-capable C compiler/linker via `CC`. For exa
 ```sh
 CC="zig cc -target x86_64-windows-gnu" flagc -target windows-x86_64 game.flg -o game.exe
 ```
+
+### Android
+
+Android is a Linux with another C library, so `@linux()` is `true` there and `@android()` tells it apart. Programs run on Android 10 (API 29) or newer. To link, install the [Android NDK](https://developer.android.com/ndk/downloads) and put its folder in `ANDROID_NDK_HOME`: `flagc` calls the `clang` inside. `CC` overrides it, as on every target.
+
+An app is a library with a `main`, compiled with `-shared`. [`window`](Library.md#window) holds what Android calls to start it, and [`apk`](Library.md#apk) packs it:
+
+```sh
+export ANDROID_NDK_HOME=~/android-ndk-r29
+flagc -target android-arm64 -shared ball.flg -o libball.so   # the program, which uses window or gpudraw
+flagc run pack.flg                                           # a program that calls write_apk
+adb install -r ball.apk                                      # to a phone with USB debugging on
+adb logcat -s flag                                           # what the program prints, and its crashes
+```
+
+A program for the command line needs no app:
+
+```sh
+flagc -target android-arm64 hello.flg -o hello
+adb push hello /data/local/tmp/ && adb shell /data/local/tmp/hello
+```
+
+- In an app, `main` runs in a thread of its own with 16 MB of stack, and the current directory is the private folder of the app, where it can write. When `main` returns, the app closes.
+- `print` and `eprint` in an app go to the log of the system with the tag `flag`, line by line.
+- `run(command)` uses `/system/bin/sh`.
+- The code never uses `x18`, which Android keeps for itself.
+- Programs and libraries run on phones with memory pages of 4 KB and of 16 KB.
 
 ### Windows
 
@@ -2319,6 +2349,8 @@ error: unexpected end of line; expected ':'
 `./test.sh` also type-checks every file in `examples/`. It runs one test per core (`JOBS=1 ./test.sh build/flagc` runs one at a time), each in a `test.sh` of its own that writes what it found to `build/tests/name.report`, and prints those reports in order.
 
 `./test.sh build/flagc windows-x86_64`, with `CC` set to a cross compiler such as `zig cc -target x86_64-windows-gnu`, builds each test for that target and runs it, which under WSL starts each `.exe` through interop. It skips the tests that start `flagc` itself, those whose error repeats the command line, and the `gdb` ones. From a WSL folder a few tests cannot pass: `cmd.exe` refuses a UNC folder, Unix tools like `printf` are missing, and the standard output and error arrive through separate pipes, out of order. Likewise, `CC=riscv64-linux-gnu-gcc QEMU_LD_PREFIX=/usr/riscv64-linux-gnu ./test.sh build/flagc linux-riscv64` builds each test for `riscv64` and runs it under QEMU, which `binfmt_misc` starts for each `riscv64` program, as CI does. With a recent `riscv64` glibc, such as the one of Ubuntu 26.04, `thread_stack_overflow` and `thread_stack_big_frame` cannot pass there: that glibc guards each thread's stack with `madvise(MADV_GUARD_INSTALL)`, which QEMU accepts and ignores, so CI leaves both out.
+
+`./test.sh build/flagc android-arm64`, with `ANDROID_NDK_HOME` set, runs each test on the phone that `adb` sees, from `/data/local/tmp/flag`; `android-x86_64` does it on an emulator. `tests/android/apps.sh build/flagc tests/android/app.flg tests/gpudraw_target.flg` runs the tests it is given as apps, with a window, and compares what they print in the log of the system.
 
 #### The backend
 

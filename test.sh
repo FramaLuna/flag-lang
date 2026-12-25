@@ -13,6 +13,7 @@ line='
 '
 words=$IFS # how the shell splits words, which a line of name.args changes for a moment
 exec 3>&1
+case ${2:-} in android-*) device="sh tests/android/program.sh" ;; *) device= ;; esac
 within() {
     "$@" &
     job=$!
@@ -59,13 +60,14 @@ if [ -n "${3:-}" ]; then
     builds=" " # each line of name.args builds the test once more, with what it says
     [ -f "tests/$name.args" ] && builds=$(cat "tests/$name.args")
     [ -n "$target" ] && grep -qsE 'FLAGC|bin/flagc|: flagc ' $files "tests/$name.err" < /dev/null && builds= # it starts this compiler, or its error repeats the command line
+    [ -n "$device" ] && grep -qs '^use apk' $files < /dev/null && builds= # Android has no openssl to sign with
     IFS=$line
     for build in $builds; do
         IFS=$words
         args="$target $build"
         shown=$name # with the build it failed in, when it has several
         case $builds in *"$line"*) shown="$name ($build)" ;; esac
-        host= # what runs the program: nothing for one of this machine, node for a WebAssembly module
+        host=$device # what runs the program: nothing for one of this machine, adb for Android, node for a WebAssembly module
         case " $args " in
         *" -target wasm-wasm32 "*) host=$wasm32 ;;
         *" -target wasm-wasm64 "*) host=$wasm64 ;;
@@ -148,6 +150,7 @@ if [ -n "${3:-}" ]; then
 fi
 mkdir -p "$out/bin"
 cp "$compiler" "$out/bin/"
+$device
 tests=$(for expected in tests/*.out tests/*.err tests/*.warn; do name=${expected#tests/}; echo "${name%.*}"; done)
 echo "$tests" | xargs -n 1 -P "${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}" sh "$0" "$compiler" "${2:-}"
 for name in $tests; do

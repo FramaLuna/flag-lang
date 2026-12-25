@@ -1,0 +1,21 @@
+# Android refuses a library with initial-exec thread data, keeps x18 to itself, and may have pages of 16 KB
+use fs
+use os
+
+func build(options: &listview[&strview]) -> &strview:
+    made := file_dir(args()[0]) + "android_library_code_target"
+    command: &list[&strview] = heap(["env", "CC=true", env("FLAGC") ifnull "build/flagc", "-keep", "-o", made])
+    defer free(command)
+    append(command, options)
+    print(options[-1], " ", trust run(command))
+    return view(trust read_file(made + ".s"))
+
+func main():
+    arm := build(ptr(["tests/reload_game_v1.flg", "-shared", "-target", "android-arm64"]))
+    print(contains(arm, ":tlsdesc:"), " ", contains(arm, "tprel"), " ", contains(arm, "x18"))
+    intel := build(ptr(["tests/reload_game_v1.flg", "-shared", "-target", "android-x86_64"]))
+    print(contains(intel, "@tlsgd"), " ", contains(intel, "tpoff"))
+    loops := build(ptr(["tests/atomic_operations.flg", "-target", "android-arm64"]))
+    print(contains(loops, "stlxr"), " ", contains(loops, "x18"), " ", contains(loops, "w18"))
+    linked := trust run_with_output(ptr(["env", "CC=echo", env("FLAGC") ifnull "build/flagc", "-o", "game.so", "tests/reload_game_v1.flg", "-shared", "-target", "android-arm64"]))
+    print(linked.0, " ", contains(linked.1, "-Wl,-z,max-page-size=16384"))

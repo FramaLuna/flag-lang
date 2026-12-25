@@ -1,0 +1,72 @@
+use os
+use video
+
+# 8 pictures of 130 by 134 in the order they are decoded, that Linux and Windows may have no decoder for: the light of the
+# one at time k / 10 is 40 + 20 * k, its left is less blue than its right, and its top more red than the rest
+H264 = @embed("video_steps.h264")
+H265 = @embed("video_steps.h265")
+
+func check(name: &strview, made: VideoDecoder|VideoError, stream: &bytesview, order: array[i64, 8]):
+    if made is VideoError:
+        assert not @macos() and not @android(), made
+        return
+    d := made
+    defer free(d)
+    starts: &list[i64] = heap([])
+    defer free(starts)
+    for k in 0..stream.len - 4:
+        if stream[k] == 0 and stream[k + 1] == 0 and stream[k + 2] == 0 and stream[k + 3] == 1 and stream[k + 4] == stream[4]: # each picture starts with its delimiter
+            append(starts, k)
+    assert starts.len == 8, "pictures of " + name + ": " + starts.len
+    append(starts, stream.len)
+    times: &list[i64] = heap([])
+    defer free(times)
+    for turn in 0..=8:
+        if turn < 8:
+            failed := send_picture(d, stream[starts[turn]:starts[turn + 1]], f64(order[turn]) / 10.0)
+            if failed is VideoError:
+                print(name, " ", turn, ": ", failed)
+        else:
+            end_video(d)
+        while next_picture(d):
+            p := d.picture
+            k := i64(d.time * 10.0 + 0.5)
+            append(times, k)
+            if p.width != 130 or p.height != 134 or p.bytes.len != 132 * 201 or p.bt709 or p.full:
+                print(name, " ", k, ": wrong size or colors ", p.width, "x", p.height)
+                continue
+            for at, wanted in [40 + 20 * k, 40 + 20 * k, 90, 170, 160, 110]:
+                got := i64(p.bytes[[0, 133 * 132 + 129, 134 * 132, 134 * 132 + 1, 200 * 132 + 128, 200 * 132 + 129][at]])
+                if abs(got - wanted) > 3:
+                    print(name, " ", k, ": byte ", at, " is ", got, ", not ", wanted)
+    if d.live:
+        assert times.len > 0, "nothing live of " + name
+    elif times.len != 8:
+        print(name, ": ", times.len, " pictures")
+    for k, time in times:
+        if not d.live and time != k:
+            print(name, ": picture ", k, " is of time ", time)
+
+func main():
+    h264: array[i64, 8] = [0, 3, 1, 2, 6, 4, 5, 7]
+    h265: array[i64, 8] = [0, 1, 4, 3, 2, 7, 6, 5]
+    check("h264", h264_decoder(), H264, h264)
+    check("h265", h265_decoder(), H265, h265)
+    check("live h264", h264_decoder(true), H264, h264)
+    check("live h265", h265_decoder(true), H265, h265)
+    damaged := h264_decoder()
+    if damaged is VideoDecoder: # any answer is good but a crash
+        stream: &bytes = heap([])
+        append(stream, H264)
+        defer free(stream)
+        for k in 60..stream.len:
+            if k % 7 == 0:
+                stream[k] = stream[k] xor 0x55
+        for k in 0..4:
+            _ = send_picture(damaged, stream, f64(k))
+            _ = next_picture(damaged)
+        _ = send_picture(damaged, "", 5.0)
+        end_video(damaged)
+        while next_picture(damaged):
+            assert damaged.picture.bytes.len > 0
+        free(damaged)

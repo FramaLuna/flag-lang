@@ -1,10 +1,12 @@
 module window
+use fs
 use os
 use utf8
 use x11
 use win32
 use objc
 use cocoa
+use android
 
 type Window:
     state: *State # where the events wait, in one place for the callbacks of the system
@@ -84,9 +86,26 @@ type Scrolled:
     x: f64
     y: f64
 
+# a finger on a screen, numbered from 0; the 0 also moves the mouse and presses its left button
+type TouchDown:
+    finger: i32
+    x: f64
+    y: f64
+
+type TouchMoved:
+    finger: i32
+    x: f64
+    y: f64
+
+type TouchUp:
+    finger: i32
+    x: f64
+    y: f64
+    cancelled: bool # the system took it, as for a gesture of its own
+
 type Woken
 
-type Event = Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|MouseUp|Scrolled|Woken
+type Event = Closed|Resized|Focus|KeyDown|KeyUp|Typed|MouseMoved|MouseDown|MouseUp|Scrolled|TouchDown|TouchMoved|TouchUp|Woken
 
 # the key at each position of the keyboard: Linux numbers them like the scancodes of Windows, up to F12
 priv KEYS: array[Key, 89] = [KeyUnknown, KeyEscape, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0, KeyMinus, KeyEqual, KeyBackspace, KeyTab, KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI, KeyO, KeyP, KeyLeftBracket, KeyRightBracket, KeyEnter, KeyLeftControl, KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL, KeySemicolon, KeyApostrophe, KeyGrave, KeyLeftShift, KeyBackslash, KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM, KeyComma, KeyPeriod, KeySlash, KeyRightShift, KeyUnknown, KeyLeftAlt, KeySpace, KeyCapsLock, KeyF1, KeyF2, KeyF3, KeyF4, KeyF5, KeyF6, KeyF7, KeyF8, KeyF9, KeyF10, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF11, KeyF12]
@@ -114,7 +133,7 @@ func wait_for(w: Window, seconds: f64) -> Event?:
             return found
         pump(w.state, left)
 
-func native(w: Window) -> Native:
+func native(w: Window) -> Native where not @android():
     return w.native
 
 # the size of the drawing area in pixels
@@ -124,6 +143,19 @@ func size(w: Window) -> (i32, i32):
 # pixels for each point of the system: 2.0 on a screen of double density
 func scale(w: Window) -> f64:
     return w.state.scale
+
+# what the system leaves free of its bars and of the keyboard on the screen: x, y, width and height
+func safe_area(w: Window) -> (i32, i32, i32, i32):
+    where @android():
+        with lock(app.coming):
+            return app.safe.left, app.safe.top, app.safe.right - app.safe.left, app.safe.bottom - app.safe.top
+    where not @android():
+        return 0, 0, w.state.width, w.state.height
+
+# the keyboard on the screen of a phone, which no other system has
+func show_keyboard(w: Window, on: bool):
+    where @android():
+        turn("keyboard", on)
 
 priv func taken(s: *State) -> Event?:
     if s.first == s.events.len:
@@ -158,7 +190,7 @@ priv func border(s: *State, x: i32, y: i32) -> i64:
         row = 2
     return row * 3 + column
 
-where @linux():
+where @linux() and not @android():
     # the functions of Xlib, loaded when a window opens, so a program without X11 still starts; in the order of XLIB
     type Xlib:
         XAllocColor: extern func(*Display, Colormap, *XColor) -> i32
@@ -754,6 +786,402 @@ where @linux():
         s.sending.len = 0 # pieces of the text before are no use
         _ = s.xlib.XSetSelectionOwner(s.display, s.clipboard, s.handle, CurrentTime)
         _ = s.xlib.XFlush(s.display)
+
+where @android():
+    type State:
+        width: i32
+        height: i32
+        scale: f64
+        hovered: bool
+        leaving: bool # the program was told that the surface goes
+        events: &list[Event] = heap([])
+        first: i64
+
+    type Native:
+        activity: *ANativeActivity
+        surface: *ANativeWindow # another one each time the app comes back; it goes when the program, after a Resized to 0, asks for the next event
+
+    # Android calls the program in a thread of its own, and main runs in another, so neither waits for the other
+    priv shared context app:
+        activity: *ANativeActivity
+        surface: *ANativeWindow
+        coming: Lock[&list[Event]] = {value = heap([])} # it guards looper and open too
+        looper: *ALooper # where main waits, once it opens the window
+        open: bool
+        leaving: atomic[i32] # 1 while Android waits for the program to let the surface go
+        ended: atomic[i32] # 1 when main returned
+        safe: ARect
+        screen: jobject # of tools/android/Screen.java, and its class
+        class: jclass
+        pads: func(*AInputEvent) -> bool # of gamepad, when the program uses it
+
+    priv SCREEN = @embed("android.dex")
+
+    priv extern "c":
+        func program(argc: i32, argv: *cstr) -> i32 = "main"
+        func pthread_create(thread: *u64, attributes: *byte, run: *byte, argument: *byte) -> i32
+        func pthread_attr_init(attributes: *byte) -> i32
+        func pthread_attr_setstacksize(attributes: *byte, size: i64) -> i32
+        func pipe(ends: *i32) -> i32
+        func dup2(from: i32, to: i32) -> i32
+        func read(fd: i32, at: *byte, size: i64) -> i64
+        func chdir(path: cstr) -> i32
+        func _exit(code: i32) -> never
+
+    # by the number Android gives each key, up to F12
+    priv ANDROID_KEYS: array[Key, 143] = [KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, Key0, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, KeyUnknown, KeyUnknown, KeyArrowUp, KeyArrowDown, KeyArrowLeft, KeyArrowRight, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ, KeyComma, KeyPeriod, KeyLeftAlt, KeyRightAlt, KeyLeftShift, KeyRightShift, KeyTab, KeySpace, KeyUnknown, KeyUnknown, KeyUnknown, KeyEnter, KeyBackspace, KeyGrave, KeyMinus, KeyEqual, KeyLeftBracket, KeyRightBracket, KeyBackslash, KeySemicolon, KeyApostrophe, KeySlash, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyMenu, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyPageUp, KeyPageDown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyEscape, KeyDelete, KeyLeftControl, KeyRightControl, KeyCapsLock, KeyUnknown, KeyLeftSuper, KeyRightSuper, KeyUnknown, KeyUnknown, KeyUnknown, KeyHome, KeyEnd, KeyInsert, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyUnknown, KeyF1, KeyF2, KeyF3, KeyF4, KeyF5, KeyF6, KeyF7, KeyF8, KeyF9, KeyF10, KeyF11, KeyF12]
+
+    # what Android calls to start the app
+    export func ANativeActivity_onCreate(activity: *ANativeActivity, saved: *byte, size: i64):
+        app.activity = activity
+        _ = chdir(activity.internalDataPath) # the folder of the app, where it may write
+        calls := activity.callbacks
+        calls.onDestroy = flag_destroyed
+        calls.onWindowFocusChanged = flag_focused
+        calls.onNativeWindowCreated = flag_shown
+        calls.onNativeWindowRedrawNeeded = flag_turned
+        calls.onNativeWindowDestroyed = flag_hidden
+        calls.onInputQueueCreated = flag_input
+        calls.onInputQueueDestroyed = flag_input_ended
+        calls.onContentRectChanged = flag_covered
+        env := activity.env
+        class := env.*.FindClass(env, "dalvik/system/InMemoryDexClassLoader")
+        given: array[jvalue, 2] = [env.*.NewDirectByteBuffer(env, ptr(SCREEN.*), SCREEN.len), 0 as jobject]
+        loader := env.*.NewObjectA(env, class, env.*.GetMethodID(env, class, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"), ptr(given[0]))
+        given[0] = env.*.NewStringUTF(env, "flag.Screen")
+        app.class = env.*.NewGlobalRef(env, env.*.CallObjectMethodA(env, loader, env.*.GetMethodID(env, class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"), ptr(given[0])))
+        called := JNINativeMethod{"typed", "(I)V", ptr(flag_typed)}
+        _ = env.*.RegisterNatives(env, app.class, ptr(called), 1)
+        given[0] = activity.clazz
+        app.screen = env.*.NewGlobalRef(env, env.*.NewObjectA(env, app.class, env.*.GetMethodID(env, app.class, "<init>", "(Landroid/app/Activity;)V"), ptr(given[0])))
+        ends: array[i32, 2]
+        _ = pipe(ptr(ends[0]))
+        _ = dup2(ends[1], 1)
+        _ = dup2(ends[1], 2)
+        thread: u64
+        _ = pthread_create(ptr(thread), 0 as *byte, ptr(flag_output), i64(ends[0]) as *byte)
+        with scratch():
+            files := packed("flag.files") # what tells this version from another, and a name on each line
+            before := read_file("flag.files")
+            if before is FsError or view(before) != view(files):
+                for file in split(view(files), "\n")[1:]:
+                    data := packed(file)
+                    _ = make_dir(file_dir(file))
+                    failed := write_file(file, data)
+                    if failed is FsError:
+                        panic("cannot unpack the files of the app; " + failed)
+                    free(data)
+                _ = write_file("flag.files", files)
+            if before is &bytes:
+                free(before)
+            free(files)
+        attributes: array[u64, 8]
+        _ = pthread_attr_init(ptr(attributes) as *byte)
+        _ = pthread_attr_setstacksize(ptr(attributes) as *byte, 16 << 20) # as main has on the other systems
+        _ = pthread_create(ptr(thread), ptr(attributes) as *byte, ptr(flag_app), 0 as *byte)
+
+    export func flag_app(unused: *byte) -> *byte:
+        name: cstr = "app"
+        _ = program(1, ptr(name))
+        with lock(app.coming):
+            app.open = false
+        set(app.ended, 1)
+        ANativeActivity_finish(app.activity)
+        while true: # the program ends in flag_destroyed
+            sleep(1000.0)
+
+    # a file that write_apk put in the app, or nothing
+    priv func packed(name: &strview) -> &bytes:
+        data: &bytes = heap([])
+        file := AAssetManager_open(app.activity.assetManager, cstr(name), AASSET_MODE_STREAMING)
+        if file as u64 != 0:
+            size := AAsset_getLength(file)
+            reserve(data, size)
+            data.len = AAsset_read(file, ptr(data.*), size)
+            AAsset_close(file)
+        return data
+
+    # what the program writes goes to the log of the system. A crash keeps the locks of core, so nothing here takes one
+    export func flag_output(from: *byte) -> *byte:
+        line: array[byte, 1024]
+        size := 0
+        while read(i32(from as i64), ptr(line[size]), 1) == 1:
+            size += 1
+            if line[size - 1] == '\n' or size == 1023:
+                line[size] = 0
+                _ = __android_log_write(ANDROID_LOG_INFO, "flag", ptr(line[0]) as cstr)
+                size = 0
+        return 0 as *byte
+
+    priv func tell(e: Event):
+        with lock(app.coming):
+            append(app.coming.value, e)
+            if app.looper as u64 != 0:
+                ALooper_wake(app.looper)
+
+    export func flag_shown(activity: *ANativeActivity, surface: *ANativeWindow):
+        app.surface = surface
+        tell(Resized{ANativeWindow_getWidth(surface), ANativeWindow_getHeight(surface)})
+
+    export func flag_turned(activity: *ANativeActivity, surface: *ANativeWindow):
+        tell(Woken)
+
+    export func flag_hidden(activity: *ANativeActivity, surface: *ANativeWindow):
+        with lock(app.coming):
+            tell(Resized{0, 0})
+            set(app.leaving, i32(app.open))
+        while get(app.leaving) == 1:
+            sleep(0.001)
+
+    export func flag_destroyed(activity: *ANativeActivity):
+        tell(Closed)
+        for waited in 0..2000:
+            if get(app.ended) == 0:
+                sleep(0.001)
+        flush_all_files()
+        _exit(0)
+
+    export func flag_focused(activity: *ANativeActivity, on: i32):
+        if app.pads as u64 != 0 and on == 0:
+            _ = app.pads(0 as *AInputEvent)
+        tell(Focus{on != 0})
+
+    # for gamepad, whose events come to the window: taken gets each event first and says whether it was of a pad, and a null
+    # one when the app stops hearing them. Returns Screen, or null outside of an app
+    func take_pads(taken: func(*AInputEvent) -> bool) -> jclass:
+        app.pads = taken
+        return app.class
+
+    # what calls Java from this thread; only an app has it
+    func java_env() -> *JNIEnv:
+        vm := app.activity.vm
+        env := 0 as *JNIEnv
+        _ = vm.*.AttachCurrentThread(vm, ptr(env), 0 as *byte)
+        return env
+
+    priv func turn(what: cstr, on: bool):
+        env := java_env()
+        given: jvalue = jboolean(on)
+        env.*.CallVoidMethodA(env, app.screen, env.*.GetMethodID(env, app.class, what, "(Z)V"), ptr(given))
+
+    export func flag_typed(env: *JNIEnv, class: jclass, code: i32):
+        if code >= 32:
+            tell(Typed{u32(code)})
+            return
+        key := KeyBackspace if code == '\x08' else KeyEnter
+        tell(KeyDown{key, false, Mods{}})
+        tell(KeyUp{key, Mods{}})
+
+    export func flag_covered(activity: *ANativeActivity, safe: *ARect):
+        with lock(app.coming):
+            app.safe = safe.*
+            tell(Woken)
+
+    export func flag_input(activity: *ANativeActivity, queue: *AInputQueue):
+        AInputQueue_attachLooper(queue, ALooper_forThread(), ALOOPER_POLL_CALLBACK, flag_pressed, queue as *byte)
+
+    export func flag_input_ended(activity: *ANativeActivity, queue: *AInputQueue):
+        AInputQueue_detachLooper(queue)
+
+    export func flag_pressed(unused: i32, kinds: i32, data: *byte) -> i32:
+        queue := data as *AInputQueue
+        e := 0 as *AInputEvent
+        while AInputQueue_getEvent(queue, ptr(e)) >= 0:
+            if AInputQueue_preDispatchEvent(queue, e) != 0: # the input method took it
+                continue
+            known := app.pads as u64 != 0 and app.pads(e) # or it goes to the system, as the volume
+            if known:
+                pass
+            elif AInputEvent_getType(e) == AINPUT_EVENT_TYPE_MOTION:
+                known = (AInputEvent_getSource(e) and AINPUT_SOURCE_CLASS_POINTER) != 0
+                mods := mods_of(AMotionEvent_getMetaState(e))
+                action := AMotionEvent_getAction(e)
+                first := i64(action >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                last := first
+                kind := action and AMOTION_EVENT_ACTION_MASK
+                if kind == AMOTION_EVENT_ACTION_MOVE or kind == AMOTION_EVENT_ACTION_CANCEL: # these are of every finger
+                    last = AMotionEvent_getPointerCount(e) - 1
+                for k in first..(last + 1 if known else first):
+                    finger := AMotionEvent_getPointerId(e, k)
+                    x := f64(AMotionEvent_getX(e, k))
+                    y := f64(AMotionEvent_getY(e, k))
+                    switch kind:
+                    case AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_POINTER_DOWN:
+                        tell(TouchDown{finger, x, y})
+                        if finger == 0:
+                            tell(MouseMoved{x, y})
+                            tell(MouseDown{MouseLeft, x, y, mods})
+                    case AMOTION_EVENT_ACTION_MOVE:
+                        tell(TouchMoved{finger, x, y})
+                        if finger == 0:
+                            tell(MouseMoved{x, y})
+                    case AMOTION_EVENT_ACTION_UP, AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_CANCEL:
+                        cancelled := kind == AMOTION_EVENT_ACTION_CANCEL
+                        if finger == 0 and cancelled: # so it presses nothing that is there
+                            tell(MouseMoved{-1.0, -1.0})
+                            tell(MouseUp{MouseLeft, -1.0, -1.0, Mods{}})
+                        elif finger == 0:
+                            tell(MouseUp{MouseLeft, x, y, mods})
+                        tell(TouchUp{finger, x, y, cancelled})
+                    case AMOTION_EVENT_ACTION_HOVER_MOVE: # a mouse
+                        tell(MouseMoved{x, y})
+                    case AMOTION_EVENT_ACTION_SCROLL:
+                        tell(Scrolled{f64(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HSCROLL, k)), f64(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_VSCROLL, k))})
+            else:
+                code := AKeyEvent_getKeyCode(e)
+                key := ANDROID_KEYS[code] if code < 143 else KeyUnknown
+                state := AKeyEvent_getMetaState(e)
+                down := AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN
+                known = key != KeyUnknown or code == AKEYCODE_BACK
+                if code == AKEYCODE_BACK and not down and (AKeyEvent_getFlags(e) and AKEY_EVENT_FLAG_CANCELED) == 0:
+                    tell(Closed)
+                elif key != KeyUnknown and down:
+                    tell(KeyDown{key, AKeyEvent_getRepeatCount(e) > 0, mods_of(state)})
+                elif key != KeyUnknown:
+                    tell(KeyUp{key, mods_of(state)})
+                if down and (state and (AMETA_CTRL_ON or AMETA_ALT_ON)) == 0:
+                    env := app.activity.env
+                    given: array[jvalue, 3] = [AInputEvent_getDeviceId(e), code, state]
+                    letter := env.*.CallIntMethodA(env, app.screen, env.*.GetMethodID(env, app.class, "letter", "(III)I"), ptr(given[0]))
+                    if letter >= 32: # negative for an accent that waits for its letter
+                        tell(Typed{u32(letter)})
+                        known = true
+            AInputQueue_finishEvent(queue, e, i32(known))
+        return 1
+
+    priv func mods_of(state: i32) -> Mods:
+        return Mods{(state and AMETA_SHIFT_ON) != 0, (state and AMETA_CTRL_ON) != 0, (state and AMETA_ALT_ON) != 0, (state and AMETA_META_ON) != 0}
+
+    func native(w: Window) -> Native:
+        return Native{app.activity, app.surface}
+
+    # the window takes the whole screen, and waits until Android gives it
+    func open_window(title: &strview, width: i32, height: i32, bar: bool = true, color: Color = Color{0, 0, 0, 255}, resizable: bool = true, shown: bool = true) -> Window|WindowError:
+        if app.activity as u64 == 0:
+            return WindowError{"cannot open window; on Android only an app has one, and this program runs outside of an APK"}
+        density := AConfiguration_new()
+        AConfiguration_fromAssetManager(density, app.activity.assetManager)
+        s := heap(State{scale = f64(AConfiguration_getDensity(density)) / 160.0})
+        AConfiguration_delete(density)
+        with lock(app.coming):
+            if app.open:
+                free(s)
+                return WindowError{"cannot open window; an app of Android has only one"}
+            app.open = true
+            app.looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS)
+            ALooper_wake(app.looper) # for what came before
+        while s.width == 0:
+            pump(s, FOREVER)
+        return Window{s, Native{app.activity, app.surface}}
+
+    func close(w: Window):
+        with lock(app.coming):
+            app.open = false
+            set(app.leaving, 0)
+        free(w.state.events)
+        free(w.state)
+
+    priv func pump(s: *State, limit: f64):
+        flush_all_files() # to the log
+        if s.leaving: # the program saw that Resized, and asks for what comes after it
+            s.leaving = false
+            set(app.leaving, 0)
+        if s.width != 0:
+            width := ANativeWindow_getWidth(app.surface)
+            height := ANativeWindow_getHeight(app.surface)
+            if width != s.width or height != s.height: # the surface of a phone that turned has its size only after the next frame, and no event says so
+                s.width = width
+                s.height = height
+                append(s.events, Resized{width, height})
+                return
+        source := ALooper_pollOnce(i32(min(limit, 1.0e6) * 1000.0 + 0.999), 0 as *i32, 0 as *i32, 0 as **byte)
+        if source >= 0 and limit > 0.0: # the program has something to read there, as from a sensor
+            append(s.events, Woken)
+        with lock(app.coming):
+            for e in app.coming.value:
+                append(s.events, e)
+                switch e:
+                case Resized:
+                    s.width = e.width
+                    s.height = e.height
+                case MouseMoved:
+                    s.hovered = e.x >= 0.0
+                case TouchUp:
+                    s.hovered = s.hovered and e.finger != 0
+                case:
+                    pass
+            app.coming.value.len = 0
+            s.leaving = get(app.leaving) == 1
+
+    func wake(w: Window):
+        tell(Woken)
+
+    func minimized(w: Window) -> bool:
+        return w.state.width == 0
+
+    func maximized(w: Window) -> bool:
+        return true
+
+    # a finger is on the screen, or a mouse over it
+    func hovered(w: Window) -> bool:
+        return w.state.hovered
+
+    func position(w: Window) -> (i32, i32):
+        return 0, 0
+
+    # the screen stays on too, as for a game or a film
+    func set_fullscreen(w: Window, on: bool):
+        turn("cover", on)
+
+    func clipboard(w: Window) -> &str:
+        env := java_env()
+        bytes := env.*.CallObjectMethodA(env, app.screen, env.*.GetMethodID(env, app.class, "clipboard", "()[B"), 0 as *jvalue)
+        text: &str = heap("")
+        for k in 0..env.*.GetArrayLength(env, bytes):
+            b: jbyte
+            env.*.GetByteArrayRegion(env, bytes, k, 1, ptr(b))
+            add_byte(text, byte(b))
+        env.*.DeleteLocalRef(env, bytes)
+        return text
+
+    func set_clipboard(w: Window, text: &strview):
+        env := java_env()
+        bytes := env.*.NewByteArray(env, i32(text.len))
+        env.*.SetByteArrayRegion(env, bytes, 0, i32(text.len), ptr(text.*) as *jbyte)
+        given: jvalue = bytes
+        env.*.CallVoidMethodA(env, app.screen, env.*.GetMethodID(env, app.class, "copy", "([B)V"), ptr(given))
+        env.*.DeleteLocalRef(env, bytes)
+
+    # Android decides these
+    func show(w: Window):
+        pass
+
+    func set_title(w: Window, title: &strview):
+        pass
+
+    func set_size(w: Window, width: i32, height: i32):
+        pass
+
+    func set_min_size(w: Window, width: i32, height: i32):
+        pass
+
+    func minimize(w: Window):
+        pass
+
+    func maximize(w: Window):
+        pass
+
+    func restore(w: Window):
+        pass
+
+    func drag(w: Window):
+        pass
+
+    func set_position(w: Window, x: i32, y: i32):
+        pass
+
+    func set_cursor(w: Window, shape: CursorShape):
+        pass
 
 where @windows():
     type State:

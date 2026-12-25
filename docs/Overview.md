@@ -993,7 +993,7 @@ func wide(v: $T) -> bool where @sizeof($T) >= 8:
     return true
 ```
 
-You can also test the target platform with `@linux()`, `@macos()`, `@windows()`, `@wasm()`, `@x86_64()`, `@arm64()`, `@riscv64()`, `@wasm32()`, and `@wasm64()`, or check assignability with `@can_assign(&str, $T)`.
+You can also test the target platform with `@linux()`, `@android()`, `@macos()`, `@windows()`, `@wasm()`, `@x86_64()`, `@arm64()`, `@riscv64()`, `@wasm32()`, and `@wasm64()`, or check assignability with `@can_assign(&str, $T)`.
 
 These builtins evaluate to a compile-time `bool` and work in ordinary expressions too:
 
@@ -1665,7 +1665,8 @@ Additional modules are imported with `use` (no extra files needed). Using a name
 | `json` | Reading and writing JSON |
 | `image` | Reading PNG, JPG, BMP, GIF, and QOI images, and writing PNG |
 | `sound` | Decoding WAV, Ogg Vorbis, and MP3, and writing WAV |
-| `audio` | Playing sounds, music, and samples on Linux, Windows, and macOS |
+| `audio` | Playing sounds, music, and samples on Linux, Windows, macOS, and Android |
+| `video` | Decoding H.264 and H.265 video on Linux, Windows, macOS, and Android |
 | `net` | TCP connections and UDP packets |
 | `math` | `sqrt`, `sin`, `PI`, random numbers, and more |
 | `utf8` | UTF-8 character inspection |
@@ -1673,10 +1674,11 @@ Additional modules are imported with `use` (no extra files needed). Using a name
 | `bitset` | Fixed-size sets of bits |
 | `ring` | Double-ended growable queue |
 | `gpudraw` | 2D drawing on the GPU for games and app interfaces |
-| `window` | Window creation and events on Linux, Windows, and macOS |
-| `gamepad` | Game controllers on Linux, Windows, and macOS |
+| `window` | Window creation and events on Linux, Windows, macOS, and Android |
+| `apk` | Packs a program into an app for Android |
+| `gamepad` | Game controllers on Linux, Windows, macOS, and Android |
 | `vulkan`, `d3d11`, `metal` | Full bindings for the GPU APIs |
-| `objc`, `x11`, `win32`, `cocoa` | Objective-C runtime and window-system bindings for Linux, Windows, and macOS |
+| `objc`, `x11`, `win32`, `cocoa`, `android` | Objective-C runtime and window-system bindings for Linux, Windows, macOS, and Android |
 
 Here is a program that counts the lines in a file:
 

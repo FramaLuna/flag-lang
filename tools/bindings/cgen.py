@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Writes Flag modules of raw bindings from C headers, read with libclang.
 #
-#   cgen.py --cindex DIR --vulkan DIR --out lib/ x11 vulkan win32 d3d11
+#   cgen.py --cindex DIR --vulkan DIR --ndk DIR --out lib/ x11 vulkan win32 d3d11 android
 #
 # DIR for --cindex holds the clang/ package of the Python bindings of libclang 14
-# (llvm-project/clang/bindings/python). --vulkan is a checkout of Vulkan-Headers.
+# (llvm-project/clang/bindings/python). --vulkan is a checkout of Vulkan-Headers, and --ndk the
+# sysroot of an Android NDK, toolchains/llvm/prebuilt/linux-x86_64/sysroot.
 # Windows headers come from the mingw-w64 headers that zig ships.
 
 import argparse
@@ -24,7 +25,7 @@ i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool byte bytes cstr wstr never str stdin 
 LIBC = re.compile(r"/(stdint|stddef|stdarg|stdbool|inttypes|sys/types|crtdefs|corecrt|_mingw|vadefs|limits|wchar|stdio|time|bits/[^/]*|uchar|signal|setjmp|ctype|string|stdlib|locale|types)\.h$|/lib/clang/|/bits/|/sys/_|/_types/|/machine/|/i386/|/arm/|/_bounds\.h$")
 
 
-def module_configs(vulkan):
+def module_configs(vulkan, ndk):
     vk_include = os.path.join(vulkan, "include")
     windows = ["-target", "x86_64-windows-gnu", "-nostdinc", "-isystem", ZIG_WINDOWS,
                "-isystem", clang_resource() + "/include", "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00",
@@ -102,22 +103,25 @@ typedef const unsigned short *LPCWSTR;
 typedef struct _SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
 #include <vulkan/vulkan_win32.h>
 #include <vulkan/vulkan_metal.h>
+#include <vulkan/vulkan_android.h>
 """,
             files=[
-                (r"/vulkan/vulkan_core\.h$", "libvulkan.so.1", "@linux()", None),
+                (r"/vulkan/vulkan_core\.h$", "libvulkan.so.1", "@linux() and not @android()", None),
                 (r"/vulkan/vulkan_core\.h$", "vulkan-1", "@windows()", None),
                 (r"/vulkan/vulkan_core\.h$", "vulkan", "@macos()", None),
-                (r"/vk_video/[^/]*\.h$", "libvulkan.so.1", "@linux()", None),
-                (r"/vulkan/vk_platform\.h$", "libvulkan.so.1", "@linux()", None),
-                (r"/vulkan/vulkan_(xlib|xcb|wayland)\.h$", "libvulkan.so.1", "@linux()", None),
+                (r"/vk_video/[^/]*\.h$", "libvulkan.so.1", "@linux() and not @android()", None),
+                (r"/vulkan/vk_platform\.h$", "libvulkan.so.1", "@linux() and not @android()", None),
+                (r"/vulkan/vulkan_(xlib|xcb|wayland)\.h$", "libvulkan.so.1", "@linux() and not @android()", None),
                 (r"/vulkan/vulkan_win32\.h$", "vulkan-1", "@windows()", None),
                 (r"/vulkan/vulkan_metal\.h$", "vulkan", "@macos()", None),
+                (r"/vulkan/vulkan_core\.h$", "vulkan", "@android()", None),
+                (r"/vulkan/vulkan_android\.h$", "vulkan", "@android()", None),
             ],
             external={"Display": "byte", "Window": "u64", "VisualID": "u64", "xcb_connection_t": "byte",
                       "xcb_window_t": "u32", "xcb_visualid_t": "u32", "wl_display": "byte", "wl_surface": "byte",
                       "HINSTANCE": "*byte", "HWND": "*byte", "HANDLE": "*byte", "HMONITOR": "*byte",
                       "DWORD": "u32", "LPCWSTR": "wstr", "SECURITY_ATTRIBUTES": "byte", "_SECURITY_ATTRIBUTES": "byte",
-                      "CAMetalLayer": "byte"},
+                      "CAMetalLayer": "byte", "ANativeWindow": "byte", "AHardwareBuffer": "byte"},
             exported=vulkan_exported(os.path.join(vulkan, "registry", "vk.xml")) if vulkan else set(),
         ),
         "win32": dict(
@@ -166,6 +170,28 @@ typedef struct _SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
             ],
             com=True,
         ),
+        "android": dict(
+            args=["-target", "aarch64-linux-android29", "--sysroot", ndk],
+            source="""
+#include <android/native_activity.h>
+#include <android/native_window.h>
+#include <android/window.h>
+#include <android/input.h>
+#include <android/keycodes.h>
+#include <android/looper.h>
+#include <android/configuration.h>
+#include <android/asset_manager.h>
+#include <android/choreographer.h>
+#include <android/sensor.h>
+#include <android/log.h>
+#include <jni.h>
+""",
+            files=[
+                (r"/android/(native_activity|native_window|window|input|keycodes|looper|configuration|asset_manager|choreographer|sensor|rect)\.h$", "android", "@android()", r"^(?!ANativeActivity_onCreate$)"),
+                (r"/android/log\.h$", "log", "@android()", None),
+                (r"/jni\.h$", "android", "@android()", r"^(?!JNI_On)"), # an app defines those two and the one above
+            ],
+        ),
     }
 
 
@@ -185,7 +211,7 @@ def vulkan_exported(vk_xml):
                 names.update(c.get("name") for c in req.findall("command"))
     wsi = {"VK_KHR_surface", "VK_KHR_swapchain", "VK_KHR_display", "VK_KHR_display_swapchain",
            "VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface", "VK_KHR_win32_surface",
-           "VK_EXT_metal_surface", "VK_KHR_get_surface_capabilities2", "VK_KHR_get_display_properties2"}
+           "VK_EXT_metal_surface", "VK_KHR_android_surface", "VK_KHR_get_surface_capabilities2", "VK_KHR_get_display_properties2"}
     for ext in root.find("extensions").findall("extension"):
         if ext.get("name") in wsi:
             for req in ext.findall("require"):
@@ -549,7 +575,7 @@ class Generator:
 
     def emit_function(self, cursor, targets):
         ci = self.ci
-        if cursor.is_definition() or cursor.spelling.startswith("__"):
+        if cursor.is_definition() or cursor.spelling.startswith("__") and not cursor.spelling.startswith("__android_log_"):
             return
         exported = self.cfg.get("exported")
         if exported is not None and cursor.spelling not in exported:
@@ -897,6 +923,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cindex", required=True)
     parser.add_argument("--vulkan", default="")
+    parser.add_argument("--ndk", default="")
     parser.add_argument("--out", required=True)
     parser.add_argument("--tests", default="")
     parser.add_argument("modules", nargs="+")
@@ -904,7 +931,7 @@ def main():
     sys.path.insert(0, a.cindex)
     from clang import cindex
     cindex.Config.set_library_file(LIBCLANG)
-    configs = module_configs(a.vulkan)
+    configs = module_configs(a.vulkan, a.ndk)
     done = {}
     for name in a.modules:
         g = Generator(cindex, name, configs[name], done)

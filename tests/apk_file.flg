@@ -1,0 +1,40 @@
+# the phone installs only what is signed, and maps the library only from a page of its own
+use apk
+use fs
+use os
+
+func number(data: &bytesview, at: i64, size: i64) -> i64:
+    out := 0
+    for k in 0..size:
+        out += i64(data[at + k]) << (k * 8)
+    return out
+
+func main():
+    folder := "build/tests/apk_file.dir/"
+    _ = make_dir(folder)
+    key := folder + "key.pem"
+    _ = remove_file(key)
+    library := folder + "library.so"
+    _ = write_file(library, "\x7fELF..............\xb7 the code of the program")
+    failed := write_apk(folder + "app.apk", App{id = "org.flag.test", name = "Ñandú", icon = "not a png", permissions = ptr(["android.permission.INTERNET"]), files = ptr([{"data/level.txt", library}])}, ptr([library]), key)
+    if failed != null:
+        print("" + failed)
+        return
+    packed := trust read_file(folder + "app.apk")
+    end := packed.len - 22
+    print(hex(number(packed, end, 4)), " files ", number(packed, end + 10, 2))
+    index := number(packed, end + 16, 4)
+    print(view(packed[index - 16:index]))
+    at := index
+    while at < end:
+        name := number(packed, at + 28, 2)
+        file := number(packed, at + 42, 4)
+        data := file + 30 + number(packed, file + 26, 2) + number(packed, file + 28, 2)
+        print(view(packed[at + 46:at + 46 + name]), " at a page ", data % 16384 == 0, " at a word ", data % 4 == 0)
+        at += 46 + name
+    first := trust read_file(key)
+    print("" + write_apk(folder + "app.apk", App{id = "org.flag.test", name = "again"}, ptr([library]), key), " same key ", first == trust read_file(key))
+    for id in ["ball", "org.3d", "org.flag.my-app"]:
+        print("" + write_apk(folder + "app.apk", App{id = id, name = "none"}, [], key))
+    _ = write_file(library, "text")
+    print("" + write_apk(folder + "app.apk", App{id = "org.flag.test", name = "none"}, ptr([library]), key))

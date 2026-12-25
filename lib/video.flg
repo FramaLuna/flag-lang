@@ -1,0 +1,785 @@
+module video
+use image
+use os
+
+type VideoPicture:
+    width: i32
+    height: i32
+    bytes: &list[u8] # the light of each pixel, then the blue and the red of each 2 by 2, in rows that end at a multiple of 4 (the decoder owns it)
+    bt709: bool # its colors are BT.709, or BT.601 as in older video
+    full: bool # its light goes from 0 to 255, or from 16 to 235
+
+type VideoDecoder:
+    picture: VideoPicture # the last one that next_picture gave
+    time: f64 # that it was sent with
+    live: bool
+    system: *System
+
+type error VideoError:
+    reason: &strview
+
+operator +=(s: *&str, e: VideoError):
+    s.* += e.reason
+
+priv type Planes: # where the system has a picture
+    light: *byte
+    blue: *byte
+    red: *byte
+    stride: i64
+    color_stride: i64
+    step: i64 # from a blue to the next
+
+priv SECOND = 1_000_000.0 # in the units of the times that the systems keep
+priv FULL = "cannot decode; the decoder is full, take its pictures with next_picture"
+priv UNKNOWN = "cannot decode; the colors of the video are not 4:2:0 with 8 bits each"
+
+# a live one gives each picture as soon as it can, and skips the ones that are late
+func h264_decoder(live: bool = false) -> VideoDecoder|VideoError:
+    return open_decoder("h264", live)
+
+func h265_decoder(live: bool = false) -> VideoDecoder|VideoError:
+    return open_decoder("h265", live)
+
+func image_from_picture(p: VideoPicture) -> Image:
+    width := i64(p.width)
+    row := (width + 3) / 4 * 4
+    out := Image{p.width, p.height, heap([])}
+    reserve(out.pixels, width * p.height * 4)
+    red_weight := 1.5748 if p.bt709 else 1.402
+    blue_weight := 1.8556 if p.bt709 else 1.772
+    red_share := 0.2126 if p.bt709 else 0.299
+    blue_share := 0.0722 if p.bt709 else 0.114
+    for y in 0..i64(p.height):
+        for x in 0..width:
+            pair := (p.height + y / 2) * row + x / 2 * 2
+            light := f64(p.bytes[y * row + x])
+            blue := f64(p.bytes[pair]) - 128.0
+            red := f64(p.bytes[pair + 1]) - 128.0
+            if not p.full:
+                light = (light - 16.0) * 255.0 / 219.0
+                blue *= 255.0 / 224.0
+                red *= 255.0 / 224.0
+            r := light + red_weight * red
+            b := light + blue_weight * blue
+            g := (light - red_share * r - blue_share * b) / (1.0 - red_share - blue_share)
+            for c in [r, g, b]:
+                append(out.pixels, u8(clamp(c + 0.5, 0.0, 255.0)))
+            append(out.pixels, 255)
+    return out
+
+priv func keep(d: *VideoDecoder, p: Planes, width: i64, height: i64, time: i64):
+    row := (width + 3) / 4 * 4
+    size := row * (height + (height + 1) / 2)
+    d.time = f64(time) / SECOND
+    d.picture.width = i32(width)
+    d.picture.height = i32(height)
+    clear(d.picture.bytes)
+    reserve(d.picture.bytes, size)
+    d.picture.bytes.len = size
+    into := ptr(d.picture.bytes.*) as *byte
+    for y in 0..height:
+        memcpy(into + y * row, p.light + y * p.stride, width)
+    for y in 0..(height + 1) / 2:
+        pairs := into + (height + y) * row
+        blues := p.blue + y * p.color_stride
+        reds := p.red + y * p.color_stride
+        if p.step == 2 and p.red as u64 == p.blue as u64 + 1:
+            memcpy(pairs, blues, width)
+        else:
+            for k in 0..width / 2:
+                (pairs + 2 * k).* = (blues + k * p.step).*
+                (pairs + 2 * k + 1).* = (reds + k * p.step).*
+
+where @android():
+    priv type System:
+        codec: *byte # AMediaCodec
+        h265: bool
+        started: bool # with the size that the first picture says
+        unknown: bool # its video has colors that keep does not take
+        ending: bool # its last pictures have not come yet
+
+    priv type Layout: # MediaImage2, where each phone says how it keeps its pictures
+        kind: u32
+        count: u32
+        width: u32
+        height: u32
+        bits: u32
+        room: u32
+        planes: array[Plane, 4]
+
+    priv type Plane:
+        offset: u32
+        step: i32
+        stride: i32
+        across: u32 # pixels for each one of its samples
+        down: u32
+
+    priv type Info: # AMediaCodecBufferInfo
+        offset: i32
+        size: i32
+        time: i64
+        flags: u32
+
+    priv END: u32 = 4 # AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
+
+    priv type Bits: # of a parameter set
+        data: &bytesview
+        at: i64
+
+    priv extern "mediandk":
+        func AMediaCodec_createDecoderByType(kind: cstr) -> *byte
+        func AMediaCodec_configure(codec: *byte, format: *byte, window: *byte, crypto: *byte, flags: u32) -> i32
+        func AMediaCodec_start(codec: *byte) -> i32
+        func AMediaCodec_delete(codec: *byte) -> i32
+        func AMediaCodec_dequeueInputBuffer(codec: *byte, limit: i64) -> i64
+        func AMediaCodec_getInputBuffer(codec: *byte, k: i64, size: *i64) -> *byte
+        func AMediaCodec_queueInputBuffer(codec: *byte, k: i64, offset: i64, size: i64, time: i64, flags: u32) -> i32
+        func AMediaCodec_dequeueOutputBuffer(codec: *byte, info: *Info, limit: i64) -> i64
+        func AMediaCodec_getOutputBuffer(codec: *byte, k: i64, size: *i64) -> *byte
+        func AMediaCodec_getBufferFormat(codec: *byte, k: i64) -> *byte
+        func AMediaCodec_releaseOutputBuffer(codec: *byte, k: i64, show: bool) -> i32
+        func AMediaFormat_new() -> *byte
+        func AMediaFormat_delete(format: *byte) -> i32
+        func AMediaFormat_setString(format: *byte, name: cstr, value: cstr)
+        func AMediaFormat_setInt32(format: *byte, name: cstr, value: i32)
+        func AMediaFormat_getInt32(format: *byte, name: cstr, value: *i32) -> bool
+        func AMediaFormat_getBuffer(format: *byte, name: cstr, data: **byte, size: *i64) -> bool
+        func AMediaFormat_getRect(format: *byte, name: cstr, left: *i32, top: *i32, right: *i32, bottom: *i32) -> bool
+
+    priv func open_decoder(name: &strview, live: bool) -> VideoDecoder|VideoError:
+        h265 := name == "h265"
+        codec := AMediaCodec_createDecoderByType(cstr("video/hevc" if h265 else "video/avc"))
+        if codec as u64 == 0:
+            return VideoError{"cannot decode " + name + "; this phone has no decoder of it"}
+        return VideoDecoder{VideoPicture{bytes = heap([])}, 0.0, live, heap(System{codec = codec, h265 = h265})}
+
+    priv func take(b: *Bits, count: i64) -> i64:
+        value := 0
+        for k in 0..count:
+            at := b.at / 8
+            if b.at % 8 == 0 and at >= 2 and at < b.data.len and b.data[at] == 3 and b.data[at - 1] == 0 and b.data[at - 2] == 0:
+                b.at += 8 # a 3 after two zeros is of no number, it keeps them from looking like the start of a part
+                at += 1
+            value *= 2
+            if at < b.data.len:
+                value += i64(b.data[at] >> (7 - b.at % 8) and 1)
+            b.at += 1
+        return value
+
+    # a number that says its own length, the Exp-Golomb code
+    priv func number(b: *Bits) -> i64:
+        zeros := 0
+        while zeros < 32 and take(b, 1) == 0:
+            zeros += 1
+        return (1 << zeros) - 1 + take(b, zeros)
+
+    func send_picture(d: VideoDecoder, data: &bytesview, time: f64) -> VideoError?:
+        return send(d, data, i64(time * SECOND), 0)
+
+    func end_video(d: VideoDecoder):
+        d.system.ending = send(d, "", 0, END) == null
+
+    priv func send(d: VideoDecoder, data: &bytesview, time: i64, flags: u32) -> VideoError?:
+        codec := d.system.codec
+        if d.system.unknown:
+            return VideoError{UNKNOWN}
+        if not d.system.started: # some decoders never correct the size they are given, so it comes from the SPS of the video
+            width := 0
+            height := 0
+            for k in 0..data.len - 3:
+                if not starts_with(view(data[k:]), "\0\0\x01") or (data[k + 3] / 2 % 64 != 33 if d.system.h265 else data[k + 3] % 32 != 7):
+                    continue
+                b := Bits{data = data[k + 4:]}
+                frames := 1 # 0 when each picture may come in two halves
+                if d.system.h265:
+                    _ = take(b, 12)
+                    layers := take(b, 3)
+                    _ = take(b, 49) # its profile and its level
+                    _ = take(b, 48)
+                    told := take(b, 16) if layers > 0 else 0
+                    for layer in 0..layers:
+                        if (told >> (15 - 2 * layer) and 1) == 1:
+                            _ = take(b, 44)
+                            _ = take(b, 44)
+                        if (told >> (14 - 2 * layer) and 1) == 1:
+                            _ = take(b, 8)
+                    _ = number(b)
+                    if number(b) == 3:
+                        _ = take(b, 1)
+                    width = number(b)
+                    height = number(b)
+                else:
+                    profile := take(b, 8)
+                    _ = take(b, 16)
+                    _ = number(b)
+                    if contains(ptr([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]), profile):
+                        colors := number(b)
+                        if colors == 3:
+                            _ = take(b, 1)
+                        _ = number(b)
+                        _ = number(b)
+                        _ = take(b, 1)
+                        if take(b, 1) == 1:
+                            for list in 0..(12 if colors == 3 else 8):
+                                next := 8 * take(b, 1)
+                                for weight in 0..(16 if list < 6 else 64):
+                                    if next != 0:
+                                        change := number(b)
+                                        next = (next + (change + 1) / 2 * (1 if change % 2 == 1 else -1)) and 255
+                    _ = number(b)
+                    order := number(b)
+                    if order == 0:
+                        _ = number(b)
+                    elif order == 1:
+                        _ = take(b, 1)
+                        _ = number(b)
+                        _ = number(b)
+                        for change in 0..min(number(b), 255):
+                            _ = number(b)
+                    _ = number(b)
+                    _ = take(b, 1)
+                    width = 16 * (number(b) + 1)
+                    height = 16 * (number(b) + 1)
+                    frames = take(b, 1)
+                    height *= 2 - frames
+                    _ = take(b, 2 - frames)
+                if take(b, 1) == 1: # what it cuts from each side
+                    width -= 2 * (number(b) + number(b))
+                    height -= 2 * (2 - frames) * (number(b) + number(b))
+                break
+            if width < 1 or width > 65535 or height < 1 or height > 65535:
+                return VideoError{"cannot decode; the video has to start with its parameter sets"}
+            format := AMediaFormat_new()
+            defer _ = AMediaFormat_delete(format)
+            AMediaFormat_setString(format, "mime", cstr("video/hevc" if d.system.h265 else "video/avc"))
+            AMediaFormat_setInt32(format, "width", i32(width))
+            AMediaFormat_setInt32(format, "height", i32(height))
+            AMediaFormat_setInt32(format, "max-input-size", 1 << 22)
+            AMediaFormat_setInt32(format, "color-format", 0x7f42_0888) # COLOR_FormatYUV420Flexible, that every phone has
+            if d.live:
+                AMediaFormat_setInt32(format, "low-latency", 1)
+                AMediaFormat_setInt32(format, "priority", 0)
+            failed := AMediaCodec_configure(codec, format, 0 as *byte, 0 as *byte, 0)
+            if failed == 0:
+                failed = AMediaCodec_start(codec)
+            if failed != 0:
+                return VideoError{"cannot decode " + width + "x" + height + " video; MediaCodec failed with error " + failed}
+            d.system.started = true
+        k := AMediaCodec_dequeueInputBuffer(codec, 1_000_000)
+        if k == -1:
+            return VideoError{FULL}
+        code := k
+        if k >= 0:
+            room: i64
+            into := AMediaCodec_getInputBuffer(codec, k, ptr(room))
+            size := min(data.len, room)
+            memcpy(into, ptr(data.*), size) @trust
+            code = AMediaCodec_queueInputBuffer(codec, k, 0, size, time, flags)
+        if code != 0: # it comes some pictures after the one that made it fail
+            return VideoError{"cannot decode; MediaCodec failed with error " + code + ", as when this phone does not take the size or the colors of the video"}
+        return null
+
+    func next_picture(d: *VideoDecoder) -> bool:
+        s := d.system
+        found := -1
+        info: Info
+        while found < 0 or d.live:
+            now: Info
+            k := AMediaCodec_dequeueOutputBuffer(s.codec, ptr(now), 1_000_000 if s.ending else 0)
+            if k == -2 or k == -3: # AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED and AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
+                continue
+            if k < 0:
+                break
+            s.ending = s.ending and (now.flags and END) == 0
+            old := k if now.size == 0 else found
+            if old >= 0:
+                _ = AMediaCodec_releaseOutputBuffer(s.codec, old, false)
+            if now.size > 0:
+                found = k
+                info = now
+        if found < 0:
+            return false
+        format := AMediaCodec_getBufferFormat(s.codec, found) # the one of the codec may be of another picture
+        defer _ = AMediaFormat_delete(format)
+        standard: i32
+        range: i32
+        at: *byte
+        room: i64
+        layout: Layout
+        crop: array[i32, 4] # its left, top, right and bottom
+        _ = AMediaFormat_getInt32(format, "color-standard", ptr(standard))
+        _ = AMediaFormat_getInt32(format, "color-range", ptr(range))
+        if AMediaFormat_getBuffer(format, "image-data", ptr(at), ptr(room)) and room >= @sizeof(Layout):
+            layout = (at as *Layout).*
+        s.unknown = layout.count != 3 or layout.bits != 8 or layout.planes[1].across != 2 or layout.planes[1].down != 2
+        if s.unknown:
+            _ = AMediaCodec_releaseOutputBuffer(s.codec, found, false)
+            return false
+        if not AMediaFormat_getRect(format, "crop", ptr(crop[0]), ptr(crop[1]), ptr(crop[2]), ptr(crop[3])):
+            crop = [0, 0, i32(layout.width) - 1, i32(layout.height) - 1]
+        d.picture.bt709 = standard == 1 or standard == 0 and crop[3] >= 719
+        d.picture.full = range == 1
+        size: i64
+        start := AMediaCodec_getOutputBuffer(s.codec, found, ptr(size)) + i64(info.offset)
+        left := i64(crop[0])
+        top := i64(crop[1])
+        corners: array[*byte, 3]
+        for k in 0..3:
+            p := layout.planes[k]
+            corners[k] = start + i64(p.offset) + top / p.down * p.stride + left / p.across * p.step
+        keep(d, Planes{corners[0], corners[1], corners[2], i64(layout.planes[0].stride), i64(layout.planes[1].stride), i64(layout.planes[1].step)}, crop[2] - left + 1, crop[3] - top + 1, info.time)
+        _ = AMediaCodec_releaseOutputBuffer(s.codec, found, false)
+        return true
+
+    func free(d: VideoDecoder):
+        _ = AMediaCodec_delete(d.system.codec)
+        free(d.system)
+        free(d.picture.bytes)
+
+where @linux() and not @android():
+    priv type System:
+        library: Library # libavcodec, that brings libavutil
+        context: *byte # AVCodecContext
+        packet: *Packet
+        frame: *Frame
+        unknown: bool # its video has colors that keep does not take
+
+    priv type Packet: # the start of AVPacket, the same in every version
+        buffer: *byte
+        time: i64
+        decode_time: i64
+        data: *byte
+        size: i32
+
+    priv type Frame: # the start of AVFrame
+        planes: array[*byte, 8]
+        strides: array[i32, 8]
+        all_planes: *byte
+        width: i32
+        height: i32
+        samples: i32
+        format: i32
+        kind: array[i32, 4]
+        time: i64
+
+    priv func open_decoder(name: &strview, live: bool) -> VideoDecoder|VideoError:
+        library := load_library("libavcodec.so.62")
+        for version in [61, 60, 59, 58]:
+            if library is LoadError:
+                library = load_library("libavcodec.so." + version)
+        if library is LoadError:
+            return VideoError{"cannot decode " + name + "; install libavcodec, a library of FFmpeg"}
+        (trust find_symbol(library, "av_log_set_level") as extern func(i32))(-8) # AV_LOG_QUIET
+        codec := (trust find_symbol(library, "avcodec_find_decoder_by_name") as extern func(cstr) -> *byte)("h264" if name == "h264" else "hevc")
+        if codec as u64 == 0:
+            return VideoError{"cannot decode " + name + "; the libavcodec of this system has no decoder of it"}
+        d := VideoDecoder{VideoPicture{bytes = heap([])}, 0.0, live, heap(System{library = library})}
+        s := d.system
+        s.context = (trust find_symbol(library, "avcodec_alloc_context3") as extern func(*byte) -> *byte)(codec)
+        s.packet = (trust find_symbol(library, "av_packet_alloc") as extern func() -> *Packet)()
+        s.frame = (trust find_symbol(library, "av_frame_alloc") as extern func() -> *Frame)()
+        if not live:
+            _ = (trust find_symbol(library, "av_opt_set") as extern func(*byte, cstr, cstr, i32) -> i32)(s.context, "threads", "auto", 0)
+        code := (trust find_symbol(library, "avcodec_open2") as extern func(*byte, *byte, *byte) -> i32)(s.context, codec, 0 as *byte)
+        if code < 0:
+            free(d)
+            return VideoError{"cannot decode " + name + "; libavcodec failed with error " + code}
+        return d
+
+    func send_picture(d: VideoDecoder, data: &bytesview, time: f64) -> VideoError?:
+        s := d.system
+        if s.unknown:
+            return VideoError{UNKNOWN}
+        code := (trust find_symbol(s.library, "av_new_packet") as extern func(*Packet, i32) -> i32)(s.packet, i32(data.len))
+        if code == 0:
+            memcpy(s.packet.data, ptr(data.*), data.len)
+            s.packet.time = i64(time * SECOND)
+            code = (trust find_symbol(s.library, "avcodec_send_packet") as extern func(*byte, *Packet) -> i32)(s.context, s.packet)
+            (trust find_symbol(s.library, "av_packet_unref") as extern func(*Packet))(s.packet)
+        if code == -11: # EAGAIN
+            return VideoError{FULL}
+        if code < 0:
+            return VideoError{"cannot decode; libavcodec failed with error " + code}
+        return null
+
+    func end_video(d: VideoDecoder):
+        _ = (trust find_symbol(d.system.library, "avcodec_send_packet") as extern func(*byte, *Packet) -> i32)(d.system.context, 0 as *Packet)
+
+    func next_picture(d: *VideoDecoder) -> bool:
+        s := d.system
+        f := s.frame
+        receive := trust find_symbol(s.library, "avcodec_receive_frame") as extern func(*byte, *Frame) -> i32
+        option := trust find_symbol(s.library, "av_opt_get_int") as extern func(*byte, cstr, i32, *i64) -> i32
+        found := false
+        while (d.live or not found) and receive(s.context, f) == 0:
+            s.unknown = f.format != 0 and f.format != 12 # AV_PIX_FMT_YUV420P and AV_PIX_FMT_YUVJ420P
+            if s.unknown:
+                continue
+            matrix := 0
+            range := 0
+            _ = option(s.context, "colorspace", 0, ptr(matrix))
+            _ = option(s.context, "color_range", 0, ptr(range))
+            d.picture.bt709 = matrix == 1 or matrix == 2 and f.height >= 720 # AVCOL_SPC_BT709 and AVCOL_SPC_UNSPECIFIED
+            d.picture.full = range == 2 # AVCOL_RANGE_JPEG
+            keep(d, Planes{f.planes[0], f.planes[1], f.planes[2], i64(f.strides[0]), i64(f.strides[1]), 1}, i64(f.width), i64(f.height), f.time)
+            found = true
+        return found
+
+    func free(d: VideoDecoder):
+        s := d.system
+        (trust find_symbol(s.library, "avcodec_free_context") as extern func(**byte))(ptr(s.context))
+        (trust find_symbol(s.library, "av_packet_free") as extern func(**Packet))(ptr(s.packet))
+        (trust find_symbol(s.library, "av_frame_free") as extern func(**Frame))(ptr(s.frame))
+        free(s)
+        free(d.picture.bytes)
+
+where @windows():
+    priv type System: # its objects are null until they are made
+        library: Library # mfplat
+        decoder: *byte # IMFTransform
+        sample: *byte # IMFSample, where the decoder leaves each picture
+        buffer: *byte # its IMFMediaBuffer
+        stride: i64
+        rows: i64 # of light before the colors
+        crop: array[u32, 4] # MFVideoArea: its left and top, in 65536ths, and its size
+        unknown: bool # its video has colors that keep does not take
+
+    priv type Guid = array[u32, 4]
+
+    priv type Output: # MFT_OUTPUT_DATA_BUFFER
+        stream: u32
+        sample: *byte
+        status: u32
+        events: *byte
+
+    priv VIDEO_DECODER: Guid = [0xd6c0_2d4b, 0x45b4_6833, 0xa405_1a97, 0x91ab_4bb0] # MFT_CATEGORY_VIDEO_DECODER
+    priv IID_IMFTransform: Guid = [0xbf94_c121, 0x4e6f_5b05, 0x59ba_0080, 0x4d41_6189]
+    priv VIDEO: Guid = [0x7364_6976, 0x10_0000, 0xaa00_0080, 0x719b_3800] # MFMediaType_Video, and its first number changes in the kinds of video
+    priv MAJOR_TYPE: Guid = [0x48eb_a18e, 0x4687_f8c9, 0x740a_11bf, 0x8f6a_f9c9] # MF_MT_MAJOR_TYPE, as the ones that follow
+    priv SUBTYPE: Guid = [0xf7e3_4c9a, 0x4714_42e8, 0x29cb_4bb7, 0xe535_2cd7]
+    priv FRAME_SIZE: Guid = [0x1652_c33d, 0x4012_d6b2, 0x0372_34b8, 0x7da3_4908]
+    priv DEFAULT_STRIDE: Guid = [0x644b_4e48, 0x4516_1e02, 0x1cc0_ebb0, 0xc69a_d4a9]
+    priv MINIMUM_DISPLAY_APERTURE: Guid = [0xd738_8766, 0x48c6_18fe, 0x89ee_77a1, 0xc4c8_6748]
+    priv YUV_MATRIX: Guid = [0x3e23_d450, 0x4d25_2c75, 0x16b9_0ea0, 0x2723_d170]
+    priv VIDEO_NOMINAL_RANGE: Guid = [0xc21b_8ee5, 0x4071_b956, 0x5e32_af8d, 0x11ab_5cdf]
+    priv LOW_LATENCY: Guid = [0x9c27_891a, 0x40e1_ed7a, 0x27b2_e888, 0xee24_a027] # MF_LOW_LATENCY
+    priv NV12 = 0x3231_564e
+    priv NOT_ACCEPTING = 0xc00d_36b5 # MF_E_NOTACCEPTING
+    priv STREAM_CHANGE = 0xc00d_6d61 # MF_E_TRANSFORM_STREAM_CHANGE
+
+    priv extern "ole32":
+        func CoTaskMemFree(at: *byte)
+
+    priv func release(object: *byte):
+        if object as u64 != 0:
+            _ = (method(object, 2) as extern func(*byte) -> u32)(object)
+
+    priv func method(object: *byte, k: i64) -> *byte:
+        return (((object as **byte).* + 8 * k) as **byte).*
+
+    priv func open_decoder(name: &strview, live: bool) -> VideoDecoder|VideoError:
+        library := load_library("mfplat.dll")
+        if library is LoadError:
+            return VideoError{"cannot decode " + name + "; install the Media Feature Pack of Windows"}
+        d := VideoDecoder{VideoPicture{bytes = heap([])}, 0.0, live, heap(System{library = library})}
+        s := d.system
+        kinds: array[Guid, 2] = [VIDEO, VIDEO]
+        kinds[1][0] = 0x3436_3248 if name == "h264" else 0x4356_4548 # H264 and HEVC, as text
+        found := 0 as **byte
+        count: u32
+        _ = (trust find_symbol(library, "MFStartup") as extern func(u32, u32) -> i32)(0x2_0070, 0)
+        _ = (trust find_symbol(library, "MFTEnumEx") as extern func(*Guid, u32, *Guid, *Guid, ***byte, *u32) -> i32)(ptr(VIDEO_DECODER), 0x41, ptr(kinds[0]), 0 as *Guid, ptr(found), ptr(count)) # MFT_ENUM_FLAG_SYNCMFT and MFT_ENUM_FLAG_SORTANDFILTER
+        for k in 0..i64(count):
+            made := ((found as *byte + 8 * k) as **byte).*
+            if s.decoder as u64 == 0:
+                _ = (method(made, 33) as extern func(*byte, *Guid, **byte) -> i32)(made, ptr(IID_IMFTransform), ptr(s.decoder)) # ActivateObject
+            release(made)
+        CoTaskMemFree(found as *byte)
+        if s.decoder as u64 == 0:
+            free(d)
+            return VideoError{"cannot decode " + name + "; this Windows has no decoder of it" + ("" if name == "h264" else ", install HEVC Video Extensions from its store")}
+        attributes := 0 as *byte
+        if live and (method(s.decoder, 8) as extern func(*byte, **byte) -> i32)(s.decoder, ptr(attributes)) >= 0: # GetAttributes
+            _ = (method(attributes, 21) as extern func(*byte, *Guid, u32) -> i32)(attributes, ptr(LOW_LATENCY), 1) # SetUINT32
+        release(attributes)
+        input := 0 as *byte
+        _ = (trust find_symbol(library, "MFCreateMediaType") as extern func(**byte) -> i32)(ptr(input))
+        for k, key in [MAJOR_TYPE, SUBTYPE]:
+            _ = (method(input, 24) as extern func(*byte, *Guid, *Guid) -> i32)(input, ptr(key), ptr(kinds[k])) # SetGUID
+        code := (method(s.decoder, 15) as extern func(*byte, u32, *byte, u32) -> i32)(s.decoder, 0, input, 0) # SetInputType
+        release(input)
+        if code < 0:
+            free(d)
+            return VideoError{"cannot decode " + name + "; Media Foundation failed with error " + hex(code)}
+        choose_output(d)
+        return d
+
+    # the size of the video is known only after its first pictures, and it can change
+    priv func choose_output(d: *VideoDecoder):
+        s := d.system
+        s.unknown = true
+        k: u32 = 0
+        output := 0 as *byte
+        while s.unknown and (method(s.decoder, 14) as extern func(*byte, u32, u32, **byte) -> i32)(s.decoder, 0, k, ptr(output)) >= 0: # GetOutputAvailableType
+            kind: Guid
+            _ = (method(output, 10) as extern func(*byte, *Guid, *Guid) -> i32)(output, ptr(SUBTYPE), ptr(kind)) # GetGUID
+            if kind[0] == NV12:
+                s.unknown = (method(s.decoder, 16) as extern func(*byte, u32, *byte, u32) -> i32)(s.decoder, 0, output, 0) < 0 # SetOutputType
+                size: u64
+                stride: u32
+                matrix: u32
+                range: u32
+                _ = (method(output, 8) as extern func(*byte, *Guid, *u64) -> i32)(output, ptr(FRAME_SIZE), ptr(size)) # GetUINT64
+                number := method(output, 7) as extern func(*byte, *Guid, *u32) -> i32 # GetUINT32
+                _ = number(output, ptr(DEFAULT_STRIDE), ptr(stride))
+                _ = number(output, ptr(YUV_MATRIX), ptr(matrix))
+                _ = number(output, ptr(VIDEO_NOMINAL_RANGE), ptr(range))
+                s.stride = i64(stride)
+                s.rows = i64(size and 0xffff_ffff)
+                if (method(output, 15) as extern func(*byte, *Guid, *array[u32, 4], u32, *u32) -> i32)(output, ptr(MINIMUM_DISPLAY_APERTURE), ptr(s.crop), 16, 0 as *u32) < 0: # GetBlob
+                    s.crop = [0, 0, u32(size >> 32), u32(s.rows)]
+                d.picture.bt709 = matrix == 1 or matrix == 0 and s.crop[3] >= 720 # MFVideoTransferMatrix_BT709
+                d.picture.full = range == 1 # MFNominalRange_0_255
+            release(output)
+            k += 1
+        info: array[u32, 3] # MFT_OUTPUT_STREAM_INFO
+        _ = (method(s.decoder, 7) as extern func(*byte, u32, *array[u32, 3]) -> i32)(s.decoder, 0, ptr(info)) # GetOutputStreamInfo
+        release(s.sample)
+        release(s.buffer)
+        sample_of(s, i64(info[1]), ptr(s.sample), ptr(s.buffer))
+
+    priv func sample_of(s: *System, size: i64, sample: **byte, buffer: **byte):
+        _ = (trust find_symbol(s.library, "MFCreateMemoryBuffer") as extern func(u32, **byte) -> i32)(u32(size), buffer)
+        _ = (trust find_symbol(s.library, "MFCreateSample") as extern func(**byte) -> i32)(sample)
+        _ = (method(sample.*, 42) as extern func(*byte, *byte) -> i32)(sample.*, buffer.*) # AddBuffer
+
+    func send_picture(d: VideoDecoder, data: &bytesview, time: f64) -> VideoError?:
+        s := d.system
+        if s.unknown:
+            return VideoError{UNKNOWN}
+        sample := 0 as *byte
+        buffer := 0 as *byte
+        sample_of(s, data.len, ptr(sample), ptr(buffer))
+        into := 0 as *byte
+        _ = (method(buffer, 3) as extern func(*byte, **byte, *u32, *u32) -> i32)(buffer, ptr(into), 0 as *u32, 0 as *u32) # Lock
+        memcpy(into, ptr(data.*), data.len)
+        _ = (method(buffer, 4) as extern func(*byte) -> i32)(buffer) # Unlock
+        _ = (method(buffer, 6) as extern func(*byte, u32) -> i32)(buffer, u32(data.len)) # SetCurrentLength
+        _ = (method(sample, 36) as extern func(*byte, i64) -> i32)(sample, i64(time * SECOND) * 10) # SetSampleTime
+        code := (method(s.decoder, 24) as extern func(*byte, u32, *byte, u32) -> i32)(s.decoder, 0, sample, 0) # ProcessInput
+        release(buffer)
+        release(sample)
+        if code as u32 == NOT_ACCEPTING:
+            return VideoError{FULL}
+        if code < 0:
+            return VideoError{"cannot decode; Media Foundation failed with error " + hex(code)}
+        return null
+
+    func end_video(d: VideoDecoder):
+        _ = (method(d.system.decoder, 23) as extern func(*byte, u32, u64) -> i32)(d.system.decoder, 1, 0) # ProcessMessage with MFT_MESSAGE_COMMAND_DRAIN
+
+    func next_picture(d: *VideoDecoder) -> bool:
+        s := d.system
+        found := false
+        while d.live or not found:
+            _ = (method(s.buffer, 6) as extern func(*byte, u32) -> i32)(s.buffer, 0) # SetCurrentLength, or it takes no other picture
+            out := Output{sample = s.sample}
+            status: u32
+            code := (method(s.decoder, 25) as extern func(*byte, u32, u32, *Output, *u32) -> i32)(s.decoder, 0, 1, ptr(out), ptr(status)) # ProcessOutput
+            if code as u32 == STREAM_CHANGE:
+                choose_output(d)
+                continue
+            if code < 0:
+                break
+            time := 0
+            start := 0 as *byte
+            _ = (method(s.sample, 35) as extern func(*byte, *i64) -> i32)(s.sample, ptr(time)) # GetSampleTime
+            _ = (method(s.buffer, 3) as extern func(*byte, **byte, *u32, *u32) -> i32)(s.buffer, ptr(start), 0 as *u32, 0 as *u32) # Lock
+            left := i64(s.crop[0] >> 16)
+            top := i64(s.crop[1] >> 16)
+            blue := start + (s.rows + top / 2) * s.stride + left / 2 * 2
+            keep(d, Planes{start + top * s.stride + left, blue, blue + 1, s.stride, s.stride, 2}, i64(s.crop[2]), i64(s.crop[3]), time / 10)
+            _ = (method(s.buffer, 4) as extern func(*byte) -> i32)(s.buffer) # Unlock
+            found = true
+        return found
+
+    func free(d: VideoDecoder):
+        s := d.system
+        for object in [s.sample, s.buffer, s.decoder]:
+            release(object)
+        _ = (trust find_symbol(s.library, "MFShutdown") as extern func() -> i32)()
+        free(s)
+        free(d.picture.bytes)
+
+where @macos():
+    priv type System:
+        h265: bool
+        format: *byte # CMVideoFormatDescription, null until the video says it
+        session: *byte # VTDecompressionSession
+        pictures: &list[Held] = heap([]) # in the order they are shown
+        ready: i64 # of them, with nothing still to come before
+        latest: i64 = -0x8000_0000_0000_0000
+
+    priv type Held:
+        picture: *byte # CVPixelBuffer
+        time: i64
+
+    priv type Callback: # VTDecompressionOutputCallbackRecord
+        run: extern func(*System, i64, i32, u32, *byte)
+        system: *System
+
+    priv extern "VideoToolbox.framework":
+        func VTDecompressionSessionCreate(allocator: *byte, format: *byte, wanted: *byte, attributes: *byte, callback: *Callback, session: **byte) -> i32
+        func VTDecompressionSessionCanAcceptFormatDescription(session: *byte, format: *byte) -> bool
+        func VTDecompressionSessionDecodeFrame(session: *byte, sample: *byte, flags: u32, time: i64, info: *u32) -> i32
+        func VTDecompressionSessionWaitForAsynchronousFrames(session: *byte) -> i32
+        func VTDecompressionSessionInvalidate(session: *byte)
+
+    priv extern "CoreMedia.framework":
+        func CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: *byte, count: i64, sets: **byte, sizes: *i64, size_bytes: i32, format: **byte) -> i32
+        func CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: *byte, count: i64, sets: **byte, sizes: *i64, size_bytes: i32, extensions: *byte, format: **byte) -> i32
+        func CMBlockBufferCreateWithMemoryBlock(allocator: *byte, memory: *byte, size: i64, freer: *byte, source: *byte, offset: i64, length: i64, flags: u32, block: **byte) -> i32
+        func CMSampleBufferCreateReady(allocator: *byte, block: *byte, format: *byte, count: i64, times: i64, time: *byte, sizes: i64, size: *i64, sample: **byte) -> i32
+
+    priv extern "CoreVideo.framework":
+        kCVPixelBufferPixelFormatTypeKey: **byte
+        kCVImageBufferYCbCrMatrixKey: **byte
+        kCVImageBufferYCbCrMatrix_ITU_R_709_2: **byte
+        func CVPixelBufferLockBaseAddress(picture: *byte, flags: u64) -> i32
+        func CVPixelBufferUnlockBaseAddress(picture: *byte, flags: u64) -> i32
+        func CVPixelBufferGetBaseAddressOfPlane(picture: *byte, plane: i64) -> *byte
+        func CVPixelBufferGetBytesPerRowOfPlane(picture: *byte, plane: i64) -> i64
+        func CVPixelBufferGetWidth(picture: *byte) -> i64
+        func CVPixelBufferGetHeight(picture: *byte) -> i64
+        func CVBufferGetAttachment(picture: *byte, key: *byte, mode: *u32) -> *byte
+
+    priv extern "CoreFoundation.framework":
+        kCFAllocatorNull: **byte
+        kCFTypeDictionaryKeyCallBacks: *byte
+        kCFTypeDictionaryValueCallBacks: *byte
+        func CFNumberCreate(allocator: *byte, kind: i64, value: *i32) -> *byte
+        func CFDictionaryCreate(allocator: *byte, keys: **byte, values: **byte, count: i64, key_calls: *byte, value_calls: *byte) -> *byte
+        func CFEqual(a: *byte, b: *byte) -> bool
+        func CFRetain(object: *byte) -> *byte
+        func CFRelease(object: *byte)
+
+    priv func open_decoder(name: &strview, live: bool) -> VideoDecoder|VideoError:
+        return VideoDecoder{VideoPicture{bytes = heap([])}, 0.0, live, heap(System{h265 = name == "h265"})}
+
+    # VideoToolbox gives the pictures in the order they were sent, and one whose time is the latest so far says that no other
+    # comes before the ones it already gave
+    priv export func flag_video_decoded(s: *System, time: i64, status: i32, info: u32, picture: *byte):
+        if status != 0 or picture as u64 == 0:
+            return
+        if time >= s.latest:
+            s.latest = time
+            s.ready = s.pictures.len
+        k := s.pictures.len
+        append(s.pictures, Held{CFRetain(picture), time})
+        while k > s.ready and s.pictures[k - 1].time > time:
+            swap(s.pictures, k, k - 1)
+            k -= 1
+
+    func send_picture(d: VideoDecoder, data: &bytesview, time: f64) -> VideoError?:
+        s := d.system
+        body: &bytes = heap([])
+        defer free(body)
+        sets: array[*byte, 32] # the VPS, the SPS and the PPS, that say the format
+        sizes: array[i64, 32]
+        count := 0
+        start := -1
+        for k in 0..=data.len:
+            if k < data.len and not starts_with(view(data[k:]), "\0\0\x01"):
+                continue
+            if start >= 0:
+                end := k
+                while end > start + 1 and data[end - 1] == 0:
+                    end -= 1
+                kind := data[start] / 2 % 64 if s.h265 else data[start] % 32
+                if (kind >= 32 and kind <= 34 if s.h265 else kind == 7 or kind == 8) and count < 32:
+                    sets[count] = ptr(data[start:].*) as *byte
+                    sizes[count] = end - start
+                    count += 1
+                else:
+                    for shift in [24, 16, 8, 0]:
+                        append(body, byte((end - start) >> shift and 255))
+                    append(body, data[start:end])
+            start = k + 3
+        code: i32
+        if count > 0:
+            format := 0 as *byte
+            if s.h265:
+                code = CMVideoFormatDescriptionCreateFromHEVCParameterSets(0 as *byte, count, ptr(sets[0]), ptr(sizes[0]), 4, 0 as *byte, ptr(format))
+            else:
+                code = CMVideoFormatDescriptionCreateFromH264ParameterSets(0 as *byte, count, ptr(sets[0]), ptr(sizes[0]), 4, ptr(format))
+            if code == 0 and (s.session as u64 == 0 or not VTDecompressionSessionCanAcceptFormatDescription(s.session, format)):
+                stop(s)
+                wanted: i32 = 0x3432_3076 # kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                number := CFNumberCreate(0 as *byte, 3, ptr(wanted)) # kCFNumberSInt32Type
+                attributes := CFDictionaryCreate(0 as *byte, kCVPixelBufferPixelFormatTypeKey, ptr(number), 1, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks)
+                code = VTDecompressionSessionCreate(0 as *byte, format, 0 as *byte, attributes, ptr(Callback{flag_video_decoded, s}), ptr(s.session))
+                CFRelease(attributes)
+                CFRelease(number)
+            release(s.format)
+            s.format = format
+            if code != 0:
+                return VideoError{"cannot decode; VideoToolbox failed with error " + code}
+        if s.session as u64 == 0:
+            return VideoError{"cannot decode; the video has to start with its parameter sets"}
+        block := 0 as *byte
+        sample := 0 as *byte
+        size := body.len
+        code = CMBlockBufferCreateWithMemoryBlock(0 as *byte, ptr(body.*) as *byte, size, kCFAllocatorNull.*, 0 as *byte, 0, size, 0, ptr(block))
+        if code == 0:
+            code = CMSampleBufferCreateReady(0 as *byte, block, s.format, 1, 0, 0 as *byte, 1, ptr(size), ptr(sample))
+        if code == 0:
+            code = VTDecompressionSessionDecodeFrame(s.session, sample, 0, i64(time * SECOND), 0 as *u32)
+            _ = VTDecompressionSessionWaitForAsynchronousFrames(s.session)
+        release(sample)
+        release(block)
+        if code != 0:
+            return VideoError{"cannot decode; VideoToolbox failed with error " + code}
+        return null
+
+    priv func stop(s: *System):
+        if s.session as u64 != 0:
+            VTDecompressionSessionInvalidate(s.session)
+        release(s.session)
+        s.session = 0 as *byte
+
+    priv func release(object: *byte):
+        if object as u64 != 0:
+            CFRelease(object)
+
+    func end_video(d: VideoDecoder):
+        d.system.ready = d.system.pictures.len
+
+    func next_picture(d: *VideoDecoder) -> bool:
+        s := d.system
+        while d.live and s.pictures.len > 1:
+            CFRelease(remove(s.pictures, 0).picture)
+        if d.live:
+            s.ready = s.pictures.len
+        if s.ready == 0:
+            return false
+        s.ready -= 1
+        now := remove(s.pictures, 0)
+        matrix := CVBufferGetAttachment(now.picture, kCVImageBufferYCbCrMatrixKey.*, 0 as *u32)
+        height := CVPixelBufferGetHeight(now.picture)
+        d.picture.bt709 = height >= 720 if matrix as u64 == 0 else CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2.*)
+        _ = CVPixelBufferLockBaseAddress(now.picture, 1) # kCVPixelBufferLock_ReadOnly
+        blue := CVPixelBufferGetBaseAddressOfPlane(now.picture, 1)
+        keep(d, Planes{CVPixelBufferGetBaseAddressOfPlane(now.picture, 0), blue, blue + 1, CVPixelBufferGetBytesPerRowOfPlane(now.picture, 0), CVPixelBufferGetBytesPerRowOfPlane(now.picture, 1), 2}, CVPixelBufferGetWidth(now.picture), height, now.time)
+        _ = CVPixelBufferUnlockBaseAddress(now.picture, 1)
+        CFRelease(now.picture)
+        return true
+
+    func free(d: VideoDecoder):
+        s := d.system
+        stop(s)
+        release(s.format)
+        for p in s.pictures:
+            CFRelease(p.picture)
+        free(s.pictures)
+        free(s)
+        free(d.picture.bytes)
