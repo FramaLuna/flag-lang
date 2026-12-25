@@ -12,14 +12,14 @@ adb shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard"
 for test in "$@"; do
     name=$(basename "$test" .flg)
     "$flagc" "$test" -target $target -shared -o $out/libmain.so && $out/pack $out/libmain.so $out/test.apk && adb install -r $out/test.apk > $out/$name.got || exit 1
-    adb shell "logcat -c; am start -W -n $app/android.app.NativeActivity" > $out/$name.started
+    adb shell "log -t flag 'starts $name'; am start -W -n $app/android.app.NativeActivity" > $out/$name.started
     waited=0
     while [ -n "$(adb shell pidof $app)" ] && [ $waited -lt 60 ]; do
         adb shell input tap 200 300 # the finger that a test may wait for
         sleep 1
         waited=$((waited + 1))
     done
-    adb shell "am force-stop $app; logcat -d -v raw -s flag" | grep -v '^--------- ' > $out/$name.got
+    adb shell "am force-stop $app; logcat -d -b main -v raw -s flag" | awk -v start="starts $name" '$0 == start {said = ""; next} {said = said $0 "\n"} END {printf "%s", said}' > $out/$name.got
     if [ $waited -lt 60 ] && cmp -s $out/$name.got "${test%.flg}.out"; then
         echo "app $name: passed"
     else

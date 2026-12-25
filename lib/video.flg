@@ -93,8 +93,6 @@ priv func keep(d: *VideoDecoder, p: Planes, width: i64, height: i64, time: i64):
 where @android():
     priv type System:
         codec: *byte # AMediaCodec
-        crop: array[i32, 4] # its left, top, right and bottom
-        layout: Layout
         unknown: bool # its video has colors that keep does not take
         ending: bool # its last pictures have not come yet
 
@@ -132,7 +130,7 @@ where @android():
         func AMediaCodec_queueInputBuffer(codec: *byte, k: i64, offset: i64, size: i64, time: i64, flags: u32) -> i32
         func AMediaCodec_dequeueOutputBuffer(codec: *byte, info: *Info, limit: i64) -> i64
         func AMediaCodec_getOutputBuffer(codec: *byte, k: i64, size: *i64) -> *byte
-        func AMediaCodec_getOutputFormat(codec: *byte) -> *byte
+        func AMediaCodec_getBufferFormat(codec: *byte, k: i64) -> *byte
         func AMediaCodec_releaseOutputBuffer(codec: *byte, k: i64, show: bool) -> i32
         func AMediaFormat_new() -> *byte
         func AMediaFormat_delete(format: *byte) -> i32
@@ -196,45 +194,48 @@ where @android():
         while found < 0 or d.live:
             now: Info
             k := AMediaCodec_dequeueOutputBuffer(s.codec, ptr(now), 1_000_000 if s.ending else 0)
-            if k == -2: # AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
-                format := AMediaCodec_getOutputFormat(s.codec)
-                standard: i32
-                range: i32
-                layout: *byte
-                size: i64
-                _ = AMediaFormat_getInt32(format, "color-standard", ptr(standard))
-                _ = AMediaFormat_getInt32(format, "color-range", ptr(range))
-                s.unknown = not AMediaFormat_getBuffer(format, "image-data", ptr(layout), ptr(size)) or size < @sizeof(Layout)
-                if not s.unknown:
-                    s.layout = (layout as *Layout).*
-                    s.unknown = s.layout.count != 3 or s.layout.bits != 8 or s.layout.planes[1].across != 2 or s.layout.planes[1].down != 2
-                if not AMediaFormat_getRect(format, "crop", ptr(s.crop[0]), ptr(s.crop[1]), ptr(s.crop[2]), ptr(s.crop[3])):
-                    s.crop = [0, 0, i32(s.layout.width) - 1, i32(s.layout.height) - 1]
-                d.picture.bt709 = standard == 1 or standard == 0 and s.crop[3] >= 719
-                d.picture.full = range == 1
-                _ = AMediaFormat_delete(format)
-            elif k < 0 and k != -3: # AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
+            if k == -2 or k == -3: # AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED and AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
+                continue
+            if k < 0:
                 break
-            elif k >= 0:
-                s.ending = s.ending and (now.flags and END) == 0
-                if now.size == 0 or s.unknown:
-                    _ = AMediaCodec_releaseOutputBuffer(s.codec, k, false)
-                    continue
-                if found >= 0:
-                    _ = AMediaCodec_releaseOutputBuffer(s.codec, found, false)
+            s.ending = s.ending and (now.flags and END) == 0
+            old := k if now.size == 0 else found
+            if old >= 0:
+                _ = AMediaCodec_releaseOutputBuffer(s.codec, old, false)
+            if now.size > 0:
                 found = k
                 info = now
         if found < 0:
             return false
+        format := AMediaCodec_getBufferFormat(s.codec, found) # the one of the codec may be of another picture
+        defer _ = AMediaFormat_delete(format)
+        standard: i32
+        range: i32
+        at: *byte
+        room: i64
+        layout: Layout
+        crop: array[i32, 4] # its left, top, right and bottom
+        _ = AMediaFormat_getInt32(format, "color-standard", ptr(standard))
+        _ = AMediaFormat_getInt32(format, "color-range", ptr(range))
+        if AMediaFormat_getBuffer(format, "image-data", ptr(at), ptr(room)) and room >= @sizeof(Layout):
+            layout = (at as *Layout).*
+        s.unknown = layout.count != 3 or layout.bits != 8 or layout.planes[1].across != 2 or layout.planes[1].down != 2
+        if s.unknown:
+            _ = AMediaCodec_releaseOutputBuffer(s.codec, found, false)
+            return false
+        if not AMediaFormat_getRect(format, "crop", ptr(crop[0]), ptr(crop[1]), ptr(crop[2]), ptr(crop[3])):
+            crop = [0, 0, i32(layout.width) - 1, i32(layout.height) - 1]
+        d.picture.bt709 = standard == 1 or standard == 0 and crop[3] >= 719
+        d.picture.full = range == 1
         size: i64
         start := AMediaCodec_getOutputBuffer(s.codec, found, ptr(size)) + i64(info.offset)
-        left := i64(s.crop[0])
-        top := i64(s.crop[1])
+        left := i64(crop[0])
+        top := i64(crop[1])
         corners: array[*byte, 3]
         for k in 0..3:
-            p := s.layout.planes[k]
+            p := layout.planes[k]
             corners[k] = start + i64(p.offset) + top / p.down * p.stride + left / p.across * p.step
-        keep(d, Planes{corners[0], corners[1], corners[2], i64(s.layout.planes[0].stride), i64(s.layout.planes[1].stride), i64(s.layout.planes[1].step)}, s.crop[2] - left + 1, s.crop[3] - top + 1, info.time)
+        keep(d, Planes{corners[0], corners[1], corners[2], i64(layout.planes[0].stride), i64(layout.planes[1].stride), i64(layout.planes[1].step)}, crop[2] - left + 1, crop[3] - top + 1, info.time)
         _ = AMediaCodec_releaseOutputBuffer(s.codec, found, false)
         return true
 
