@@ -93,6 +93,8 @@ priv func keep(d: *VideoDecoder, p: Planes, width: i64, height: i64, time: i64):
 where @android():
     priv type System:
         codec: *byte # AMediaCodec
+        h265: bool
+        started: bool # with the size that the first picture says
         unknown: bool # its video has colors that keep does not take
         ending: bool # its last pictures have not come yet
 
@@ -120,6 +122,10 @@ where @android():
 
     priv END: u32 = 4 # AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
 
+    priv type Bits: # of a parameter set
+        data: &bytesview
+        at: i64
+
     priv extern "mediandk":
         func AMediaCodec_createDecoderByType(kind: cstr) -> *byte
         func AMediaCodec_configure(codec: *byte, format: *byte, window: *byte, crypto: *byte, flags: u32) -> i32
@@ -141,27 +147,31 @@ where @android():
         func AMediaFormat_getRect(format: *byte, name: cstr, left: *i32, top: *i32, right: *i32, bottom: *i32) -> bool
 
     priv func open_decoder(name: &strview, live: bool) -> VideoDecoder|VideoError:
-        kind: cstr = "video/avc" if name == "h264" else "video/hevc"
-        codec := AMediaCodec_createDecoderByType(kind)
+        h265 := name == "h265"
+        codec := AMediaCodec_createDecoderByType(cstr("video/hevc" if h265 else "video/avc"))
         if codec as u64 == 0:
             return VideoError{"cannot decode " + name + "; this phone has no decoder of it"}
-        format := AMediaFormat_new()
-        AMediaFormat_setString(format, "mime", kind)
-        AMediaFormat_setInt32(format, "width", 1920) # the video says its own later
-        AMediaFormat_setInt32(format, "height", 1080)
-        AMediaFormat_setInt32(format, "max-input-size", 1 << 22)
-        AMediaFormat_setInt32(format, "color-format", 0x7f42_0888) # COLOR_FormatYUV420Flexible, that every phone has
-        if live:
-            AMediaFormat_setInt32(format, "low-latency", 1)
-            AMediaFormat_setInt32(format, "priority", 0)
-        code := AMediaCodec_configure(codec, format, 0 as *byte, 0 as *byte, 0)
-        _ = AMediaFormat_delete(format)
-        if code == 0:
-            code = AMediaCodec_start(codec)
-        if code != 0:
-            _ = AMediaCodec_delete(codec)
-            return VideoError{"cannot decode " + name + "; MediaCodec failed with error " + code}
-        return VideoDecoder{VideoPicture{bytes = heap([])}, 0.0, live, heap(System{codec = codec})}
+        return VideoDecoder{VideoPicture{bytes = heap([])}, 0.0, live, heap(System{codec = codec, h265 = h265})}
+
+    priv func take(b: *Bits, count: i64) -> i64:
+        value := 0
+        for k in 0..count:
+            at := b.at / 8
+            if b.at % 8 == 0 and at >= 2 and at < b.data.len and b.data[at] == 3 and b.data[at - 1] == 0 and b.data[at - 2] == 0:
+                b.at += 8 # a 3 after two zeros is of no number, it keeps them from looking like the start of a part
+                at += 1
+            value *= 2
+            if at < b.data.len:
+                value += i64(b.data[at] >> (7 - b.at % 8) and 1)
+            b.at += 1
+        return value
+
+    # a number that says its own length, the Exp-Golomb code
+    priv func number(b: *Bits) -> i64:
+        zeros := 0
+        while zeros < 32 and take(b, 1) == 0:
+            zeros += 1
+        return (1 << zeros) - 1 + take(b, zeros)
 
     func send_picture(d: VideoDecoder, data: &bytesview, time: f64) -> VideoError?:
         return send(d, data, i64(time * SECOND), 0)
@@ -173,6 +183,88 @@ where @android():
         codec := d.system.codec
         if d.system.unknown:
             return VideoError{UNKNOWN}
+        if not d.system.started: # some decoders never correct the size they are given, so it comes from the SPS of the video
+            width := 0
+            height := 0
+            for k in 0..data.len - 3:
+                if not starts_with(view(data[k:]), "\0\0\x01") or (data[k + 3] / 2 % 64 != 33 if d.system.h265 else data[k + 3] % 32 != 7):
+                    continue
+                b := Bits{data = data[k + 4:]}
+                frames := 1 # 0 when each picture may come in two halves
+                if d.system.h265:
+                    _ = take(b, 12)
+                    layers := take(b, 3)
+                    _ = take(b, 49) # its profile and its level
+                    _ = take(b, 48)
+                    told := take(b, 16) if layers > 0 else 0
+                    for layer in 0..layers:
+                        if (told >> (15 - 2 * layer) and 1) == 1:
+                            _ = take(b, 44)
+                            _ = take(b, 44)
+                        if (told >> (14 - 2 * layer) and 1) == 1:
+                            _ = take(b, 8)
+                    _ = number(b)
+                    if number(b) == 3:
+                        _ = take(b, 1)
+                    width = number(b)
+                    height = number(b)
+                else:
+                    profile := take(b, 8)
+                    _ = take(b, 16)
+                    _ = number(b)
+                    if contains(ptr([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]), profile):
+                        colors := number(b)
+                        if colors == 3:
+                            _ = take(b, 1)
+                        _ = number(b)
+                        _ = number(b)
+                        _ = take(b, 1)
+                        if take(b, 1) == 1:
+                            for list in 0..(12 if colors == 3 else 8):
+                                next := 8 * take(b, 1)
+                                for weight in 0..(16 if list < 6 else 64):
+                                    if next != 0:
+                                        change := number(b)
+                                        next = (next + (change + 1) / 2 * (1 if change % 2 == 1 else -1)) and 255
+                    _ = number(b)
+                    order := number(b)
+                    if order == 0:
+                        _ = number(b)
+                    elif order == 1:
+                        _ = take(b, 1)
+                        _ = number(b)
+                        _ = number(b)
+                        for change in 0..min(number(b), 255):
+                            _ = number(b)
+                    _ = number(b)
+                    _ = take(b, 1)
+                    width = 16 * (number(b) + 1)
+                    height = 16 * (number(b) + 1)
+                    frames = take(b, 1)
+                    height *= 2 - frames
+                    _ = take(b, 2 - frames)
+                if take(b, 1) == 1: # what it cuts from each side
+                    width -= 2 * (number(b) + number(b))
+                    height -= 2 * (2 - frames) * (number(b) + number(b))
+                break
+            if width < 1 or width > 65535 or height < 1 or height > 65535:
+                return VideoError{"cannot decode; the video has to start with its parameter sets"}
+            format := AMediaFormat_new()
+            defer _ = AMediaFormat_delete(format)
+            AMediaFormat_setString(format, "mime", cstr("video/hevc" if d.system.h265 else "video/avc"))
+            AMediaFormat_setInt32(format, "width", i32(width))
+            AMediaFormat_setInt32(format, "height", i32(height))
+            AMediaFormat_setInt32(format, "max-input-size", 1 << 22)
+            AMediaFormat_setInt32(format, "color-format", 0x7f42_0888) # COLOR_FormatYUV420Flexible, that every phone has
+            if d.live:
+                AMediaFormat_setInt32(format, "low-latency", 1)
+                AMediaFormat_setInt32(format, "priority", 0)
+            failed := AMediaCodec_configure(codec, format, 0 as *byte, 0 as *byte, 0)
+            if failed == 0:
+                failed = AMediaCodec_start(codec)
+            if failed != 0:
+                return VideoError{"cannot decode " + width + "x" + height + " video; MediaCodec failed with error " + failed}
+            d.system.started = true
         k := AMediaCodec_dequeueInputBuffer(codec, 1_000_000)
         if k == -1:
             return VideoError{FULL}
@@ -184,7 +276,7 @@ where @android():
             memcpy(into, ptr(data.*), size) @trust
             code = AMediaCodec_queueInputBuffer(codec, k, 0, size, time, flags)
         if code != 0: # it comes some pictures after the one that made it fail
-            return VideoError{"cannot decode; MediaCodec failed with error " + code + ", as when a video is too large or too small for this phone"}
+            return VideoError{"cannot decode; MediaCodec failed with error " + code + ", as when this phone does not take the size or the colors of the video"}
         return null
 
     func next_picture(d: *VideoDecoder) -> bool:

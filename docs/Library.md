@@ -1094,7 +1094,7 @@ With `live = true` the decoder gives each picture as soon as it can, and `next_p
 | macOS | Nothing |
 | Linux | `libavcodec`, which nearly every desktop has. The processor decodes. |
 
-Each phone has its limits, such as 128x128 to 1920x1088 on a cheap one from 2022. The error for a video outside them comes from `send_picture` some pictures later. Android can also take the decoder away from an app in the background. In both cases every `send_picture` that follows fails: free the decoder, open another one, and go on from a key picture.
+The video chip of each phone has its limits, such as 128x128 to 1920x1088 on a cheap one from 2022. Android decodes a video outside them with the processor, which uses more battery. If the phone cannot decode a video at all, as with 10 bits per color, `send_picture` returns the error, maybe some pictures later. Android can also take the decoder away from an app in the background. In both cases every `send_picture` that follows fails: free the decoder, open another one, and go on from a key picture.
 
 To save battery on a phone:
 
