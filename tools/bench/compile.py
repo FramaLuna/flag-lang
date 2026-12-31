@@ -8,7 +8,7 @@ from statistics import median
 
 compilers = sys.argv[1:]
 if len(compilers) < 2:
-    sys.exit("usage: compile.py base [other ...] new")
+    sys.exit("need at least two compiler binaries to compare; pass a baseline and a new flagc\nusage: compile.py base [other ...] new")
 width = max(10, *(len(Path(c).name) for c in compilers))
 with tempfile.TemporaryDirectory(dir="build") as folder:
     out = Path(folder) / "flagc"

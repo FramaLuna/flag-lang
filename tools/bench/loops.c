@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
     if (argc != 3) return 1;
     void *libs[] = {dlopen(argv[1], RTLD_NOW), dlopen(argv[2], RTLD_NOW)};
     if (!libs[0] || !libs[1]) {
-        fprintf(stderr, "cannot load both Flag libraries\n");
+        fprintf(stderr, "cannot load shared library %s; check that both Flag libraries exist\n", libs[0] ? argv[2] : argv[1]);
         return 1;
     }
     enum {size = 16384, runs = 501, rounds = 21};
@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
         for (int n = 0; n < 512; n++) {
             const uint32_t *p = a + size + 1 - n;
             if (f[0](p, n) != f[2](p, n) || f[1](p, n) != f[2](p, n)) {
-                fprintf(stderr, "%s differs at length %d\n", names[k], n);
+                fprintf(stderr, "%s does not match the C reference at length %d\n", names[k], n);
                 return 1;
             }
         }

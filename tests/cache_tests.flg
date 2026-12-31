@@ -4,7 +4,7 @@ use os
 extern "c" where @linux():
     func umask(mask: u32) -> u32
 
-func run_suite(path: &strview, source: &strview, reuse: &strview, expected: &strview, ok: bool = true, options: &listview[&strview] = [], setting: &strview = "yes"):
+func run_suite(path: &strview, source: &strview, reuse: &strview, expected: &strview, ok: bool = true, options: &listview[&strview] = [], setting: &strview = "yes", also: &strview = ""):
     trust write_file(path, source)
     compiler := env("FLAGC") ifnull "build/flagc"
     command: &list[&strview] = heap(["env", "FLAG_CACHE_STATS=1", "ANSWER=" + setting, compiler, "test", path, "-cache", path + ".results"])
@@ -12,14 +12,14 @@ func run_suite(path: &strview, source: &strview, reuse: &strview, expected: &str
     append(command, options)
     code, said := trust run_with_output(command)
     defer free(said)
-    if (code == 0) != ok or not contains(said, expected):
+    if (code == 0) != ok or not contains(said, expected) or also.len > 0 and not contains(said, also):
         print(said)
-        panic("expected " + expected)
+        panic("unexpected test output; expected '" + expected + "'" + ("" if also.len == 0 else " and '" + also + "'"))
     if reuse == "off":
         assert not contains(said, "flagc cache tests:")
     elif not contains(said, "flagc cache tests: " + reuse + " reused"):
         print(said)
-        panic("expected " + reuse + " reused")
+        panic("unexpected cache reuse count; expected '" + reuse + " reused'")
 
 func main():
     path := file_dir(args()[0]) + "verdict.flg"
@@ -81,7 +81,7 @@ func main():
     run_suite(path, release + "true\n" + simple, "0 of 1", "1 passed")
     run_suite(path, release + "false\n" + simple, "0 of 1", "FAIL test_simple", false)
     duplicate := "func test_simple() where true:\n    assert false\n" + simple
-    run_suite(path, duplicate, "off", "test test_simple is declared more than once", false)
+    run_suite(path, duplicate, "off", "test test_simple is declared more than once for this target; rename one or make their 'where' conditions mutually exclusive", false, also = "previous declaration of test test_simple is here")
     where @linux():
         run_suite(path, simple, "0 of 1", "1 passed")
         mask := umask(127)

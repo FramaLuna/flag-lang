@@ -2,7 +2,7 @@
 compiler=${1:-build/flagc0}
 cache=
 if [ "${2:-}" = -cache ]; then
-    cache=${3:?pass a cache directory after -cache}
+    cache="${3:?missing cache directory; pass a directory after -cache}"
     set -- "$compiler"
 fi
 target=${2:+-target $2}
