@@ -47,7 +47,7 @@ there is no ada
 - Errors as values that can carry data, handled with `is`, `try`, `trust`, `iferror` or a `switch`, and a dropped error doesn't compile
 - Tagged unions, narrowed by `is` and by the cases of a `switch`, and fat pointers built into the syntax
 - Structs compare and hash themselves, so they work as map keys
-- Automatic context management across functions with the `context` keyword: a context for each thread, `inherited` by the threads it starts, or `shared` by all of them, and nothing runs before `main`
+- Per-thread state with `context`, initialized on the main thread before `main`. Use `inherited` to give child threads a copy or `shared` for one instance across all threads.
 - Threads with `parallel f(x)` and `wait(t)`, a `Lock[T]` that wraps what it guards and works at zero, and bounded `Channel`s
 - Generics support
 - Function and operator overloading, with `where` to choose an overload at compile time
@@ -58,6 +58,8 @@ there is no ada
 - And more
 
 ## Documentation
+
+[Read the searchable manuals and run the examples](https://framaluna.github.io/flag-lang/docs/Guide.html) for the latest stable release.
 
 - [Overview](docs/Overview.md): a tour of the language
 - [Library](docs/Library.md): every function of the standard library
@@ -147,11 +149,16 @@ Open `build/site/index.html` in a browser. The generator runs the programs in
 [website/examples](website/examples) and checks their output before inserting
 them into the home page and the [quickstart template](website/Guide.md). The download
 links in a local preview work once the matching archives are public.
+Select a feature on the home page to expand it and copy its URL to share it.
+Run `python3 tests/website.py . google-chrome` to include the browser checks
+that run on pull requests and before deployment.
 
 In the docs, press **/** or **Ctrl K** (**Cmd K** on macOS) to search by topic,
 function name or code. Use the arrow keys and Enter to open a result. The
-index loads on the first search and works offline. Without JavaScript each
-manual opens in full with syntax highlighting.
+index loads on the first search and works offline. Search for a version such
+as `0.10` to open its release notes. **Show all chapters** keeps the whole
+manual visible as you follow links in **On this page**. Without JavaScript
+each manual opens in full with syntax highlighting.
 
 The site publishes the Markdown from `flagc -docs` alongside the HTML.
 The **View Markdown** link opens the current chapter or the whole manual.

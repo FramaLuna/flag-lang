@@ -4,10 +4,13 @@ use os
 extern "c" where @linux():
     func umask(mask: u32) -> u32
 
-func run_suite(path: &strview, source: &strview, reuse: &strview, expected: &strview, ok: bool = true, options: &listview[&strview] = [], setting: &strview = "yes", also: &strview = ""):
+func run_suite(path: &strview, source: &strview, reuse: &strview, expected: &strview, ok: bool = true, options: &listview[&strview] = [], setting: &strview = "yes", also: &strview = "", library_path: &strview = ""):
     trust write_file(path, source)
     compiler := env("FLAGC") ifnull "build/flagc"
-    command: &list[&strview] = heap(["env", "FLAG_CACHE_STATS=1", "ANSWER=" + setting, compiler, "test", path, "-cache", path + ".results"])
+    cc := "gcc" if @windows() else "cc"
+    command: &list[&strview] = heap(["env", "CC=" + cc, "LD_PRELOAD=", "LD_AUDIT=", "LD_LIBRARY_PATH=" + library_path,
+        "LIBRARY_PATH=", "DYLD_INSERT_LIBRARIES=", "DYLD_LIBRARY_PATH=", "FLAG_CACHE_STATS=1", "ANSWER=" + setting,
+        compiler, "test", path, "-cache", path + ".results"])
     defer free(command)
     append(command, options)
     code, said := trust run_with_output(command)
@@ -50,6 +53,8 @@ func main():
         trust write_file(join_path(folder, file), "incomplete")
     run_suite(path, good, "0 of 3", "3 passed, 0 failed")
     run_suite(path, good, "0 of 3", "3 passed, 0 failed", true, ptr(["-cc", "-lm"]))
+    for i in 0..2:
+        run_suite(path, good, "0 of 3", "3 passed, 0 failed", library_path = folder)
     dynamic := "use os\nfunc observe() -> bool:\n    return (env(\"ANSWER\") ifnull \"\") == \"yes\"\nfunc test_dynamic():\n    assert observe()\n"
     run_suite(path, dynamic, "0 of 1", "1 passed")
     run_suite(path, dynamic, "0 of 1", "FAIL test_dynamic", false, [], "no")

@@ -4,8 +4,8 @@ use json
 
 REPO = "https://github.com/FramaLuna/flag-lang"
 SITE = "build/site/"
-KEYWORDS = ["func", "type", "enum", "union", "error", "operator", "where", "extern", "export", "module", "use", "priv", "inline", "context", "shared", "inherited", "if", "elif", "else", "while", "for", "in", "reverse", "switch", "case", "break", "continue", "return", "assert", "defer", "with", "pass", "and", "or", "xor", "not", "is", "as", "try", "trust", "parallel", "iferror", "ifnull"]
-TYPES = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "byte", "bytes", "bytesview", "str", "strview", "cstr", "list", "listview", "listslice", "array", "simd", "map", "never"]
+KEYWORDS = ["func", "type", "enum", "union", "error", "operator", "where", "extern", "export", "module", "use", "priv", "inline", "noinline", "packed", "fatptr", "context", "shared", "inherited", "if", "elif", "else", "while", "for", "in", "reverse", "switch", "case", "break", "continue", "return", "assert", "defer", "with", "pass", "and", "or", "xor", "not", "is", "as", "try", "trust", "parallel", "iferror", "ifnull"]
+TYPES = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "bool8", "bool16", "bool32", "bool64", "byte", "bytes", "bytesslice", "bytesview", "str", "strview", "cstr", "wstr", "list", "listview", "listslice", "array", "simd", "map", "fixmap", "atomic", "never"]
 
 func contents(path: &strview) -> &strview:
     data := trust read_file(path)
@@ -127,9 +127,6 @@ func main():
             block = replace(block, "@checked@", " checked" if i == 0 else "")
             block = replace(block, "@output@", escape(result))
             samples += replace(block, "@code@", highlight(code))
-    home := replace(contents("website/index.html"), "@repo@", REPO)
-    home = replace(home, "@version@", version)
-    trust write_file(SITE + "index.html", replace(home, "@samples@", samples))
     trust write_file(SITE + "docs/Guide.md", guide)
 
     readme := contents(source + "/README.md")
@@ -160,7 +157,12 @@ func main():
             trust write_file(SITE + "docs/" + file, contents(docs + "/" + file))
             if not contains(pages, file[:-3]):
                 append(pages, file[:-3])
-                extra += "- [" + file[:-3] + "](docs/" + file + ")\n"
+                title := "Backend optimizations and `-cache`" if file == "Backend.md" else file[:-3]
+                extra += "- [" + title + "](docs/" + file + ")\n"
+    home := replace(contents("website/index.html"), "@repo@", REPO)
+    home = replace(home, "@version@", version)
+    home = replace(home, "@cache@", " with <code>-cache dir</code> to reuse eligible results" if contains(pages, "Backend") else "")
+    trust write_file(SITE + "index.html", replace(home, "@samples@", samples))
     append(pages, "Changelog")
     changes := replace(contents(source + "/CHANGELOG.md"), "](docs/", "](")
     trust write_file(SITE + "docs/Changelog.md", changes)
@@ -176,8 +178,7 @@ func main():
     nav: &str = heap("")
     defer free(nav)
     for name in pages[2:]:
-        label := "Language" if name == "Overview" else name
-        nav += "<a href=\"" + name + ".html\">" + label + "</a>\n"
+        nav += "<a href=\"" + name + ".html\">" + name + "</a>\n"
     template = replace(template, "@nav@", nav)
     examples: &str = heap("")
     defer free(examples)
@@ -226,13 +227,18 @@ func main():
                 text: &str = heap("")
                 defer free(text)
                 for line in lines[2:]:
-                    if name == "Library" and starts_with(line, "<li><code>") and contains(line, "</code>"):
-                        stop := trust find(line, "</code>")
-                        signature := plain(line[10:stop])
-                        size := 0
-                        while size < signature.len and word(signature[size]):
-                            size += 1
-                        if size > 0 and size < signature.len and signature[size] == '(':
+                    cell := chapter == "math" and id == "functions" and starts_with(line, "<td><code>")
+                    if name == "Library" and (cell or starts_with(line, "<li><code>")):
+                        rest := line[4:]
+                        first := true
+                        while starts_with(rest, "<code>"):
+                            stop := trust find(rest, "</code>")
+                            signature := plain(rest[6:stop])
+                            size := 0
+                            while size < signature.len and word(signature[size]):
+                                size += 1
+                            if size == 0 or not cell and (size == signature.len or signature[size] != '('):
+                                break
                             symbol := signature[:size]
                             count := (counts[symbol] ifnull 0) + 1
                             counts[symbol] = count
@@ -240,11 +246,22 @@ func main():
                             if count > 1:
                                 link += "-" + count
                             index += entry(name, link, symbol, chapter, plain(line))
-                            html += "<li class=\"api\" id=\"" + link + "\">"
-                            if starts_with(line[stop:], "</code>: "):
-                                html += "<code class=\"signature\">" + highlight(signature) + "</code>" + line[stop + 9:] + "\n"
-                            else:
-                                html += "<code>" + highlight(signature) + line[stop:] + "\n"
+                            if first:
+                                html += "<td>" if cell else "<li class=\"api\">"
+                            html += "<code id=\"" + link + "\""
+                            rest = rest[stop + 7:]
+                            if first and starts_with(rest, ": "):
+                                html += " class=\"signature\""
+                                rest = rest[2:]
+                            html += ">" + highlight(signature) + "</code>"
+                            first = false
+                            next := find(rest, "<code>") ifnull break
+                            if not contains(ptr([", ", " and ", ", and "]), rest[:next]):
+                                break
+                            html += rest[:next]
+                            rest = rest[next:]
+                        if not first:
+                            html += rest + "\n"
                             continue
                     html += line + "\n"
                     text += line + " "

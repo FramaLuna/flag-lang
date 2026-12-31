@@ -184,7 +184,7 @@ LIMIT: u8 = 10
 names: array[&strview, 3] = ["one", "two", "three"]
 ```
 
-Constants cannot change; mutable global state belongs in a [context](#contexts). Nothing executes before `main`, so everything declared outside functions is resolved at compile time.
+The compiler evaluates constants at compile time. Keep mutable global state in a [context](#contexts).
 
 ## Operators
 
@@ -1351,7 +1351,7 @@ The scratch memory used by temporaries is also an arena (marked by `with scratch
 
 ## Contexts
 
-A `context` is per-thread global state accessible from every function. Its fields start at zero or at their default value, and each thread gets its own copy. Because no code runs to initialize fields, fat-pointer fields must specify a default:
+A `context` holds state that every function on a thread can access. Each thread initializes its own fields when it starts. On the main thread this happens before `main`. Fields start at zero unless you give them a default. Fat-pointer fields require a default.
 
 ```flag
 context app:

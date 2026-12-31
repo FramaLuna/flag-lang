@@ -103,14 +103,21 @@ const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
         if (!entry.isIntersecting) continue
         for (const a of outline.querySelectorAll('a')) {
-            a.classList.toggle('here', a.hash === '#' + entry.target.parentElement.id)
+            a.classList.toggle('here', a.hash.replace(/^#all\//, '#') === '#' + entry.target.parentElement.id)
         }
     }
 }, {rootMargin: '-80px 0px -60% 0px'})
 
 function navigate() {
-    const target = document.getElementById(location.hash.slice(1))
-    const full = location.hash === '#all'
+    const full = location.hash === '#all' || location.hash.startsWith('#all/')
+    const target = document.getElementById(location.hash.slice(full ? 5 : 1))
+    const prefix = full ? '#all/' : '#'
+    if (main.dataset.full !== String(full)) {
+        for (const a of main.querySelectorAll('a[href^="#"]:not(.top)')) {
+            a.href = prefix + a.hash.replace(/^#(all\/)?/, '')
+        }
+        main.dataset.full = full
+    }
     let part = chapters.find(chapter => chapter.contains(target))
     if (!part && (guide || page === 'Changelog')) part = chapters[0]
     directory.hidden = full || !!part
@@ -143,13 +150,14 @@ function navigate() {
         caption.textContent = 'On this page'
         outline.append(caption)
         for (const section of headings) {
-            outline.append(link('#' + section.id, label(section)))
+            outline.append(link(prefix + section.id, label(section)))
             observer.observe(section.firstElementChild)
         }
     }
     all.hidden = !chapters.length
-    all.textContent = full ? 'Read by chapter' : 'Show all chapters'
-    all.onclick = () => { location.hash = full ? '' : 'all' }
+    const unit = page === 'Changelog' ? 'version' : guide ? 'guide' : 'chapter'
+    all.textContent = full ? 'Read by ' + unit : 'Show all ' + unit + 's'
+    all.onclick = () => { location.hash = full ? part?.id || '' : 'all' }
 
     pager.replaceChildren()
     if (!full && chapters.length) {
@@ -162,7 +170,7 @@ function navigate() {
             pager.append(a)
         }
     }
-    if (target && main.contains(target) && target !== part && !target.hidden) target.scrollIntoView()
+    if (target && main.contains(target) && (full || target !== part) && !target.hidden) target.scrollIntoView()
     else window.scrollTo(0, 0)
 }
 
@@ -215,23 +223,25 @@ function select(at) {
 
 function find() {
     if (!window.flagIndex) return
-    const query = input.value.trim().toLowerCase().replace(/\(\)$/, '').replace(/^(\w+)\.(\w+)/, '$1 $2')
+    const query = input.value.trim().toLowerCase().replace(/\(\)$/, '')
+        .replace(/^v(?=\d+\.)/, '').replace(/^([a-z_]\w*)\.(\w+)/, '$1 $2')
     const terms = query.split(/\s+/)
     const matches = []
     for (const [file, id, heading, group, text] of window.flagIndex) {
         const name = heading.toLowerCase()
         const title = (file + ' ' + group + ' ' + heading).toLowerCase()
         const body = text.toLowerCase()
-        if (!query && !['quickstart', 'manage-memory', 'fn-read_file', 'simd', 'the-memory-checker'].includes(id)) continue
+        if (!query && !['Guide#quickstart', 'Guide#manage-memory', 'Library#fn-read_file',
+            'Overview#simd', 'Reference#the-memory-checker'].includes(file + '#' + id)) continue
         if (!terms.every(t => title.includes(t) || body.includes(t))) continue
         let score = name === query ? 100 : name.startsWith(query) ? 70 : name.includes(query) ? 55 : 0
         if (query && terms.every(t => title.includes(t))) score += 30
         if (body.includes(query)) score += 8
-        if (file === 'Changelog') score -= 120
+        if (file === 'Changelog' && name !== query && !name.startsWith(query + '.')) score -= 120
         if (query === '-memory' && id === 'the-memory-checker') score += 150
         if (query === ':=' && id === 'variables-and-assignments') score += 150
         if (file === 'Guide') score += 3
-        if (id.startsWith('fn-') && name === query) score += 8
+        if (id.startsWith('fn-') && name === query) score += body.startsWith(query) ? 10 : 8
         matches.push({file, id, heading, group, text, score})
     }
     matches.sort((a, b) => b.score - a.score)

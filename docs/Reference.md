@@ -1329,7 +1329,7 @@ Every function preserves frame pointers, and a function table maps return addres
 
 ## Constants and contexts
 
-Top-level file scope allows only declarations (`func`, `type`, constants, `context`, `extern`, and top-level `where` blocks). There are no global mutable variables, and no code executes before `main`.
+Top-level file scope allows only declarations (`func`, `type`, constants, `context`, `extern`, and top-level `where` blocks). Mutable global state belongs in a context. The main thread runs its context initializers before entering `main`.
 
 ### Constants
 
@@ -1393,7 +1393,7 @@ error: typed top-level constants must be compile-time constants (literals and co
 
 A `context` is structured global state accessible from any function that sees its module. It is also a type: you can print it, take `ptr(app.depth)`, and define nested struct types (`app.inner`). Local variables and parameters cannot shadow a visible context (`cannot declare variable app because it shadows an existing context`).
 
-Fields start at zero or at their default values (see [Structs](#structs)). Because no user code runs before thread start, any fat-pointer field, or a field whose type holds one, requires a default (`context field app.bag has no default value, and its type cannot be zero-initialized`), and so does an owner held by a field of a type parameter, like `Lock[&list[i64]]`:
+Fields start at zero or at their default values (see [Structs](#structs)). A fat-pointer field, or a field whose type holds one, requires a default (`context field app.bag has no default value, and its type cannot be zero-initialized`), and so does an owner held by a field of a type parameter, like `Lock[&list[i64]]`:
 - `context field app.names has no default value, and &list[&strview] cannot be zero-initialized; add a default: names: &list[&strview] = heap([])`
 - `context field app.runs.value starts without allocated memory; initialize it in the context field default: runs: Lock[&list[i64]] = {value = heap([])}`
 
@@ -1416,7 +1416,7 @@ shared context stats:    # single instance shared across all threads
 |---|---|---|---|
 | `context` | Per thread | Fresh defaults/union tags at thread start (and before `main`) | Zero binary size except Windows TLS; C pre-`main` constructors see zeros; `ptr(...)` valid while thread runs. Used by `core` for scratch memory. |
 | `inherited context` | Per thread | Bitwise copy from parent thread when `parallel` runs (after evaluating call arguments) | Shallow copy (an owned `&list` becomes shared between threads). `main` and C-spawned threads calling `export func` start fresh. Copied on every `parallel`, so keep small. |
-| `shared context` | Whole process | Static data written at compile time (nothing runs before `main`) | Address valid for whole program; visible as a global in debuggers. Unsynchronized: guard shared mutable state with `Lock[T]` or `atomic[T]` (e.g., `math`'s RNG). Writes in `main` before its first `parallel` are visible to spawned threads. |
+| `shared context` | Whole process | Static data written at compile time | Address valid for the whole program and visible as a global in debuggers. Guard shared mutable state with `Lock[T]` or `atomic[T]` (e.g., `math`'s RNG). Writes in `main` before its first `parallel` are visible to spawned threads. |
 
 - **Linux**: ELF TLS (initial-exec in `-shared` libraries; see [Runtime and ABI details](#runtime-and-abi-details)).
 - **Android**: ELF TLS, which the system has since Android 10. A `-shared` library asks for each address with a call: a TLS descriptor on `arm64`, and `__tls_get_addr` on `x86_64`.

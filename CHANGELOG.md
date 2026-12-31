@@ -10,6 +10,7 @@ Faster integer loops and native code, plus an optional `-cache` for checks, nati
 - **Native build cache.** With `-cache dir`, native builds can reuse per-function assembly after inlining and lowering, while still emitting global data and linking. Use a private directory and `FLAG_CACHE_STATS=1` for reuse counts.
 - **Incremental tests.** `flagc test src -cache .flag-cache` reuses a previous pass only when the test and all helpers it calls, directly or indirectly, are unchanged and Flag can establish that the result depends only on those inputs. Failing tests and tests with external effects run fresh, and omitting `-cache` runs everything fresh. `./test.sh build/flagc -cache build/test-cache` can reuse matching error diagnostics.
 - **Offline docs.** `flagc -docs` includes [Backend optimizations](docs/Backend.md), covering these optimizations and the limits of `-cache` (`-debug`, `-memory`, `-at`, `@embed`, and WebAssembly).
+- **Documentation site.** [Flag](https://framaluna.github.io/flag-lang/) publishes searchable manuals, direct chapter links, per-chapter Markdown, and runnable examples checked with the release compiler.
 
 ### Performance
 

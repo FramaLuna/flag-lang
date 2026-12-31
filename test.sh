@@ -1,5 +1,5 @@
 #!/bin/sh
-compiler=${1:-build/flagc0}
+compiler=${1:-build/flagc}
 cache=
 if [ "${2:-}" = -cache ]; then
     cache="${3:?missing cache directory; pass a directory after -cache}"

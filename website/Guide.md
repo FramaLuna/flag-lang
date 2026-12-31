@@ -91,4 +91,4 @@ Use `parallel` to start a function on another thread. Keep its handle and call `
 
 Do independent work between `parallel` and `wait` to let the two threads overlap. This example waits immediately so you can see how the result comes back.
 
-See [sharing data](Overview.md#threads) and [thread primitives](Library.md#threads).
+See [sharing data](Overview.md#synchronization) and [thread primitives](Library.md#threads).

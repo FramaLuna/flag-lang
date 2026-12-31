@@ -2,10 +2,12 @@
 
 import json
 import re
+import subprocess
 import sys
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
 
@@ -45,6 +47,7 @@ for file in (source / "docs").glob("*.md"):
         assert chapter.read_text(encoding="utf-8") == expected, chapter
         chapters.add(chapter)
 agents = (site / "llms.txt").read_text(encoding="utf-8")
+assert ("Backend optimizations and `-cache`" in agents) == (source / "docs/Backend.md").is_file()
 assert {site / link for link in re.findall(r"\]\(([^)]+)\)", agents)} == docs | chapters
 assert set((site / "docs").glob("*.md")) == docs | chapters
 expected = {site / "index.html"} | {path.with_suffix(".html") for path in docs}
@@ -67,6 +70,11 @@ for name, anchor, title, group, text in entries:
     assert anchor != "contents", f"{name} indexes its hidden contents list"
 assert any(row[:3] == ["Library", "fn-read_file", "read_file"] for row in entries)
 assert any(row[:2] == ["Reference", "defer"] for row in entries)
+symbols = {(group, title) for name, anchor, title, group, text in entries if anchor.startswith("fn-")}
+for symbol in "sqrt sin cos tan asin acos atan exp log log2 log10 floor ceil round trunc atan2 pow hypot fmod".split():
+    assert ("math", symbol) in symbols, symbol
+for symbol in "all ends_with upper trim_start trim_end".split():
+    assert ("core", symbol) in symbols, symbol
 
 for path, page in pages.items():
     for href in page.links:
@@ -79,3 +87,16 @@ for path, page in pages.items():
             assert unquote(link.fragment) in pages[target].ids, f"{path.name} links to {href}"
 
 print(f"{len(pages)} pages, {len(chapters)} chapters, {len(entries)} search results, all local links and anchors resolve")
+
+if len(sys.argv) > 2:
+    script = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
+    with TemporaryDirectory(dir=site) as folder:
+        for page, width in [("index.html", 390), ("docs/Overview.html", 1280)]:
+            test = Path(folder) / Path(page).name
+            html = (site / page).read_text(encoding="utf-8").replace('="assets/', '="../assets/')
+            test.write_text(html.replace("</body>", f"<script>{script}</script></body>"), encoding="utf-8")
+            result = subprocess.run([sys.argv[2], "--headless", "--dump-dom", "--virtual-time-budget=5000",
+                                     f"--window-size={width},900", f"--user-data-dir={folder}/profile", test.as_uri()],
+                                    capture_output=True, text=True, timeout=60)
+            assert 'data-test="passed"' in result.stdout, result.stdout[-600:] + result.stderr[-600:]
+        print("Feature links, search and chapter navigation passed")
