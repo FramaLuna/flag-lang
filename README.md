@@ -62,6 +62,7 @@ there is no ada
 - [Overview](docs/Overview.md): a tour of the language
 - [Reference](docs/Reference.md): the exact rules, the limits, and how the compiler works
 - [Library](docs/Library.md): every function of the standard library
+- [Backend optimizations](docs/Backend.md) covers SIMD, bounds checks and the optional build cache.
 - [Examples](examples): small programs showing language features
 
 The compiler carries the documentation of its version. `flagc -docs` prints the folder that holds it, so it works offline and always matches what you installed:
@@ -76,17 +77,17 @@ Download the archive for your system from [releases](https://github.com/FramaLun
 
 | Platform | Archive |
 | --- | --- |
-| Linux (`x86_64`) | `flag-0.9.0-linux-x86_64.tar.gz` |
-| Linux (`arm64`) | `flag-0.9.0-linux-arm64.tar.gz` |
-| macOS (`arm64`) | `flag-0.9.0-macos-arm64.tar.gz` |
-| macOS (`x86_64`) | `flag-0.9.0-macos-x86_64.tar.gz` |
-| Windows (`x86_64`) | `flag-0.9.0-windows-x86_64.tar.gz` |
+| Linux (`x86_64`) | `flag-0.10.0-linux-x86_64.tar.gz` |
+| Linux (`arm64`) | `flag-0.10.0-linux-arm64.tar.gz` |
+| macOS (`arm64`) | `flag-0.10.0-macos-arm64.tar.gz` |
+| macOS (`x86_64`) | `flag-0.10.0-macos-x86_64.tar.gz` |
+| Windows (`x86_64`) | `flag-0.10.0-windows-x86_64.tar.gz` |
 
 Unpack it and add its `bin` folder to your `PATH`:
 
 ```sh
-tar -xzf flag-0.9.0-linux-x86_64.tar.gz
-export PATH="$PWD/flag-0.9.0-linux-x86_64/bin:$PATH"
+tar -xzf flag-0.10.0-linux-x86_64.tar.gz
+export PATH="$PWD/flag-0.10.0-linux-x86_64/bin:$PATH"
 flagc -version
 ```
 
@@ -94,7 +95,7 @@ flagc -version
 
 - **macOS:** if the system says it cannot check the developer, run:
   ```sh
-  xattr -d com.apple.quarantine flag-0.9.0-macos-arm64/bin/flagc
+  xattr -d com.apple.quarantine flag-0.10.0-macos-arm64/bin/flagc
   ```
 - **Windows:** unpack the archive the same way from the MSYS2 shell, or with `tar -xzf` in PowerShell.
 
@@ -121,6 +122,14 @@ cd flag-lang
 ```
 
 The compiler ends up in `build/flagc` (`build/flagc.exe` on Windows).
+
+For repeated checks, run `build/flagc src -check -cache build/flag-cache`.
+For a project with tests, `flagc test src -cache .flag-cache` can reuse
+[deterministic passes](docs/Backend.md#incremental-tests). For the compiler's
+own suite, `./test.sh build/flagc -cache build/test-cache` can reuse diagnostics.
+The [cache guide](docs/Backend.md#incremental-compilation) explains which
+edits can reuse work. The [benchmarks](tools/bench/README.md) measure
+compile time and compare generated code with C.
 
 On Windows, run it from the MSYS2 UCRT64 shell with `CC=gcc`. `build.sh` uses `cmp` to check that the compiler built by itself emits the same code twice.
 

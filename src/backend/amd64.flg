@@ -677,6 +677,8 @@ type Matched: # how an address is made, for the matcher
 
 context amd64:
     matched: &list[Matched] = heap([])
+    flags: &list[bool] = heap([])
+    keep_flags: bool
     frame: i64
     saved: i64 # the bytes of the registers kept between rbp and the locals
     pushed: i64
@@ -974,7 +976,26 @@ func amd64_select_instr(i: Instr):
     case Odebugslot:
         i.arg[0] = ref(RefSlot, slot_of(i.arg[0]))
         emit(i)
-    case Odebugline, Odebugmark, Oframe, Ocall, Ostackalloc, Ocopy, Oadd, Osub, Oneg, Omul, Oand, Oor, Oxor, Oamd64test, Of32toi, Of64toi, Oi32tof, Oi64tof, Oextf32, Otruncf64, Ocast:
+    case Oadd:
+        if k == Int64 and not amd64.keep_flags:
+            a: Addressing
+            if match_address(ptr(a), i.to) and a.offset.type != Addressed and (a.base != EMPTY or a.index != EMPTY):
+                in_range := a.offset.bits >= -1073741824 and a.offset.bits <= 1073741823 if ref_kind(a.base) == RefSlot else a.offset.bits == a.offset.bits << 32 >> 32
+                folds := ref_kind(a.base) == RefSlot or a.scale > 1 or a.base != EMPTY and a.index != EMPTY and a.offset.type == Numeric and a.offset.bits != 0
+                for x in 0..2:
+                    r := i.arg[x]
+                    if ref_kind(r) == RefTemp and r != a.base and r != a.index and slot_of(r) == -1 and fn.temps[r].used != 1:
+                        folds = false
+                if in_range and folds:
+                    add_uses(i.arg[0], -1)
+                    add_uses(i.arg[1], -1)
+                    append(fn.addresses, a)
+                    add_uses(a.base, 1)
+                    add_uses(a.index, 1)
+                    emit(Oaddr, Int64, i.to, ref(RefAddress, fn.addresses.len - 1), EMPTY)
+                    return
+        emit_fixed(i)
+    case Odebugline, Odebugmark, Oframe, Ocall, Ostackalloc, Ocopy, Osub, Oneg, Omul, Oand, Oor, Oxor, Oamd64test, Of32toi, Of64toi, Oi32tof, Oi64tof, Oextf32, Otruncf64, Ocast:
         emit_fixed(i)
     case Oalloc4, Oalloc8, Oalloc16:
         stack_alloc(i.to, i.arg[0])
@@ -1129,7 +1150,8 @@ func fold_offsets(c: *Immediate, r: Ref, s: i64) -> Ref:
             break
         v: array[Ref, 4]
         run_matcher(OffsetBase, r, ptr(v))
-        _ = add_constant(c, fn.constants[ref_value(v[0])], s)
+        if not add_constant(c, fn.constants[ref_value(v[0])], s):
+            break
         r = v[1]
     return r
 
@@ -1214,6 +1236,7 @@ func amd64_select():
             elif i.op == Oadd:
                 x = ADD_STATES[(hi + hi * hi) / 2 + lo]
             num[i.to] = Matched{x, nl, nr, i.arg[0], scale}
+        flag_at := -1
         j := fn.blocks[b].exit.type
         if j == Jbranch:
             r := fn.blocks[b].exit.arg
@@ -1251,13 +1274,16 @@ func amd64_select():
                 # flags are not tracked in liveness, the result of the flag-setting instruction has to be marked as live
                 if nuse == 1:
                     emit(Ocopy, Int32, EMPTY, r, EMPTY)
+                flag_at = fi
                 fn.blocks[b].exit.type = i32(Jflag + Nei)
         k := fn.blocks[b].ins.len
         while k > 0:
             k -= 1
             if fn.blocks[b].ins[k].op != Oselect:
                 first := fn.out.len
+                amd64.keep_flags = k == flag_at
                 amd64_select_instr(fn.blocks[b].ins[k])
+                amd64.keep_flags = false
                 for i in fn.out[first:]:
                     assert slot_of(i.arg[0]) == -1 and slot_of(i.arg[1]) == -1, "an instruction of " + fn.name + " reads a slot as a temporary"
                 continue
@@ -1298,6 +1324,8 @@ func amd64_select():
                 # the eq and ne of floats are selected as an and or an or, so their result is checked with ne
                 if fi >= 0 and is_compare(fn.blocks[b].ins[fi].op, ptr(cls), ptr(c)):
                     c = Nei
+                else:
+                    flag_at = fi
                 if nuse == 1:
                     gencpy = true
             for x in reverse k + 1..last + 1:
@@ -1597,26 +1625,103 @@ VECTOR_NAMES: array[&strview, 56] = [
 func emit_table(i: Instr):
     emit_format(format(AMD64_FORMS[:], i), ptr(i))
 
+func is_zero(r: Ref, cls: i64) -> bool:
+    v := 0
+    return bits_of(r, ptr(v)) and (v == 0 if cls == Int64 else (v << 32 >> 32) == 0)
+
+func emit_lea_offset(dst: Ref, base: Ref, disp: i64, cls: i64):
+    if disp == 0:
+        emit_copy(dst, base, cls)
+        return
+    sz := Width64 if wide(cls) != 0 else Width32
+    out("\tlea" + ("q " if wide(cls) != 0 else "l "))
+    asm.text += disp
+    out("(%" + reg_name(i64(base), Width64) + "), %" + reg_name(i64(dst), sz) + "\n")
+
 func emit_instr(i: Instr):
     m := ptr(asm.machine)
     switch i.op:
     case Onop:
         pass # inserted by some passes
+    case Oadd:
+        if not amd64.keep_flags and bank(i.cls) == 0 and is_register(i.to) and i.to != i.arg[0] and i.to != i.arg[1]:
+            v := 0
+            if is_register(i.arg[0]) and is_register(i.arg[1]):
+                if i.arg[1] == RSP:
+                    r := i.arg[0]
+                    i.arg[0] = i.arg[1]
+                    i.arg[1] = r
+                if i.arg[1] != RSP:
+                    emit_format("lea%k (%L0, %L1), %=", ptr(i))
+                    return
+            elif is_register(i.arg[0]) and bits_of(i.arg[1], ptr(v)) and (i.cls == Int32 or v == v << 32 >> 32):
+                emit_lea_offset(i.to, i.arg[0], v << 32 >> 32, i64(i.cls))
+                return
+            elif is_register(i.arg[1]) and bits_of(i.arg[0], ptr(v)) and (i.cls == Int32 or v == v << 32 >> 32):
+                emit_lea_offset(i.to, i.arg[1], v << 32 >> 32, i64(i.cls))
+                return
+        emit_table(i)
+    case Oshl:
+        v := 0
+        if not amd64.keep_flags and is_register(i.to) and is_register(i.arg[0]) and i.to != i.arg[0] and i.arg[0] != RSP and bits_of(i.arg[1], ptr(v)):
+            switch v and (63 if i.cls == Int64 else 31):
+            case 1:
+                emit_format("lea%k (%L0, %L0), %=", ptr(i))
+                return
+            case 2:
+                emit_format("lea%k (, %L0, 4), %=", ptr(i))
+                return
+            case 3:
+                emit_format("lea%k (, %L0, 8), %=", ptr(i))
+                return
+        emit_table(i)
     case Omul:
         # the 3-address form when it can
         if ref_kind(i.arg[1]) == RefConstant:
             r := i.arg[0]
             i.arg[0] = i.arg[1]
             i.arg[1] = r
-        if bank(i.cls) == 0 and ref_kind(i.arg[0]) == RefConstant and ref_kind(i.arg[1]) == RefTemp: # only available for ints
+        if bank(i.cls) == 0 and ref_kind(i.arg[0]) == RefConstant and is_register(i.arg[1]): # only available for ints
+            v := 0
+            if not amd64.keep_flags and is_register(i.to) and i.arg[1] != RSP and bits_of(i.arg[0], ptr(v)):
+                if i.cls == Int32:
+                    v = v << 32 >> 32
+                switch v:
+                case 2:
+                    emit_format("lea%k (%L1, %L1), %=", ptr(i))
+                    return
+                case 3:
+                    emit_format("lea%k (%L1, %L1, 2), %=", ptr(i))
+                    return
+                case 4:
+                    emit_format("lea%k (, %L1, 4), %=", ptr(i))
+                    return
+                case 5:
+                    emit_format("lea%k (%L1, %L1, 4), %=", ptr(i))
+                    return
+                case 8:
+                    emit_format("lea%k (, %L1, 8), %=", ptr(i))
+                    return
+                case 9:
+                    emit_format("lea%k (%L1, %L1, 8), %=", ptr(i))
+                    return
             emit_format("imul%k %0, %1, %=", ptr(i))
         else:
             emit_table(i)
     case Osub:
         # a subtraction into its second argument negates it and adds
+        v := 0
         if i.to == i.arg[1] and i.arg[0] != i.to:
             emit_instr(Instr{op = Oneg, cls = i.cls, to = i.to, arg = [i.to, EMPTY]})
-            emit_format("add%k %0, %=", ptr(i))
+            if bank(i.cls) != 0 or not is_zero(i.arg[0], i64(i.cls)):
+                emit_format("add%k %0, %=", ptr(i))
+        elif not amd64.keep_flags and bank(i.cls) == 0 and is_register(i.to) and is_register(i.arg[0]) and i.to != i.arg[0] and bits_of(i.arg[1], ptr(v)) and (i.cls == Int32 or v > -2147483648 and v <= 2147483647):
+            emit_lea_offset(i.to, i.arg[0], (0 - (v << 32 >> 32)) << 32 >> 32, i64(i.cls))
+        else:
+            emit_table(i)
+    case Oamd64cmp:
+        if bank(i.cls) == 0 and is_register(i.arg[1]) and is_zero(i.arg[0], i64(i.cls)):
+            emit_format("test%k %1, %1", ptr(i))
         else:
             emit_table(i)
     case Oi32tof, Oi64tof, Oextf32, Otruncf64:
@@ -1656,6 +1761,9 @@ func emit_instr(i: Instr):
             else:
                 emit_format("movups %M0, %%xmm15", ptr(i))
                 emit_format("movups %%xmm15, %M=", ptr(i))
+            return
+        if bank(i.cls) == 0 and is_register(i.to) and not amd64.keep_flags and is_zero(i.arg[0], i64(i.cls)):
+            emit_format("xorl %W=, %W=", ptr(i))
             return
         if i.cls == Int64 and t0 == RefConstant and fn.constants[ref_value(i.arg[0])].type == Numeric:
             val := fn.constants[ref_value(i.arg[0])].bits
@@ -1876,11 +1984,39 @@ func emit_blocks(keep: func(bool)):
             out(asm.machine.local_prefix + "bb")
             asm.text += asm.blocks + p.id
             out(":\n")
-        for k in 0..fn.blocks[b].ins.len:
-            emit_instr(fn.blocks[b].ins[k])
+        ins := fn.blocks[b].ins
+        j := i64(p.exit.type)
+        while amd64.flags.len < ins.len:
+            append(amd64.flags, false)
+        need := j >= Jflag and j < Jhalt
+        for k in reverse 0..ins.len:
+            i := ins[k]
+            if is_cmov(i.op) or i.op >= Oflageqi and i.op <= Oflagunorderedf:
+                need = true
+            amd64.flags[k] = need
+            if i.op == Ocall or i.op == Oamd64cmp or bank(i.cls) == 0 and OPERATIONS[i.op].sets_zero:
+                need = false
+        zero32: u64 = 0
+        for k in 0..ins.len:
+            i := ins[k]
+            amd64.keep_flags = amd64.flags[k]
+            if i.op == Oextu32 and i.to == i.arg[0] and is_register(i.to) and (zero32 and reg_bit(i64(i.to))) != 0:
+                continue
+            emit_instr(i)
+            if i.op == Ocall or i.op == Oswap or i.op == Osign or i.op == Oamd64div or i.op == Oamd64idiv or i.op == Oamd64cpuid or is_atomic(i.op):
+                zero32 = 0
+            elif is_register(i.to) and i64(i.to) < XMM0:
+                if i.op == Ocopy and (i.to == i.arg[0] or i.arg[0] == EMPTY):
+                    continue
+                bit := reg_bit(i64(i.to))
+                narrow := i.op == Oextu32 or i.op == Oloadu32 or i.op == Oloadu16 or i.op == Oloadu8 or i.op == Oextu16 or i.op == Oextu8
+                if narrow or i.op >= Oflageqi and i.op <= Oflagunorderedf or i.cls == Int32 and i.op != Ocast and i.op != Oaddr and i.op != Oframe and i.op != Ostackalloc:
+                    zero32 = zero32 or bit
+                else:
+                    zero32 = zero32 and not bit
+        amd64.keep_flags = false
         p = ptr(fn.blocks[b])
         lbl = true
-        j := i64(p.exit.type)
         if j == Jhalt:
             out("\tud2\n")
         elif j == Jtable:

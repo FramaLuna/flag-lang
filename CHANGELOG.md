@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.0
+
+Faster integer loops and an optional cache for repeated checks and native builds.
+
+### New features
+
+- **Incremental checks.** Run `flagc src -check -cache .flag-cache` after each edit. Flag can reuse a successful check, check one changed function in isolation and follow dependencies between ordinary integer functions across files. A change to a signature invalidates its direct callers. Changes to some integer literals in more complex functions need only a range check.
+- **Native build cache.** With `-cache dir`, Flag can reuse the assembly of individual functions after inlining and lowering. Use a private directory and set `FLAG_CACHE_STATS=1` for reuse counts.
+- **Incremental testing.** `flagc test src -cache .flag-cache` can reuse a pass when the test and its transitive dependencies are unchanged and the compiler can establish that the result depends only on those inputs. Tests with external effects run every time. Omit `-cache` for a full run. The compiler's own suite can reuse matching diagnostics with `./test.sh build/flagc -cache build/test-cache`.
+- **Offline documentation.** `flagc -docs` now includes [Backend optimizations](docs/Backend.md), with examples and the limits of incremental compilation.
+
+### Code generation
+
+- On x86-64 and ARM64, sums and bitwise reductions over contiguous 32-bit and 64-bit integers can use SIMD. Floating-point sums keep their order. Counted loops can omit bounds checks when the index is proven in range.
+- Native targets can replace division and remainder by constant 32-bit divisors with multiplication and shifts. The backend also improves register allocation, short copies, address calculations and ARM64 immediate selection.
+- Assignments preserve the source when two regions overlap, including large native copies that use `memmove`.
+
+### Fixes
+
+- On x86-64, folding a scaled address into an instruction preserves the address of a global even when the symbol cannot be part of the displacement.
+- The standalone compiler repairs a missing or empty cached `core.flg` and restores empty documentation files.
+- `flagc test` diagnoses two active tests with the same qualified name. Previously the runner could execute the first twice.
+
 ## 0.9.0
 
 Apps for Android, video, and drawing on Linux that asks for less of the GPU.

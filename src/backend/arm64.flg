@@ -361,6 +361,139 @@ func apple_extend_narrow():
         take_emitted(b)
         b = fn.blocks[b].next
 
+# whether r is a 12-bit immediate (shifted by 12 or not) or its negation
+func arm64_imm12(r: Ref, k: i64, val: *i64, neg: *bool) -> bool:
+    n := 0
+    if not bits_of(r, ptr(n)):
+        return false
+    if k == Int32:
+        n = n << 32 >> 32
+    neg.* = n < 0
+    if neg.*:
+        n = 0 - n
+    if n < 0 or (n and 0xfff) != n and (n and 0xfff000) != n:
+        return false
+    val.* = n
+    return true
+
+# whether n is a bitmask immediate: a rotated run of ones repeated in 2, 4, 8, 16, 32 or 64 bits
+func arm64_bitmask(n: i64, k: i64) -> bool:
+    x := u64(n)
+    if k == Int32:
+        x = (x and 0xffff_ffff) or x << 32
+    if (x and 1) != 0:
+        x = not x
+    y := x
+    w := 4
+    while w < 64:
+        mask := (u64(1) << w) - 1
+        if (x and mask) * (0xffff_ffff_ffff_ffff / mask) == x:
+            y = x and mask
+            break
+        w *= 2
+    return x == 0xaaaa_aaaa_aaaa_aaaa or x != 0 and (y and (y + (y and 0 - y))) == 0
+
+# 1 for an unsigned scaled offset of sz bytes, -1 for a signed unscaled 9-bit offset, 0 when it needs a register
+func arm64_offset_kind(off: i64, sz: i64) -> i64:
+    if off >= 0 and off <= 4095 * sz and off % sz == 0:
+        return 1
+    if off >= -256 and off <= 255:
+        return -1
+    return 0
+
+# if r is defined in b as a non-slot i64 temp scaled by sz (> 1), returns that temp, else EMPTY
+func arm64_scaled_index(r: Ref, sz: i64, b: i64) -> Ref:
+    if sz <= 1 or ref_kind(r) != RefTemp or r < FIRST_TEMP or fn.temps[r].slot != -1 or fn.temps[r].defs != 1 or fn.temps[r].def >> 32 != b:
+        return EMPTY
+    d := fn.blocks[b].ins[fn.temps[r].def and 0xffff_ffff]
+    if d.cls != Int64:
+        return EMPTY
+    n := 0
+    idx: Ref = EMPTY
+    if d.op == Oshl and bits_of(d.arg[1], ptr(n)) and n >= 1 and n <= 4 and i64(1) << n == sz:
+        idx = d.arg[0]
+    elif d.op == Omul:
+        if bits_of(d.arg[1], ptr(n)) and n == sz:
+            idx = d.arg[0]
+        elif bits_of(d.arg[0], ptr(n)) and n == sz:
+            idx = d.arg[1]
+    if ref_kind(idx) != RefTemp or idx < FIRST_TEMP or fn.temps[idx].slot != -1 or fn.temps[idx].cls != Int64:
+        return EMPTY
+    return idx
+
+# r, the address of a load or store of sz bytes at k of b, folded into a slot or addressing mode when arm64 takes it
+func arm64_select_address(r: Ref, sz: i64, b: i64, k: i64) -> Ref:
+    if ref_kind(r) != RefTemp or r < FIRST_TEMP:
+        return r
+    if fn.temps[r].slot != -1:
+        add_uses(r, -1)
+        return ref(RefSlot, i64(fn.temps[r].slot))
+    base := r
+    off := 0
+    best := r
+    best_off := 0
+    while ref_kind(base) == RefTemp and base >= FIRST_TEMP and fn.temps[base].slot == -1 and fn.temps[base].defs == 1 and fn.temps[base].def >> 32 == b:
+        def_k := fn.temps[base].def and 0xffff_ffff
+        d := fn.blocks[b].ins[def_k]
+        if d.cls != Int64 or d.op != Oadd and d.op != Osub:
+            break
+        c := 0
+        next: Ref = EMPTY
+        if bits_of(d.arg[1], ptr(c)):
+            next = d.arg[0]
+            if d.op == Osub:
+                c = 0 - c
+        elif d.op == Oadd and bits_of(d.arg[0], ptr(c)):
+            next = d.arg[1]
+        else:
+            break
+        if c < -(1 << 30) or c > 1 << 30:
+            break
+        if is_register(next) and (next != XSP or def_k != k - 1 or base != r):
+            break
+        base = next
+        off += c
+        if ref_kind(base) == RefTemp:
+            if base >= FIRST_TEMP and fn.temps[base].slot != -1:
+                if off >= 0 and off <= 4095 * sz:
+                    best = base
+                    best_off = off
+            elif arm64_offset_kind(off, sz) != 0:
+                best = base
+                best_off = off
+    if best != r:
+        add_uses(r, -1)
+        if best >= FIRST_TEMP and fn.temps[best].slot != -1:
+            best = ref(RefSlot, i64(fn.temps[best].slot))
+        else:
+            add_uses(best, 1)
+        append(fn.addresses, Addressing{offset = Immediate{type = Numeric, bits = best_off}, base = best})
+        return ref(RefAddress, fn.addresses.len - 1)
+    if fn.temps[r].used == 1 and fn.temps[r].defs == 1 and fn.temps[r].def >> 32 == b:
+        d := fn.blocks[b].ins[fn.temps[r].def and 0xffff_ffff]
+        if d.op == Oadd and d.cls == Int64:
+            a0 := d.arg[0]
+            a1 := d.arg[1]
+            ok0 := ref_kind(a0) == RefTemp and a0 >= FIRST_TEMP and fn.temps[a0].slot == -1 and fn.temps[a0].cls == Int64
+            ok1 := ref_kind(a1) == RefTemp and a1 >= FIRST_TEMP and fn.temps[a1].slot == -1 and fn.temps[a1].cls == Int64
+            if ok0 and ok1:
+                base = a0
+                idx := arm64_scaled_index(a1, sz, b)
+                scale := sz
+                if idx == EMPTY:
+                    idx = arm64_scaled_index(a0, sz, b)
+                    if idx != EMPTY:
+                        base = a1
+                    else:
+                        idx = a1
+                        scale = 1
+                append(fn.addresses, Addressing{base = base, index = idx, scale = scale})
+                add_uses(r, -1)
+                add_uses(base, 1)
+                add_uses(idx, 1)
+                return ref(RefAddress, fn.addresses.len - 1)
+    return r
+
 # r, an argument of class k, or of a phi, made what arm64 takes; what it needs goes before
 func arm64_fix_arg(r: Ref, k: i64, phi: bool) -> Ref:
     m := ptr(asm.machine)
@@ -370,10 +503,15 @@ func arm64_fix_arg(r: Ref, k: i64, phi: bool) -> Ref:
         if c.type == Addressed and ((c.access and ThroughGot) != 0 or (m.apple or m.thread_calls) and (c.access and ThreadData) != 0):
             r0 := new_temp(Int64)
             r1 := r0
-            if c.bits != 0: # the offset goes in a register, add takes only 12 bits
+            if c.bits != 0:
                 r1 = new_temp(Int64)
-                emit(Oadd, Int64, r0, r1, intern(c.bits))
-                arm64_fix_out(fn.out.len - 1, 1, Int64)
+                n := 0
+                neg := false
+                if arm64_imm12(intern(c.bits), Int64, ptr(n), ptr(neg)):
+                    emit(Osub if neg else Oadd, Int64, r0, r1, intern(n))
+                else:
+                    emit(Oadd, Int64, r0, r1, intern(c.bits))
+                    arm64_fix_out(fn.out.len - 1, 1, Int64)
             c.bits = 0
             if m.thread_calls and c.access == ThreadData:
                 emit(Ocopy, Int64, r1, X0, EMPTY)
@@ -430,19 +568,13 @@ func arm64_select_compare(arg: array[Ref, 2], k: i64) -> bool:
     cmp := Oarm64cmp
     r := arg[1]
     fix := true
-    if ref_kind(r) == RefConstant and fn.constants[ref_value(r)].type == Numeric:
-        # an immediate of 12 bits, shifted by 12 or not, and its negation with cmn
-        n := fn.constants[ref_value(r)].bits
-        if k == Int32:
-            n = n << 32 >> 32
-        neg := n < 0
+    n := 0
+    neg := false
+    if arm64_imm12(r, k, ptr(n), ptr(neg)):
+        fix = false
         if neg:
-            n = 0 - n
-        if (n and 0xfff) == n or (n and 0xfff000) == n:
-            fix = false
-            if neg:
-                cmp = Oarm64cmn
-                r = intern(n)
+            cmp = Oarm64cmn
+        r = intern(n)
     emit(cmp, k, EMPTY, arg[0], r)
     x := fn.out.len - 1
     arm64_fix_out(x, 0, k)
@@ -450,7 +582,11 @@ func arm64_select_compare(arg: array[Ref, 2], k: i64) -> bool:
         arm64_fix_out(x, 1, k)
     return swap
 
-func arm64_select_instr(i: Instr):
+func arm64_select_instr(i: Instr, b: i64, at_k: i64):
+    if ref_kind(i.to) == RefTemp and not OPERATIONS[i.op].pinned and not is_register(i.to) and not is_register(i.arg[0]) and not is_register(i.arg[1]) and fn.temps[i.to].used == 0:
+        add_uses(i.arg[0], -1)
+        add_uses(i.arg[1], -1)
+        return
     if is_alloc(i.op):
         x := fn.out.len
         stack_alloc(i.to, i.arg[0])
@@ -502,13 +638,60 @@ func arm64_select_instr(i: Instr):
             fn.out[x].arg[1] = intern(n and (63 if k == Int64 else 31))
         else:
             arm64_fix_out(x, 1, Int32)
+    case Oadd, Osub:
+        if bank(k) == 0:
+            if i.op == Oadd and ref_kind(i.arg[0]) == RefConstant and fn.constants[ref_value(i.arg[0])].type == Numeric:
+                r := i.arg[0]
+                i.arg[0] = i.arg[1]
+                i.arg[1] = r
+            n := 0
+            neg := false
+            if i.op == Oadd and k == Int64 and ref_kind(i.arg[0]) == RefTemp and i.arg[0] >= FIRST_TEMP and fn.temps[i.arg[0]].slot != -1 and bits_of(i.arg[1], ptr(n)) and n >= 0 and n <= 0xffff:
+                append(fn.addresses, Addressing{offset = Immediate{type = Numeric, bits = n}, base = ref(RefSlot, i64(fn.temps[i.arg[0]].slot))})
+                emit(Oaddr, Int64, i.to, ref(RefAddress, fn.addresses.len - 1), EMPTY)
+                return
+            if arm64_imm12(i.arg[1], k, ptr(n), ptr(neg)):
+                if neg:
+                    i.op = Osub if i.op == Oadd else Oadd
+                i.arg[1] = intern(n)
+                emit(i)
+                arm64_fix_out(fn.out.len - 1, 0, k)
+                return
+        emit(i)
+        x := fn.out.len - 1
+        arm64_fix_out(x, 0, k)
+        arm64_fix_out(x, 1, k)
+    case Oand, Oor, Oxor:
+        if ref_kind(i.arg[0]) == RefConstant and fn.constants[ref_value(i.arg[0])].type == Numeric:
+            r := i.arg[0]
+            i.arg[0] = i.arg[1]
+            i.arg[1] = r
+        n := 0
+        if bits_of(i.arg[1], ptr(n)) and arm64_bitmask(n, k):
+            emit(i)
+            arm64_fix_out(fn.out.len - 1, 0, k)
+            return
+        emit(i)
+        x := fn.out.len - 1
+        arm64_fix_out(x, 0, k)
+        arm64_fix_out(x, 1, k)
     case:
+        if is_load(i.op):
+            i.arg[0] = arm64_select_address(i.arg[0], load_size(i), b, at_k)
+        elif is_store(i.op):
+            if i.arg[0] == ZERO:
+                if i.op == Ostoref32:
+                    i.op = Ostorei32
+                elif i.op == Ostoref64:
+                    i.op = Ostorei64
+            i.arg[1] = arm64_select_address(i.arg[1], store_size(i), b, at_k)
         emit(i)
         f := i.arg[0]
         if i.op == Ocall and (ref_kind(f) == RefTemp or ref_kind(f) == RefConstant and fn.constants[ref_value(f)].type == Addressed and fn.constants[ref_value(f)].bits == 0):
             return # bl and blr take it
         x := fn.out.len - 1
-        arm64_fix_out(x, 0, arg_class(i, 0))
+        if not (i.op >= Ostorei8 and i.op <= Ostorei64 and f == ZERO):
+            arm64_fix_out(x, 0, arg_class(i, 0))
         arm64_fix_out(x, 1, arg_class(i, 1))
 
 # constants only where allowed, and in registers when wider than an immediate, the comparisons before the jumps, and
@@ -545,7 +728,7 @@ func arm64_select():
                 _ = arm64_select_compare([r, ZERO], Int32)
                 fn.blocks[b].exit.type = Jflag + Nei
         for k in reverse 0..ins.len:
-            arm64_select_instr(ins[k])
+            arm64_select_instr(ins[k], b, k)
         take_emitted(b)
         b = fn.blocks[b].next
 
@@ -700,11 +883,13 @@ func arm64_slot_offset(r: Ref) -> i64:
 
 # the instruction i as fmt says: the first space is a tab, %= %0 %1 are the result and the arguments, %M before them
 # their memory, %? the scratch, and W L S D Q V before them name their register as of that class
-func arm64_emit_format(fmt: &strview, i: *Instr):
+func arm64_emit_format(fmt: &strview, i: *Instr, unscaled: bool = false):
     out("\t")
     tabbed := false
     x := 0
     while x < fmt.len:
+        if unscaled and x == 2:
+            add_byte(asm.text, 'u')
         c := fmt[x]
         x += 1
         if c != '%':
@@ -744,6 +929,28 @@ func arm64_emit_format(fmt: &strview, i: *Instr):
             out("[x29, ")
             asm.text += arm64_slot_offset(r)
             out("]")
+        elif memory and ref_kind(r) == RefAddress:
+            a := fn.addresses[ref_value(r)]
+            out("[")
+            off := a.offset.bits
+            if ref_kind(a.base) == RefSlot:
+                out("x29")
+                off += arm64_slot_offset(a.base)
+            else:
+                arm64_emit_reg(i64(a.base), Int64)
+            if a.index != EMPTY:
+                out(", ")
+                arm64_emit_reg(i64(a.index), Int64)
+                if a.scale > 1:
+                    sh := 1
+                    while i64(1) << sh < a.scale:
+                        sh += 1
+                    out(", lsl #")
+                    asm.text += sh
+            elif off != 0:
+                out(", #")
+                asm.text += off
+            out("]")
         elif memory:
             out("[")
             arm64_emit_reg(i64(r), Int64)
@@ -751,23 +958,53 @@ func arm64_emit_format(fmt: &strview, i: *Instr):
         elif ref_kind(r) == RefInt:
             asm.text += ref_signed(r)
         elif ref_kind(r) == RefConstant:
-            n := u64(fn.constants[ref_value(r)].bits)
-            out("#")
-            if n >> 24 == 0 and (n and 0xfff000) != 0:
-                asm.text += n >> 12
-                out(", lsl #12")
+            if is_store(i.op):
+                out("wzr" if k == Int32 else "xzr")
             else:
-                asm.text += n
+                n := u64(fn.constants[ref_value(r)].bits)
+                out("#")
+                if i.op == Oand or i.op == Oor or i.op == Oxor:
+                    if k == Int32:
+                        n = n and 0xffff_ffff
+                    asm.text += hex(n)
+                elif n >> 24 == 0 and (n and 0xfff000) != 0:
+                    asm.text += n >> 12
+                    out(", lsl #12")
+                else:
+                    asm.text += n
         else:
             arm64_emit_reg(i64(r), k)
     out("\n")
 
-# whether a slot is past the reach of the offset of a load or store of sz bytes
-func arm64_far(r: Ref, sz: i64) -> bool:
-    return ref_kind(r) == RefSlot and arm64_slot_offset(r) > sz * 4095
+func arm64_emit_addr(r: i64, s: i64):
+    if s <= 4095:
+        out("\tadd\t")
+        arm64_emit_reg(r, Int64)
+        out(", x29, #")
+        asm.text += s
+        out("\n")
+        return
+    # the offset goes in the register first, in pieces of 16 bits
+    out("\tmov\t")
+    arm64_emit_reg(r, Int64)
+    out(", #")
+    asm.text += s and 0xffff if s > 65535 else s
+    out("\n")
+    if s > 65535:
+        out("\tmovk\t")
+        arm64_emit_reg(r, Int64)
+        out(", #")
+        asm.text += s >> 16
+        out(", lsl #16\n")
+    out("\tadd\t")
+    arm64_emit_reg(r, Int64)
+    out(", x29, ")
+    arm64_emit_reg(r, Int64)
+    out("\n")
 
 func arm64_emit_instr(i: Instr):
     m := ptr(asm.machine)
+    unscaled := false
     switch i.op:
     case Onop:
         return
@@ -776,7 +1013,7 @@ func arm64_emit_instr(i: Instr):
             return
         if ref_kind(i.to) == RefSlot:
             r := i.to
-            if not is_register(i.arg[0]):
+            if not is_register(i.arg[0]) and not (bank(i.cls) == 0 and i.arg[0] == ZERO):
                 i.to = X17 if bank(i.cls) == 0 else V31 # a float goes through a float register
                 arm64_emit_instr(i)
                 i.arg[0] = i.to
@@ -844,25 +1081,11 @@ func arm64_emit_instr(i: Instr):
             n := c.bits
             if wide(i.cls) == 0:
                 n = n << 32 >> 32
-            # mov takes a negative of 16 bits, or a bitmask immediate: a rotated run of ones repeated in 2, 4, 8, 16, 32 or
-            # 64 bits; movk puts the other pieces of 16 bits
-            x := u64(n)
-            if i.cls == Int32:
-                x = (x and 0xffff_ffff) or x << 32
-            if (x and 1) != 0:
-                x = not x
-            y := x
-            w := 4
-            while w < 64:
-                mask := (u64(1) << w) - 1
-                if (x and mask) * (0xffff_ffff_ffff_ffff / mask) == x:
-                    y = x and mask
-                    break
-                w *= 2
+            # mov takes a negative of 16 bits, or a bitmask immediate; movk puts the other pieces of 16 bits
             out("\tmov\t")
             arm64_emit_reg(i64(i.to), i64(i.cls))
             out(", #")
-            if (n or 0xffff) == -1 or x == 0xaaaa_aaaa_aaaa_aaaa or x != 0 and (y and (y + (y and 0 - y))) == 0:
+            if (n or 0xffff) == -1 or arm64_bitmask(n, i64(i.cls)):
                 asm.text += n
                 out("\n")
                 return
@@ -882,32 +1105,13 @@ func arm64_emit_instr(i: Instr):
                 n = n >> 16
             return
     case Oaddr:
-        r := i64(i.to)
-        s := arm64_slot_offset(i.arg[0])
-        if s <= 4095:
-            out("\tadd\t")
-            arm64_emit_reg(r, Int64)
-            out(", x29, #")
-            asm.text += s
-            out("\n")
-            return
-        # the offset goes in the register first, in pieces of 16 bits
-        out("\tmov\t")
-        arm64_emit_reg(r, Int64)
-        out(", #")
-        asm.text += s and 0xffff if s > 65535 else s
-        out("\n")
-        if s > 65535:
-            out("\tmovk\t")
-            arm64_emit_reg(r, Int64)
-            out(", #")
-            asm.text += s >> 16
-            out(", lsl #16\n")
-        out("\tadd\t")
-        arm64_emit_reg(r, Int64)
-        out(", x29, ")
-        arm64_emit_reg(r, Int64)
-        out("\n")
+        s := 0
+        if ref_kind(i.arg[0]) == RefAddress:
+            a := fn.addresses[ref_value(i.arg[0])]
+            s = arm64_slot_offset(a.base) + a.offset.bits
+        else:
+            s = arm64_slot_offset(i.arg[0])
+        arm64_emit_addr(i64(i.to), s)
         return
     case Ocall:
         if ref_kind(i.arg[0]) == RefConstant:
@@ -970,24 +1174,45 @@ func arm64_emit_instr(i: Instr):
             arm64_emit_format("mov %=.16b, %0.16b", ptr(i))
         i.arg[0] = ref(RefInt, asm.lane)
     case:
-        if is_load(i.op) and arm64_far(i.arg[0], load_size(i)):
-            arm64_emit_instr(Instr{op = Oaddr, cls = Int64, to = X17, arg = [i.arg[0], EMPTY]})
-            i.arg[0] = X17
-        if is_store(i.op) and arm64_far(i.arg[1], store_size(i)):
-            if i.arg[0] == X17: # x17 takes the address, and a value in it moves to v31
-                wide := i.op == Ostorei64 or i.op == Ostoref64
-                out("\tfmov\t" + ("d" if wide else "s") + "31, " + ("x" if wide else "w") + "17\n")
-                i.arg[0] = V31
-                i.op = Ostoref64 if wide else Ostoref32
-            arm64_emit_instr(Instr{op = Oaddr, cls = Int64, to = X17, arg = [i.arg[1], EMPTY]})
-            i.arg[1] = X17
+        if is_load(i.op) or is_store(i.op):
+            at := 0 if is_load(i.op) else 1
+            sz := load_size(i) if is_load(i.op) else store_size(i)
+            r := i.arg[at]
+            off := 0
+            has_off := false
+            is_slot := false
+            if ref_kind(r) == RefSlot:
+                off = arm64_slot_offset(r)
+                has_off = true
+                is_slot = true
+            elif ref_kind(r) == RefAddress:
+                a := fn.addresses[ref_value(r)]
+                if a.index == EMPTY:
+                    off = a.offset.bits
+                    if ref_kind(a.base) == RefSlot:
+                        off += arm64_slot_offset(a.base)
+                        is_slot = true
+                    has_off = true
+            if has_off:
+                kind := arm64_offset_kind(off, sz)
+                if kind == 0:
+                    assert is_slot, "arm64 offset " + off + " out of range in " + fn.name
+                    if at == 1 and i.arg[0] == X17: # x17 takes the address, and a value in it moves to v31
+                        wide := i.op == Ostorei64 or i.op == Ostoref64
+                        out("\tfmov\t" + ("d" if wide else "s") + "31, " + ("x" if wide else "w") + "17\n")
+                        i.arg[0] = V31
+                        i.op = Ostoref64 if wide else Ostoref32
+                    arm64_emit_addr(X17, off)
+                    i.arg[at] = X17
+                elif kind < 0:
+                    unscaled = true
         if is_vector(i.op):
             arm64_emit_format(ARM64_VECTORS[i.op - Ovaddi8], ptr(i))
             return
         if i.op >= Oflageqi and i.op <= Oflagunorderedf:
             arm64_emit_format("cset %=, " + ARM64_CONDITIONS[2 * (i.op - Oflageqi)], ptr(i))
             return
-    arm64_emit_format(format(ARM64_FORMS[:], i), ptr(i))
+    arm64_emit_format(format(ARM64_FORMS[:], i), ptr(i), unscaled)
 
 #   Stack-frame layout:
 #
@@ -1070,11 +1295,13 @@ func arm64_emit_function():
             out(m.local_prefix)
             asm.text += asm.blocks + fn.blocks[b].id
             out(":\n")
-        for i in fn.blocks[b].ins:
-            arm64_emit_instr(i)
         p := ptr(fn.blocks[b])
-        lbl = true
+        ins := p.ins
         j := i64(p.exit.type)
+        cbz := (j == Jflag + Eqi or j == Jflag + Nei) and ins.len > 0 and ins[-1].op == Oarm64cmp and ins[-1].arg[1] == ZERO and ins[-1].arg[0] != XSP
+        for i in ins[:ins.len - i64(cbz)]:
+            arm64_emit_instr(i)
+        lbl = true
         if j == Jhalt:
             out("\tudf\t#0\n")
         elif j == Jtable:
@@ -1127,7 +1354,12 @@ func arm64_emit_function():
                     p.yes = p.no
                     p.no = s2
                     n = 0
-                out("\tb" + ARM64_CONDITIONS[2 * c + n] + "\t" + m.local_prefix)
+                if cbz:
+                    out("\tcbz\t" if (c == Eqi) == (n == 0) else "\tcbnz\t")
+                    arm64_emit_reg(i64(ins[-1].arg[0]), i64(ins[-1].cls))
+                    out(", " + m.local_prefix)
+                else:
+                    out("\tb" + ARM64_CONDITIONS[2 * c + n] + "\t" + m.local_prefix)
                 asm.text += asm.blocks + fn.blocks[p.no].id
                 out("\n")
             if p.yes != p.next:

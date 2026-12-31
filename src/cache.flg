@@ -1,0 +1,203 @@
+@trust
+use fs
+use os
+
+type Dependency:
+    sym: i64
+    at: i64
+
+type Check:
+    header: &strview = ""
+    code: &strview = ""
+    scalar: i64
+    changed: bool
+
+context cache:
+    folder: &strview = ""
+    path: &strview = ""
+    stamp: &str = heap("")
+    previous: &map[&strview, &strview] = heap({})
+    changed: i64
+    reuse: &map[i64, &list[Dependency]] = heap({})
+    next: &str = heap("")
+    valid: bool
+    bodies: &map[i64, i64] = heap({})
+    recording: i64
+    operands: &map[&strview, &strview] = heap({})
+    pooled: bool
+    count: i64
+    hits: i64
+
+func cache_field(out: *&str, value: &strview):
+    out.* += "" + value.len + "\n"
+    out.* += value
+
+func cache_words(out: *&str, items: &listview[$T]):
+    data: &strview
+    data = ptr(items.*) as *byte
+    data.len = items.len * @sizeof($T)
+    cache_field(out, data)
+
+func cache_record(key: &strview, value: &strview, counted: bool = true):
+    cache_field(cache.next, key)
+    cache_field(cache.next, value)
+    cache.count += i64(counted)
+
+func operand_key(sym: i64, tok: i64) -> &strview:
+    return "n" + sym + " " + (tok - comp.nodes[comp.syms[sym].node].tok)
+
+func cache_operand(n: i64, other: Value):
+    if comp.nodes[n].kind != Literal or other.type < I8 or other.type > U64 or other.lit or not other.mem and other.at.kind != Temp:
+        return
+    tok := comp.nodes[n].tok
+    f := comp.syms[cache.recording].node
+    if comp.tokens[tok].kind != Int or n <= f or n >= node_end(f):
+        return
+    key := operand_key(cache.recording, tok)
+    value := "" + other.type + " " + text(n)
+    old := cache.operands[key] ifnull value
+    put(cache.operands, key, value if old == value else "")
+
+func read_cache():
+    cache_field(cache.stamp, view(flag_stamp()))
+    cache_field(cache.stamp, view(flag_sources()))
+    cache_field(cache.stamp, view(flag_target()))
+    cache_field(cache.next, view(cache.stamp))
+    saved := read_file(cache.path) iferror return
+    all := view(saved)
+    line := find(all, "\n") ifnull return
+    rest := all[line + 1:]
+    if all[:line] != "" + hash(rest) or not starts_with(rest, view(cache.next)):
+        return
+    rest = rest[cache.next.len:]
+    while rest.len > 0:
+        pair: array[&strview, 2] = ["", ""]
+        for k in 0..2:
+            end := find(rest, "\n") ifnull return
+            size := parse_int(rest[:end]) ifnull return
+            rest = rest[end + 1:]
+            if size < 0 or size > rest.len:
+                return
+            pair[k] = rest[:size]
+            rest = rest[size:]
+        put(cache.previous, pair[0], pair[1])
+    cache.valid = true
+
+func save_cache(kind: &strview, changed: bool = false):
+    if (env("FLAG_CACHE_STATS") ifnull "") == "1":
+        eprint("flagc cache ", kind, ": ", cache.hits, " of ", cache.count, " reused")
+    if cache.valid and cache.hits == cache.count and not changed or make_dir(cache.folder) is FsError:
+        return
+    if cache.changed != 0:
+        for entry in cache.previous:
+            if starts_with(entry.key, "n"):
+                cache_record(entry.key, entry.value, false)
+    for operand in cache.operands:
+        if operand.value.len > 0:
+            cache_record(operand.key, operand.value, false)
+    part := cache.path + ".part" + getpid()
+    data: &str = heap("" + hash(view(cache.next)) + "\n")
+    data += cache.next
+    if write_file(part, view(data)) is FsError or rename_file(part, cache.path) is FsError:
+        _ = remove_file(part)
+
+func check_body(n: i64, t: i64, checks: &listview[Check], names: *&list[&strview], calls: *&list[Dependency]) -> bool:
+    node := comp.nodes[n]
+    s := 0
+    c := n + 1
+    before := names.len
+    switch node.kind:
+    case Literal:
+        return comp.tokens[node.tok].kind == Int
+    case Name:
+        return node.module.len == 0 and text(n) != "IterationEnd" and contains(names.*, text(n))
+    case Binary:
+        if not contains(ptr(["+", "-", "*", "and", "or", "xor"]), text(n)):
+            return false
+    case Call:
+        s = first_sym(text(n))
+        if s == 0 or comp.syms[s].next != 0 or checks[s].scalar != t or not visible(s, node.module, comp.tokens[node.tok].at):
+            return false
+    case Var:
+        if comp.tokens[node.tok + 1].text == ":":
+            if comp.nodes[c].kind != TName or comp.nodes[c].size != 1 or comp.nodes[c].module.len > 0 or text(c) != comp.types[t].name:
+                return false
+            c += 1
+        else:
+            first := c
+            while comp.nodes[first].kind == Binary:
+                first += 1
+            if comp.nodes[first].kind == Literal and (first != c or t != I64 or parse_int(text(c)) is null):
+                return false
+    case Assign:
+        if kids(n) != 2 or comp.nodes[c].kind != Name or not contains(ptr(["=", "+=", "-=", "*="]), text(n)):
+            return false
+    case If, While:
+        if comp.nodes[c].kind != Binary or not contains(ptr(["==", "!=", "<", "<=", ">", ">="]), text(c)):
+            return false
+        c += 1
+    case Block, Return:
+        pass
+    case:
+        return false
+    while c < node_end(n):
+        if not check_body(c, t, checks, names, calls):
+            return false
+        c = node_end(c)
+    if s != 0:
+        append(calls, Dependency{s, comp.tokens[node.tok].at})
+    if node.kind == Var:
+        append(names, text(n))
+    if node.kind == Block:
+        names.len = before
+    return true
+
+func test_inputs(n: i64, checks: &listview[Check], names: *&list[&strview], inputs: *&str, left: *i64) -> bool:
+    if left.* == 0:
+        return false
+    left.* -= 1
+    node := comp.nodes[n]
+    before := names.len
+    switch node.kind:
+    case Literal:
+        return comp.tokens[node.tok].kind == Int
+    case Name:
+        return node.module.len == 0 and (text(n) == "true" or text(n) == "false" or text(n) != "IterationEnd" and contains(names.*, text(n)))
+    case TName:
+        t := comp.type_ids[text(n)] ifnull VOID
+        return node.module.len == 0 and node.size == 1 and BOOL <= t and t <= U64
+    case Binary:
+        if not contains(ptr(["+", "-", "*", "and", "or", "xor", "==", "!=", "<", "<=", ">", ">="]), text(n)):
+            return false
+    case Unary:
+        if text(n) != "-" and text(n) != "not":
+            return false
+    case Call:
+        s := first_sym(text(n))
+        if s == 0 or comp.syms[s].next != 0 or checks[s].code.len == 0 or not visible(s, node.module, comp.tokens[node.tok].at):
+            return false
+        cache_field(inputs, "" + s)
+        cache_field(inputs, checks[s].code)
+        locals: &list[&strview] = heap([])
+        if not test_inputs(comp.syms[s].node, checks, locals, inputs, left):
+            return false
+    case Assert:
+        if kids(n) != 1:
+            return false
+    case Var:
+        if comp.tokens[node.tok - 1].text == "..":
+            return false
+    case Func, If, Block, Return:
+        pass
+    case:
+        return false
+    c := n + 1
+    while c < node_end(n):
+        if not test_inputs(c, checks, names, inputs, left):
+            return false
+        c = node_end(c)
+    if node.kind == Var:
+        append(names, text(n))
+    if node.kind == Block:
+        names.len = before
+    return true

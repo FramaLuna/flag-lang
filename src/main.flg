@@ -309,6 +309,7 @@ extern "c":
     func flag_embedded(index: i64, name: *cstr, size: *i64) -> *byte
     func flag_version() -> cstr
     func flag_stamp() -> cstr
+    func flag_sources() -> cstr
     func flag_target() -> cstr
     func isatty(fd: i32) -> i32
 
@@ -352,13 +353,15 @@ func main() -> i32:
             append(rest, a)
         elif a == "-cc":
             passing = true
-        elif a == "-o" or a == "-overlay" or a == "-at" or a == "-target" or a == "-timeout":
+        elif a == "-o" or a == "-overlay" or a == "-at" or a == "-target" or a == "-timeout" or a == "-cache":
             i += 1
             if i == arguments.len:
                 eprint(comp.err, "option ", a, " requires a value")
                 return 2
             if a == "-o":
                 output = arguments[i]
+            elif a == "-cache":
+                cache.folder = arguments[i]
             elif a == "-overlay":
                 overlay = arguments[i]
             elif a == "-target":
@@ -389,7 +392,7 @@ func main() -> i32:
             if not path_exists(join_path(folder, "Reference.md")): # a docs folder beside bin that lacks it is someone else's
                 library := cached_library()
                 folder = join_path(library, "docs")
-                if not path_exists(join_path(library, "core.flg")) or make_dir(view(folder)) is FsError or not unpack(view(folder), true):
+                if not has_core(library) or make_dir(view(folder)) is FsError or not unpack(view(folder), true):
                     eprint(comp.err, "failed to unpack documentation into ", folder)
                     return 1
             print(real_path(view(folder)))
@@ -435,7 +438,7 @@ func main() -> i32:
             return 2
         i += 1
     if inputs.len == 0:
-        eprint("usage: flagc [run|test] file.flg dir ... [-o output] [-shared] [-keep] [-check] [-memory] [-debug] [-target os-arch] [-overlay file] [-at file:line:col] [-timeout seconds] [-version] [-docs] [-cc cc-args...] [-- run-args | test-filters]")
+        eprint("usage: flagc [run|test] file.flg dir ... [-o output] [-shared] [-keep] [-check] [-cache dir] [-memory] [-debug] [-target os-arch] [-overlay file] [-at file:line:col] [-timeout seconds] [-version] [-docs] [-cc cc-args...] [-- run-args | test-filters]")
         return 2
     if running and comp.shared:
         eprint(comp.err, "'", arguments[1], "' executes a program, but '-shared' builds a shared library; build with '-o' and load it from a host program")
@@ -553,7 +556,7 @@ func main() -> i32:
         comp.library = comp.library[here.len:]
     if not path_exists(join_path(comp.library, "core.flg")):
         comp.library = cached_library()
-        if not path_exists(join_path(comp.library, "core.flg")):
+        if not has_core(comp.library):
             eprint(comp.err, "failed to unpack standard library into ", comp.library)
             return 1
     core: &str = heap(join_path(comp.library, "core.flg"))
@@ -667,6 +670,185 @@ func main() -> i32:
             k := comp.tokens[t]
             if k.kind != Line and k.at <= at and at < k.at + k.text.len:
                 comp.asked = t + 1
+    if cache.folder.len > 0 and query is null and not memory and not comp.debug and (check or comp.system != "wasm"):
+        project := current_dir() + "\0" + files[0] + "\0" + target + " " + testing + " " + comp.shared + " " + check
+        cache.path = join_path(cache.folder, "flag-" + hex(hash(project)) + ".cache")
+        cache_field(cache.stamp, project)
+        if check:
+            for t in comp.tokens:
+                if t.kind == Builtin and t.text == "@embed":
+                    cache.path = ""
+                    break
+    checks: &list[Check] = heap([])
+    functions := 0
+    reuse_tests := testing and not check and cache.path.len > 0 and target == view(flag_target()) and rest.len == 0
+    if reuse_tests:
+        cc := env("CC") ifnull ""
+        reuse_tests = cc == "" or cc == "cc" or cc == "gcc" or cc == "clang"
+        for key in ["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"]:
+            if (env(key) ifnull "").len > 0:
+                reuse_tests = false
+        for sym in comp.syms:
+            if sym.next != 0 and sym.library != comp.syms[sym.next].library:
+                reuse_tests = false
+                break
+        for t in comp.tokens:
+            if (t.text == "context" or t.text == "extern" or t.text == "export" or t.text == "operator" or t.text == "parallel" or t.text == "@embed") and not comp.files[file_of(t.at)].library:
+                reuse_tests = false
+                break
+        embedded: &map[&strview, &strview] = heap({})
+        name: cstr
+        size := 0
+        for file in comp.files:
+            if not file.library:
+                continue
+            while not contains(embedded, file_name(file.path)):
+                data := flag_embedded(embedded.len, ptr(name), ptr(size))
+                if data as u64 == 0:
+                    break
+                contents: &strview
+                contents = data
+                contents.len = size
+                put(embedded, view(name), contents)
+            if (embedded[file_name(file.path)] ifnull "") != file.code:
+                reuse_tests = false
+                break
+        if reuse_tests:
+            cache_field(cache.stamp, view(flag_version()))
+            cache_field(cache.stamp, cc)
+            cache_field(cache.stamp, "" + seconds)
+    if check and cache.path.len > 0 or reuse_tests:
+        for sym in comp.syms:
+            append(checks, Check{})
+        k := 1
+        for file in comp.files:
+            cache_field(cache.stamp, file.path)
+            cache_field(cache.stamp, file.module)
+            add_byte(cache.stamp, byte(file.library))
+            beginning := 0
+            while k < comp.syms.len:
+                sym := comp.syms[k]
+                f := sym.node
+                name := comp.nodes[f].tok
+                if comp.tokens[name].at > file.start + file.code.len:
+                    break
+                k += 1
+                if comp.nodes[f].kind != Func:
+                    continue
+                b := body(f)
+                if b == 0:
+                    continue
+                functions += 1
+                if file.library or sym.export or check and declared(f) == "inline" or comp.tokens[name - 1].text != "func" or generic(f):
+                    continue
+                first := comp.nodes[b].tok
+                last := first + 1
+                while comp.tokens[last].kind != Line or comp.tokens[last].text.len >= comp.tokens[first].text.len:
+                    last += 1
+                from := comp.tokens[first].at - file.start
+                to := comp.tokens[last - 1].at + comp.tokens[last - 1].text.len - file.start
+                def := Check{code = file.code[from:to]}
+                ret := kid(f, params(f))
+                t := comp.type_ids[text(ret)] ifnull VOID
+                if check and sym.name != "main" and ret + 1 == b and comp.nodes[ret].kind == TName and comp.nodes[ret].module.len == 0 and I8 <= t and t <= U64:
+                    def.scalar = t
+                    p := f + 1
+                    while p < ret:
+                        param := comp.nodes[p + 1]
+                        if gathers(p) or param.kind != TName or param.size != 1 or param.module.len > 0 or text(p + 1) != text(ret):
+                            def.scalar = VOID
+                            break
+                        if kids(p) == 2 and (comp.nodes[p + 2].kind != Literal or comp.tokens[comp.nodes[p + 2].tok].kind != Int):
+                            def.scalar = VOID
+                            break
+                        p = node_end(p)
+                    if def.scalar != VOID:
+                        header := comp.tokens[name].at + sym.name.len - file.start
+                        def.header = file.code[header:from]
+                        from = header
+                cache_field(cache.stamp, file.code[beginning:from])
+                cache_words(cache.stamp, ptr([k - 1]))
+                checks[k - 1] = def
+                beginning = to
+            cache_field(cache.stamp, file.code[beginning:])
+    if check and cache.path.len > 0:
+        read_cache()
+        for j, def in checks:
+            if def.scalar != VOID:
+                key := "s" + j
+                checks[j].changed = (cache.previous[key] ifnull "") != def.header
+                cache_record(key, def.header)
+        edits := 0
+        literals := 0
+        names: &list[&strview] = heap([])
+        for j, def in checks:
+            if def.code.len == 0:
+                continue
+            f := comp.syms[j].node
+            b := body(f)
+            calls: &list[Dependency] = heap([])
+            simple := def.scalar != VOID and comp.nodes[b].size <= DEEP
+            if simple:
+                names.len = 0
+                p := f + 1
+                while comp.nodes[p].kind == Var:
+                    append(names, text(p))
+                    p = node_end(p)
+                simple = check_body(b, def.scalar, checks, names, calls)
+            key: &str = heap("b" + j)
+            changed := def.changed
+            if simple:
+                key += ":"
+                for call in calls:
+                    key += " " + call.sym
+                    changed = changed or checks[call.sym].changed
+            else:
+                put(cache.bodies, f, j)
+            saved := cache.previous[view(key)]
+            cache_record(view(key), def.code)
+            if changed or saved is null or saved != def.code:
+                edits += 1
+                if simple and not changed and saved is &strview:
+                    cache.changed = f
+                elif cache.valid and not changed and saved is &strview:
+                    first := comp.nodes[b].tok
+                    from := comp.tokens[first].at
+                    old := saved
+                    start_at := 0
+                    tok := first + 1
+                    while comp.tokens[tok].at < from + def.code.len:
+                        number := comp.tokens[tok]
+                        tok += 1
+                        if number.kind != Int:
+                            continue
+                        operand := cache.previous[operand_key(j, tok - 1)] ifnull continue
+                        space := find(operand, " ") ifnull break
+                        previous := operand[space + 1:]
+                        if previous == number.text:
+                            continue
+                        at := number.at - from
+                        prefix := def.code[start_at:at]
+                        if not starts_with(old, prefix) or not starts_with(old[prefix.len:], previous):
+                            break
+                        t := parse_int(operand[:space]) ifnull break
+                        value := parse_int(number.text) ifnull break
+                        if t < I8 or t > U64 or not fits(literal(false, u64(value)), t):
+                            break
+                        old = old[prefix.len + previous.len:]
+                        start_at = at + number.text.len
+                    if old == def.code[start_at:]:
+                        literals += 1
+            elif cache.valid and simple:
+                put(cache.reuse, f, calls)
+        cache.count = functions
+        if cache.valid and edits == literals:
+            cache.hits = functions
+            save_cache("check")
+            return 0
+        if cache.valid and edits == 1 and cache.changed != 0:
+            cache.hits = functions - 1
+        else:
+            cache.changed = 0
     failed := gen_program(check, testing) is Fail
     if memory and not failed:
         embed(false)
@@ -683,6 +865,8 @@ func main() -> i32:
     if failed:
         return 1
     if check:
+        if cache.path.len > 0:
+            save_cache("check")
         return 0
     if comp.system == "wasm":
         module := assemble()
@@ -766,6 +950,8 @@ func main() -> i32:
         append(link, r)
     if not ran(link, linking):
         return 1
+    if cache.path.len > 0 and not testing:
+        save_cache("native")
     if apart and path_exists(view(output)) and not ran(ptr(["dsymutil", view(output)]), "; -debug on macOS uses dsymutil to store debug info in " + output + ".dSYM"):
         return 1
     if not keep:
@@ -779,14 +965,38 @@ func main() -> i32:
         me = "./" + me
     code: i32|FsError = 0
     if testing:
+        if reuse_tests and cache.valid:
+            status, message := run_with_output(ptr([me, "--check"])) iferror {1, heap("")}
+            reuse_tests = status == 0 and message.len == 0
         chosen: &list[i64] = heap([])
+        proofs: &map[i64, &strview] = heap({})
+        reused := 0
         for k in comp.tests:
             picked := program.len == 0
             for word in program:
                 picked = picked or contains(test_name(k), word)
+            if reuse_tests:
+                key := "test " + k
+                old := cache.previous[key] ifnull ""
+                if not picked:
+                    if cache.valid and old.len > 0:
+                        cache_record(key, old, false)
+                    continue
+                if checks[k].code.len > 0:
+                    proof: &str = heap("")
+                    cache_field(proof, checks[k].code)
+                    names: &list[&strview] = heap([])
+                    left := DEEP
+                    if test_inputs(comp.syms[k].node, checks, names, proof, ptr(left)):
+                        if cache.valid and old == proof:
+                            cache_record(key, old, false)
+                            reused += 1
+                            continue
+                        put(proofs, k, view(proof))
             if picked:
                 append(chosen, k)
-        if chosen.len == 0:
+        selected := chosen.len + reused
+        if selected == 0:
             words: &str = heap("")
             for word in program:
                 if words.len > 0:
@@ -814,6 +1024,9 @@ func main() -> i32:
         for j, k in chosen:
             ended := codes[j]
             if ended is i32 and ended == 0:
+                proof := proofs[k]
+                if proof is &strview:
+                    cache_record("test " + k, proof, false)
                 continue
             failures += 1
             how := "" + ended
@@ -826,8 +1039,12 @@ func main() -> i32:
             write(stdout, said[j])
             if said[j].len > 0 and not ends_with(said[j], "\n"):
                 print()
-        if chosen.len > 0:
-            print(chosen.len - failures, " passed, ", failures, " failed")
+        if cache.path.len > 0:
+            save_cache("native", failures > 0 or reuse_tests and chosen.len > 0)
+            if (env("FLAG_CACHE_STATS") ifnull "") == "1":
+                eprint("flagc cache tests: ", reused, " of ", selected, " reused")
+        if selected > 0:
+            print(selected - failures, " passed, ", failures, " failed", " (" + reused + " reused)" if reused > 0 else "")
             code = i32(failures > 0)
     else:
         insert(program, 0, me)
@@ -857,14 +1074,16 @@ func run_tests(queue: *Channel[i64, 64], commands: &listview[&list[&strview]], c
         close(p.output)
         codes[j] = wait(p)
 
-# the folder of this version in the cache, which holds its library from the moment it exists
+func has_core(folder: &strview) -> bool:
+    return (file_size(join_path(folder, "core.flg")) iferror 0) > 0
+
 func cached_library() -> &str:
     root: &str = heap("/tmp")
-    cache := env("XDG_CACHE_HOME")
+    xdg := env("XDG_CACHE_HOME")
     local := env("LOCALAPPDATA")
     home := env("HOME")
-    if cache is &strview and cache.len > 0:
-        root = cache
+    if xdg is &strview and xdg.len > 0:
+        root = xdg
     elif local is &strview and local.len > 0:
         root = local
     elif home is &strview and home.len > 0:
@@ -872,7 +1091,11 @@ func cached_library() -> &str:
         root += "/.cache"
     folder: &str = heap(join_path(root, "flag/"))
     folder += view(flag_stamp()) + "/"
-    if not path_exists(join_path(folder, "core.flg")):
+    if has_core(folder):
+        return folder
+    if is_dir(view(folder)):
+        _ = unpack(view(folder), false)
+    else:
         part: &str = heap(folder[:-1])
         part += ".part" + getpid()
         _ = make_dir(view(part))
@@ -895,7 +1118,7 @@ func unpack(folder: &strview, docs: bool) -> bool:
     while data as u64 != 0:
         if starts_with(view(name), "docs/") == docs:
             path: &str = heap(join_path(folder, file_name(view(name))))
-            if not path_exists(view(path)):
+            if (file_size(view(path)) iferror 0) == 0:
                 part: &str = heap(path)
                 part += ".part" + getpid()
                 file: &bytesview

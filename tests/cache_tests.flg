@@ -1,0 +1,105 @@
+use fs
+use os
+
+extern "c" where @linux():
+    func umask(mask: u32) -> u32
+
+func run_suite(path: &strview, source: &strview, reuse: &strview, expected: &strview, ok: bool = true, options: &listview[&strview] = [], setting: &strview = "yes"):
+    trust write_file(path, source)
+    compiler := env("FLAGC") ifnull "build/flagc"
+    command: &list[&strview] = heap(["env", "FLAG_CACHE_STATS=1", "ANSWER=" + setting, compiler, "test", path, "-cache", path + ".results"])
+    defer free(command)
+    append(command, options)
+    code, said := trust run_with_output(command)
+    defer free(said)
+    if (code == 0) != ok or not contains(said, expected):
+        print(said)
+        panic("expected " + expected)
+    if reuse == "off":
+        assert not contains(said, "flagc cache tests:")
+    elif not contains(said, "flagc cache tests: " + reuse + " reused"):
+        print(said)
+        panic("expected " + reuse + " reused")
+
+func main():
+    path := file_dir(args()[0]) + "verdict.flg"
+    folder := path + ".results"
+    for file in list_dir(folder) iferror []:
+        _ = remove_file(join_path(folder, file))
+    leaf := "use os\nfunc leaf(x: i64) -> i64:\n    return x + "
+    tests := "\ninline func twice(x: i64) -> i64:\n    return leaf(x) * 2\nfunc test_leaf():\n    n := twice(1)\n    assert n == 8\nfunc test_other():\n    assert true\nfunc test_env():\n    assert (env(\"ANSWER\") ifnull \"\") == \"yes\"\n"
+    good := leaf + "3" + tests
+    bad := leaf + "4" + tests
+    run_suite(path, good, "0 of 3", "3 passed, 0 failed")
+    run_suite(path, good, "2 of 3", "3 passed, 0 failed (2 reused)")
+    run_suite(path, good, "2 of 3", "FAIL test_env", false, [], "no")
+    run_suite(path, good, "1 of 1", "1 passed, 0 failed (1 reused)", true, ptr(["--", "test_other"]))
+    run_suite(path, bad, "1 of 1", "1 passed, 0 failed", true, ptr(["--", "test_other"]))
+    run_suite(path, bad, "1 of 3", "FAIL test_leaf", false)
+    run_suite(path, bad, "1 of 3", "FAIL test_leaf", false)
+    run_suite(path, good, "1 of 3", "3 passed, 0 failed")
+    run_suite(path, good, "2 of 3", "3 passed, 0 failed")
+    run_suite(path, good, "0 of 0", "no test name matches", false, ptr(["--", "missing"]))
+    overlay := path + ".overlay"
+    trust write_file(overlay, path + "\n" + bad.len + "\n" + bad)
+    run_suite(path, good, "1 of 3", "FAIL test_leaf", false, ptr(["-overlay", overlay]))
+    run_suite(path, good, "0 of 3", "3 passed, 0 failed", true, ptr(["-timeout", "15"]))
+    run_suite(path, good, "off", "3 passed, 0 failed", true, ptr(["-debug"]))
+    run_suite(path, good, "0 of 3", "3 passed, 0 failed")
+    for file in trust list_dir(folder):
+        trust write_file(join_path(folder, file), "incomplete")
+    run_suite(path, good, "0 of 3", "3 passed, 0 failed")
+    run_suite(path, good, "0 of 3", "3 passed, 0 failed", true, ptr(["-cc", "-lm"]))
+    dynamic := "use os\nfunc observe() -> bool:\n    return (env(\"ANSWER\") ifnull \"\") == \"yes\"\nfunc test_dynamic():\n    assert observe()\n"
+    run_suite(path, dynamic, "0 of 1", "1 passed")
+    run_suite(path, dynamic, "0 of 1", "FAIL test_dynamic", false, [], "no")
+    recursive := "func until(x: i64) -> i64:\n    if x == 0:\n        return 1\n    return until(x - 1)\nfunc test_recursive():\n    assert until(2) == 1\n"
+    run_suite(path, recursive, "0 of 1", "1 passed")
+    run_suite(path, recursive, "0 of 1", "1 passed")
+    other := path + ".helper.flg"
+    extra := [other]
+    user := "use helper\nfunc test_import():\n    assert increment(1) == 2\nfunc test_independent():\n    assert 2 > 1\n"
+    helper := "module helper\nfunc increment(x: i64) -> i64:\n    return x + "
+    trust write_file(other, helper + "1\n")
+    run_suite(path, user, "0 of 2", "2 passed", true, extra[:])
+    run_suite(path, user, "2 of 2", "2 passed", true, extra[:])
+    trust write_file(other, helper + "2\n")
+    run_suite(path, user, "1 of 2", "FAIL test_import", false, extra[:])
+    core := view(trust read_file("lib/core.flg")) + "\n# local changes\n"
+    trust write_file(overlay, "lib/core.flg\n" + core.len + "\n" + core)
+    simple := "func test_simple():\n    assert true\n"
+    for i in 0..2:
+        run_suite(path, simple, "0 of 1", "1 passed", true, ptr(["-overlay", overlay]))
+    deferred := "use os\nfunc test_defer():\n    defer assert (env(\"ANSWER\") ifnull \"\") == \"yes\"\n"
+    run_suite(path, deferred, "0 of 1", "1 passed")
+    run_suite(path, deferred, "0 of 1", "FAIL test_defer", false, [], "no")
+    startup := "type Ready\nfunc setup() -> Ready:\n    assert "
+    context := "\n    return Ready\ncontext config:\n    state: Ready = setup()\n"
+    run_suite(path, startup + "true" + context + simple, "0 of 1", "1 passed")
+    run_suite(path, startup + "false" + context + simple, "0 of 1", "FAIL test_simple", false)
+    release := "func free(s: &str):\n    assert "
+    run_suite(path, release + "true\n" + simple, "0 of 1", "1 passed")
+    run_suite(path, release + "false\n" + simple, "0 of 1", "FAIL test_simple", false)
+    duplicate := "func test_simple() where true:\n    assert false\n" + simple
+    run_suite(path, duplicate, "off", "test test_simple is declared more than once", false)
+    where @linux():
+        run_suite(path, simple, "0 of 1", "1 passed")
+        mask := umask(127)
+        run_suite(path, simple, "0 of 1", "FAIL test_simple", false)
+        _ = umask(mask)
+        run_suite(path, simple, "0 of 1", "1 passed")
+        run_suite(path, simple, "1 of 1", "1 passed")
+        linked := path + ".linked/"
+        trust make_dir(linked)
+        so := linked + "libm.so"
+        _ = remove_file(so)
+        lib := linked + "math.c"
+        trust write_file(lib, "double sqrt(double x) { return x; }\n")
+        source := "use math\n" + simple + "func test_sqrt():\n    assert sqrt(4.0) == 2.0\n"
+        program := linked + "app.flg"
+        filter := ["--", "test_simple"]
+        run_suite(program, source, "0 of 1", "1 passed", true, filter[:])
+        assert (trust run(ptr(["cc", "-shared", "-fPIC", "-Wl,-soname,libflag_absent.so", lib, "-o", so]))) == 0
+        defer _ = remove_file(so)
+        run_suite(program, source, "0 of 1", "FAIL test_simple", false, filter[:])
+    print("ok")

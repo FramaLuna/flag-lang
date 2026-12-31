@@ -519,6 +519,8 @@ func hint(t: i64) -> i64:
 
 func set_hint(t: i64, r: i64):
     p := ptr(fn.temps[phi_class(t)])
+    if (p.avoid and u64(1) << r) != 0:
+        return
     if p.hint == -1 or i64(p.hint_depth) > regs.loop:
         p.hint = i32(r)
         p.hint_depth = i32(regs.loop)
@@ -561,13 +563,13 @@ func allocate(m: *RegisterMap, t: i64, trying: bool) -> Ref:
         return u32(t)
     if has(ptr(m.taken), t):
         return u32(reg_of(m, t))
+    avoid := fn.temps[phi_class(t)].avoid or m.taken.words[0]
     r := i64(fn.temps[t].visit)
-    if r == -1 or has(ptr(m.taken), r):
+    if r == -1 or (avoid and u64(1) << r) != 0:
         r = hint(t)
-    if r == -1 or has(ptr(m.taken), r):
+    if r == -1 or (avoid and u64(1) << r) != 0:
         if trying:
             return EMPTY
-        avoid := fn.temps[phi_class(t)].avoid or m.taken.words[0]
         r0 := asm.machine.first_int
         r1 := r0 + asm.machine.ints
         if bank(fn.temps[t].cls) != 0:
@@ -865,7 +867,13 @@ func assign_registers():
                         fn.out.len -= 1
                         dropped = true
                     else:
-                        fn.out[fn.out.len - 1].to = u32(rf)
+                        fn.out[regs.at].to = u32(rf)
+                        if i.op == Ocopy or mc.memory_args and (Oadd <= i.op and i.op <= Oshl and not is_int_division(i) or is_vector(i.op)):
+                            for x in 0..1 + i64(OPERATIONS[i.op].commutes):
+                                a := i.arg[x]
+                                if ref_kind(a) == RefTemp and a >= FIRST_TEMP and not has(ptr(cur.taken), i64(a)) and bank(fn.temps[a].cls) == bank(i.cls):
+                                    set_hint(i64(a), rf)
+                                    break
             if dropped:
                 continue
             ra: array[i64, 4]

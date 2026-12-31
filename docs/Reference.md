@@ -66,7 +66,7 @@ Intermediate files (`program.s`) are written next to the output path and deleted
 ## The command line
 
 ```text
-flagc [run|test] file.flg folder ... [-o program] [-shared] [-keep] [-check] [-memory] [-debug] [-target system-machine] [-overlay file] [-at file:line:column] [-timeout seconds] [-version] [-docs] [-cc anything for the C compiler] [-- arguments for run, or names for test]
+flagc [run|test] file.flg folder ... [-o program] [-shared] [-keep] [-check] [-cache dir] [-memory] [-debug] [-target system-machine] [-overlay file] [-at file:line:column] [-timeout seconds] [-version] [-docs] [-cc anything for the C compiler] [-- arguments for run, or names for test]
 ```
 
 | Argument / Option | Meaning |
@@ -77,7 +77,8 @@ flagc [run|test] file.flg folder ... [-o program] [-shared] [-keep] [-check] [-m
 | `test` | Must be the first argument. Builds and runs tests in the input files, optionally filtered to test names containing any word after `--` (see [Tests](#tests)). `-o` keeps the test binary; `-timeout` sets the per-test limit in seconds (default `10`). |
 | `-o program` | Sets the output path. Defaults to `a.out` (`a.exe` on Windows, `a.wasm` for `wasm-wasm32` and `wasm-wasm64`), or `a.so` / `a.dylib` / `a.dll` with `-shared`. |
 | `-shared` | Builds a shared library instead of an executable (see [Libraries](#libraries)), or a WebAssembly module without `main` (see [WebAssembly](#webassembly)). Cannot be combined with `run`. |
-| `-check` | Stops after type checking (and `-memory`, if passed). Writes no files and does not require `main`. |
+| `-check` | Stops after type checking (and `-memory`, if passed). Requires no `main` and writes only the optional cache. |
+| `-cache dir` | Reuses successful checks, per-function native assembly and eligible passing test results across processes. Use a private directory. See [Incremental compilation](Backend.md#incremental-compilation). |
 | `-memory` | Runs the compile-time memory checker. Warnings do not change the exit code. |
 | `-debug` | Emits DWARF debug information for `gdb` and `lldb` (see [Debugging](#debugging)), or the names of the functions in a WebAssembly module. |
 | `-keep` | Keeps the `.s` file, and the `.o` file produced by `-debug` on macOS. |
@@ -85,7 +86,7 @@ flagc [run|test] file.flg folder ... [-o program] [-shared] [-keep] [-check] [-m
 | `-overlay file`, `-at file:line:column` | Editor and tooling support (see [Editor support](#editor-support)). |
 | `-timeout seconds` | Per-test timeout for `flagc test`, from `1` to `2000000` seconds (about 23 days). Default is `10`. |
 | `-version` | Prints the compiler version and the commit it was built from. |
-| `-docs` | Prints the folder that holds the documentation of this version (`Overview.md`, `Reference.md`, `Library.md`) and exits, with no input file. In a clone of the repository that is `bin/../docs`. Otherwise it is the `docs` folder inside the cache folder of the library (see [Standard library location](#files-folders-and-the-library)), written from the `flagc` binary the first time and again if it is deleted. Search it with your own tools: `grep -n '^## ' "$(flagc -docs)/Reference.md"`. |
+| `-docs` | Prints the folder that holds the documentation of this version (`Overview.md`, `Reference.md`, `Library.md`, `Backend.md`) and exits, with no input file. In a clone of the repository that is `bin/../docs`. Otherwise it is the `docs` folder inside the cache folder of the library (see [Standard library location](#files-folders-and-the-library)), written from the `flagc` binary the first time and again if it is deleted. Search it with your own tools: `grep -n '^## ' "$(flagc -docs)/Reference.md"`. |
 | `-cc ...` | Forwards every following argument verbatim to the C compiler until the `--` of `run` or `test` (`.c`, `.o`, `.a`, `-l`, `-static`, and so on). A second `-cc` is forwarded too. |
 
 Colors on `error:`, `warning:`, and `note:` are emitted only when stderr is a terminal, and never when the `NO_COLOR` environment variable is set.
@@ -134,7 +135,7 @@ error: cannot run cc: No such file or directory; flagc links using a C compiler 
   - `$HOME/.cache/flag/<version>-<number>`
   - `/tmp/flag/<version>-<number>`
 
-  The `<number>` hash changes whenever the library or the documentation changes. A standalone `flagc` binary therefore works on its own, while keeping `lib/` next to it lets you inspect or edit the library.
+  The `<number>` hash changes whenever the library or the documentation changes. If the cached `core.flg` is missing or empty, Flag restores missing and empty library files. Running `-docs` also restores missing and empty documentation files. A standalone `flagc` binary therefore works on its own, while keeping `lib/` next to it lets you inspect or edit the library.
 - **Quoted `use` (local packages)**: `use "vendor/vec"` loads every `.flg` file directly inside that directory (not subdirectories) as part of the program. Paths use `/` and are resolved relative to the file containing the `use` (or may be absolute). The last directory segment names the module, so one of its files must declare `module vec` (see [Modules](#modules)). A directory referenced from multiple files, or also passed on the command line, is loaded once. Naming a file (`use "vendor/vec.flg"`) is an error explaining where the file belongs. `flagc` never downloads packages; external code is a local folder or git submodule.
 - **Load order**: `flagc` loads `core`, the command-line files and folders, the folders from quoted `use` declarations (transitively), and finally standard library modules. When a program file writes `use something` and no program file declares `module something`, `flagc` loads `something.flg` from the standard library. Standard library files always resolve standard library modules even when the program defines a module of the same name (see [Modules](#modules)).
 - **Encoding and paths**: a leading UTF-8 BOM is skipped. A file passed twice is loaded once. Diagnostics show the paths you passed (joined with quoted `use` paths for imported folders), and display standard library paths relative to the current directory when inside it.
@@ -227,7 +228,7 @@ No type may exceed **2,305,843,009,213,693,952 bytes** ($2^{61}$), guaranteeing 
 
 `@sizeof(T)` returns an untyped integer literal, so it adapts to its target type (`n := @sizeof(Point)` is `i64`; `n: i32 = @sizeof(Point)` is `i32`). `@offset_of(T, field)` does the same for a single field of a struct or fat pointer (`@offset_of(&str, len)` is `8`; for nested structs, write `@offset_of(Car.motor, power)`).
 
-Structs, unions, and arrays are value types: assigning, passing, or returning them copies their bytes. Copies larger than **128 bytes** call `memcpy`. A struct, array, or union of 48 bytes or less whose address only reaches loads, stores, copies, and constant offsets lives in registers, piece by piece, on every target, also through the copies that an inlined call makes and when a function returns it. So does one of up to 512 bytes when the code reads at most 8 of its pieces, and code that reads a copy reads the original when nothing changes it in between. With `-debug` they stay in memory. In a positional struct literal (`V{1.5, 2.5}`, not named `V{x = 1.5, y = 2.5}`), adjacent sub-8-byte constant numbers, `bool`s, and enums that fall within one 8-byte word are packed into a single 8-byte store so subsequent copies avoid store-forwarding stalls; words containing runtime values are stored field by field.
+Structs, unions, and arrays are value types: assigning, passing, or returning them copies their bytes. Assignments preserve the source bytes even when the two regions overlap. Native copies larger than **128 bytes** use `memmove` when the compiler cannot eliminate the copy. A struct, array, or union of 48 bytes or less whose address only reaches loads, stores, copies, and constant offsets lives in registers, piece by piece, on every target, also through the copies that an inlined call makes and when a function returns it. So does one of up to 512 bytes when the code reads at most 8 of its pieces, and code that reads a copy reads the original when nothing changes it in between. With `-debug` they stay in memory. In a positional struct literal (`V{1.5, 2.5}`, not named `V{x = 1.5, y = 2.5}`), adjacent sub-8-byte constant numbers, `bool`s, and enums that fall within one 8-byte word are packed into a single 8-byte store so subsequent copies avoid store-forwarding stalls; words containing runtime values are stored field by field.
 
 ### Structs
 
@@ -1324,7 +1325,7 @@ Every function preserves frame pointers, and a function table maps return addres
 - **Runtime negative indexes**: always out of bounds (`flag: index -1 out of bounds for length 2`). Because `%` keeps the left sign, wrap with `l[(i + n - 1) % n]` rather than `l[(i - 1) % n]`. Bounds checks use a single unsigned comparison for any integer index type.
 - **Custom types and library positions**: user `operator []` / `operator [:]`, `insert`, `remove`, `swap`, and `ring`'s `operator []` receive negative indexes as written (library functions panic on negative positions).
 - **Slicing**: `s[a:b]` requires `a <= b <= len` (after resolving compile-time negative bounds), reporting `a` and `b` as written. Open bounds default to `0` (`s[:b]`) and `len` (`s[a:]`, `s[:]`); on user types without a `len` field, `x[a:]` fails with `open slice x[a:] requires a 'len' field on Grid; specify the end bound explicitly`. Compiler-inserted bounds (`len` or end-relative offsets) adapt to the other bound (promoting both to `i64` if either is signed, so `s[i:]`, `s[u:-1]` for `u: u8`, and `s[-3:]` all work). Slicing a list, a slice, or an array gives a `&listslice`, slicing a view gives a view, and slicing a constant array gives a `&listview` of the static data.
-- **Bounds-check elision**: checks on `a[i]` for an `array` are omitted when `i` is a valid compile-time index (including negative from end), or when `i` is the unmodified loop variable of a literal range fitting inside `a`.
+- **Bounds-check elision**: checks on `a[i]` for an `array` are omitted when `i` is a valid compile-time index (including negative from end), or when `i` is the unmodified loop variable of a literal range fitting inside `a`. The backend can also remove a check when it proves the index starts at zero, stays below the same length and advances by one (see [Backend optimizations](Backend.md)).
 
 ## Constants and contexts
 
@@ -1941,7 +1942,9 @@ gdb ./main
 
 ## Tests
 
-`flagc test` compiles all test functions in the input files (and any packages loaded via quoted `use`, excluding the standard library) into a test binary and runs them.
+`flagc test` compiles all test functions in the input files (and any packages loaded via quoted `use`, excluding the standard library) into a test binary. Each active test must have a unique qualified name on the selected target.
+
+By default every selected test runs. With `flagc test src -cache .flag-cache`, the compiler can reuse a pass for a small, deterministic test when the test body, all callees and shared inputs still match. A test that reads the environment or a file runs again. The summary includes reused passes and shows their count in parentheses. See [Incremental tests](Backend.md#incremental-tests) for the exact limits.
 
 - **Test discovery**: a test is any non-generic `func test_name()` with no parameters and no return value. Functions starting with `test_` that take parameters or return a value are treated as ordinary helpers. Files with no tests fail:
 
@@ -2348,6 +2351,8 @@ error: unexpected end of line; expected ':'
 
 `./test.sh` also type-checks every file in `examples/`. It runs one test per core (`JOBS=1 ./test.sh build/flagc` runs one at a time), each in a `test.sh` of its own that writes what it found to `build/tests/name.report`, and prints those reports in order.
 
+For repeated local runs, `./test.sh build/flagc -cache build/test-cache` uses Python 3 when available to reuse matching compiler diagnostics. It compares the compiler executable, test scripts, standard library modules, source and expected diagnostic byte for byte. Even an unimported module can change a suggestion. Only successful single-file `.err` cases without imports, embedded files, extra arguments or environment settings qualify. Executables, warnings and examples still run. Omit `-cache` for a complete run, including before a release.
+
 `./test.sh build/flagc windows-x86_64`, with `CC` set to a cross compiler such as `zig cc -target x86_64-windows-gnu`, builds each test for that target and runs it, which under WSL starts each `.exe` through interop. It skips the tests that start `flagc` itself, those whose error repeats the command line, and the `gdb` ones. From a WSL folder a few tests cannot pass: `cmd.exe` refuses a UNC folder, Unix tools like `printf` are missing, and the standard output and error arrive through separate pipes, out of order. Likewise, `CC=riscv64-linux-gnu-gcc QEMU_LD_PREFIX=/usr/riscv64-linux-gnu ./test.sh build/flagc linux-riscv64` builds each test for `riscv64` and runs it under QEMU, which `binfmt_misc` starts for each `riscv64` program, as CI does. With a recent `riscv64` glibc, such as the one of Ubuntu 26.04, `thread_stack_overflow` and `thread_stack_big_frame` cannot pass there: that glibc guards each thread's stack with `madvise(MADV_GUARD_INSTALL)`, which QEMU accepts and ignores, so CI leaves both out.
 
 `./test.sh build/flagc android-arm64`, with `ANDROID_NDK_HOME` set, runs each test on the phone that `adb` sees, from `/data/local/tmp/flag`; `android-x86_64` does it on an emulator. `tests/android/apps.sh build/flagc tests/android/app.flg tests/gpudraw_target.flg` runs the tests it is given as apps, with a window, and compares what they print in the log of the system.
@@ -2360,6 +2365,7 @@ Files in `src/backend/`:
 
 - `src/backend/fn.flg`: function representation (blocks, temporaries, phis, immediates, and temporary sets), instruction definitions, block ordering, dominators and loops, SSA construction and invariant checks, and `lower`, which cuts a frontend function into basic blocks.
 - `src/backend/opt.flg`: target-independent optimizations.
+- `src/backend/loops.flg`: bounds proofs and vector reductions.
 - `src/backend/regs.flg`: liveness analysis, spilling, register allocation, and parallel moves between blocks.
 - `src/backend/amd64.flg`, `src/backend/arm64.flg`, `src/backend/rv64.flg`: per-architecture calling conventions, instruction selection, and assembly emission (`amd64` for System V, Apple, and Windows; `arm64` for Linux and Apple; `rv64` for Linux).
 - `src/backend/asm.flg`: pass pipeline, program data emission, and assembly epilogue.
@@ -2379,17 +2385,18 @@ Files in `src/backend/`:
    - `number_values`: merges identical computations and folds constants.
    - `simplify_flow`: merges basic blocks.
    - `move_code`: hoists or sinks instructions to the least frequently executed valid block.
+   - `in_bounds`: proves some loop index checks redundant (skipped under `-debug`).
    - `convert_ifs` (on `amd64` and WebAssembly): converts value-selecting `if`s into `select` instructions.
-3. `hoist_thread_data`: on macOS and Windows, where resolving thread-local addresses costs a call or lookup, computes each thread-data address once per function.
+3. `reduce_loop` can vectorize integer reductions on x86-64 and ARM64 outside `-debug`. `call_copies` turns large copies into calls to `memmove`. On macOS, Windows and shared Android libraries, `hoist_thread_data` computes each thread-data address once per function.
 4. `lower_calls`: applies the target calling convention to parameters, calls, and returns.
-5. `simplify`: lowers power-of-two divisions to shifts, copies of up to 128 bytes to loads and stores (`call_copies` made the longer ones calls to `memcpy`), and jump tables to target-address loads.
+5. `simplify`: replaces multiplications and divisions by powers of two with shifts where possible, uses scaled reciprocals for other constant 32-bit divisors, lowers copies of up to 128 bytes to loads and stores, and lowers jump tables to target-address loads.
 6. `select`: selects target instructions, addressing modes, and fixed-register constraints.
 7. `fill_live`, `fill_loops`, `fill_costs`, and `spill`: moves temporaries that do not fit in registers to the stack, keeping values needed soonest in registers.
 8. `assign_registers`: assigns hardware registers to temporaries and inserts parallel moves on block edges.
 9. `skip_jumps`: removes jump-only blocks and lays blocks out in reverse postorder (or source order under `-debug`).
 10. `emit_function`: writes the assembly.
 
-WebAssembly runs passes 1 and 2 plus the power-of-two division step of pass 5, and `src/wasm.flg` emits the module from that SSA (see [WebAssembly](#webassembly)).
+WebAssembly runs passes 1 and 2 plus the power-of-two arithmetic of pass 5, and `src/wasm.flg` emits the module from that SSA (see [WebAssembly](#webassembly)).
 
 Every pass runs in time and memory close to linear in function size, so long `elif` chains, `switch`es with thousands of cases, and large array literals avoid quadratic slowdowns.
 

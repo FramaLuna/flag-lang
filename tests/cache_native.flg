@@ -1,0 +1,46 @@
+use fs
+use os
+
+func run_case(path: &strview, source: &strview, expected: &strview, reuse: &strview = ""):
+    trust write_file(path, source)
+    compiler := env("FLAGC") ifnull "build/flagc"
+    code, said := trust run_with_output(ptr(["env", "FLAG_CACHE_STATS=1", compiler, "run", path, "-cache", path + ".cache"]))
+    defer free(said)
+    line := trust find(view(said), "\n")
+    assert code == 0 and said[line + 1:] == expected
+    words := split(said[:line], " ")
+    hits := trust parse_int(words[3])
+    total := trust parse_int(words[5])
+    if reuse == "all":
+        assert hits == total and total > 0
+    if reuse == "some":
+        assert 0 < hits and hits < total
+
+func main():
+    path := file_dir(args()[0]) + "cached.flg"
+    head := "inline func value() -> i64:\n    return "
+    tail := "\nfunc main():\n    print(value())\n"
+    run_case(path, head + "1" + tail, "1\n")
+    run_case(path, head + "1" + tail, "1\n", "all")
+    run_case(path, head + "42" + tail, "42\n", "some")
+    fields := "type Pair:\n    first: i64\n    second: "
+    access := "\nnoinline func value(p: Pair) -> i64:\n    return i64(p.second)\nfunc main():\n    print(value(Pair{1, 255}))\n"
+    run_case(path, fields + "u8" + access, "255\n")
+    run_case(path, fields + "i64" + access, "255\n")
+    run_case(path, "func main():\n    print(\"abcd\".len)\n", "4\n")
+    run_case(path, "func main():\n    print(\"abcde\".len)\n", "5\n")
+    run_case(path, "func main():\n    print(2.5)\n", "2.5\n")
+    run_case(path, "func main():\n    print(8.5)\n", "8.5\n")
+    compiler := env("FLAGC") ifnull "build/flagc"
+    for name in ["flag.sv.999999999", "flag.sv.foo"]:
+        trust write_file(path, "extern \"c\":\n    func value() -> i32 = \"" + name + "\"\nfunc main():\n    print(value())\n")
+        code := trust run(ptr(["env", "CC=true", compiler, path, "-cache", path + ".cache", "-target", "linux-x86_64", "-o", path + ".exe", "-keep"]))
+        assert code == 0
+        assert contains(view(trust read_file(path + ".exe.s")), name)
+    trust write_file(path, "use os\nfunc test_again():\n    assert (env(\"RUN_AGAIN\") ifnull \"\") == \"yes\"\n")
+    for option in ["yes", "no", "yes"]:
+        code, said := trust run_with_output(ptr(["env", "RUN_AGAIN=" + option, compiler, "test", path, "-cache", path + ".cache"]))
+        defer free(said)
+        assert (code == 0) == (option == "yes")
+        assert contains(said, "1 failed" if option == "no" else "1 passed")
+    print("ok")

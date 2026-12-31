@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-version=0.9.0
+version=0.10.0
 cc=${CC:-cc}
 mkdir -p build/embed
 case $(uname -m) in aarch64|arm64) machine=arm64 ;; riscv64) machine=riscv64 ;; *) machine=x86_64 ;; esac
@@ -29,6 +29,7 @@ MINGW*|MSYS*|CYGWIN*)
 esac
 target=$system-$machine
 stamp=$(cat lib/* docs/*.md | cksum | cut -d' ' -f1)
+sources=$(cksum src/*.flg src/backend/*.flg | tr '\n' ' ')
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 {
     echo ".section $section"
@@ -65,6 +66,7 @@ commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
     echo "}"
     echo "const char *flag_version(void) { return \"$version ($commit)\"; }"
     echo "const char *flag_stamp(void) { return \"$version-$stamp\"; }"
+    echo "const char *flag_sources(void) { return \"$sources\"; }"
     echo "const char *flag_target(void) { return \"$target\"; }"
 } > build/embed/index.c
 $cc -c build/embed/files.s -o build/embed/files.o

@@ -1,0 +1,39 @@
+type Shifted:
+    pad: u8
+    bytes: array[u8, 17]
+
+type Buffer:
+    data: array[u8, 18]
+    head: array[u8, 17] @data
+    shifted: Shifted @data
+
+noinline func slide(b: *Buffer):
+    b.shifted.bytes = b.head
+
+noinline func move(src: *$T, dst: *$T):
+    dst.* = src.*
+
+func main():
+    b: Buffer
+    for i in 0..18:
+        b.data[i] = u8(i)
+    slide(ptr(b))
+    print(b.data)
+    move(ptr(b.shifted.bytes), ptr(b.head))
+    print(b.data)
+    a: array[u8, 132]
+    for i in 0..132:
+        a[i] = u8(i)
+    move(ptr(a[0]) as *array[u8, 127], ptr(a[3]) as *array[u8, 127])
+    for i in 0..127:
+        assert a[i + 3] == u8(i)
+    move(ptr(a[3]) as *array[u8, 129], ptr(a[0]) as *array[u8, 129])
+    for i in 0..127:
+        assert a[i] == u8(i)
+    assert a[127] == 130 and a[128] == 131
+    move(ptr(a[0]) as *simd[u8, 32], ptr(a[16]) as *simd[u8, 32])
+    for i in 0..32:
+        assert a[i + 16] == u8(i)
+    move(ptr(a[16]) as *simd[u8, 32], ptr(a[0]) as *simd[u8, 32])
+    for i in 0..32:
+        assert a[i] == u8(i)

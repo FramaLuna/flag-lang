@@ -13,6 +13,10 @@ WIDE = 128 # numbers a range of literal cases holds at most for a switch to sear
 func gen_program(check: bool, testing: bool) -> Fail?:
     comp.entry = NONE # a type checks its defaults when it is made, and they can call functions before main is found
     comp.settler = NONE
+    if cache.changed != 0:
+        try instantiate(cache.changed, 0)
+        try gen_from(0)
+        return null
     for k in 1..comp.syms.len:
         if comp.nodes[comp.syms[k].node].kind == Void:
             comp.syms[k].type = try make_type(k, [], false, comp.tokens[comp.nodes[comp.syms[k].node].tok].at)
@@ -97,9 +101,18 @@ func gen_program(check: bool, testing: bool) -> Fail?:
         return Fail
     if testing: # the table that run_test reads
         table: &list[Piece] = heap([])
+        sites: &map[&strview, i64] = heap({})
         append(table, Piece{kind = Number, size = 8, n = comp.tests.len})
         for n, k in comp.tests:
-            define(Data{name = "$flag.test." + n}, ptr([Piece{kind = Text, text = test_name(k)}, Piece{kind = Number, size = 1}]))
+            name := test_name(k)
+            at := comp.tokens[comp.nodes[comp.syms[k].node].tok].at
+            other := sites[name]
+            if other is i64:
+                failed := fail("test " + name + " is declared more than once for this target; give the tests different names or mutually exclusive 'where' conditions", at)
+                note("other declaration of " + name + " is here", other)
+                return failed
+            put(sites, name, at)
+            define(Data{name = "$flag.test." + n}, ptr([Piece{kind = Text, text = name}, Piece{kind = Number, size = 1}]))
             append(table, Piece{kind = Address, text = comp.data[-1].name})
             append(table, Piece{kind = Address, text = comp.insts[try instantiate(comp.syms[k].node, 0)].name})
         define(Data{name = "$flag.tests"}, table)
@@ -369,7 +382,7 @@ func gen_from(from: i64) -> i64|Fail:
         i := trust pop(pending)
         inst := comp.insts[i]
         f := inst.node
-        if f != 0 and body(f) == 0:
+        if cache.changed != 0 and f != cache.changed or f != 0 and body(f) == 0:
             continue
         comp.blame = 0
         if inst.count > 0:
@@ -388,6 +401,14 @@ func gen_from(from: i64) -> i64|Fail:
         comp.at = inst.at
         if f != 0:
             comp.at = comp.tokens[comp.nodes[f].tok].at
+        if cache.reuse.len > 0:
+            calls := cache.reuse[f]
+            if calls is &list[Dependency]:
+                for call in calls:
+                    try instantiate(comp.syms[call.sym].node, call.at)
+                cache.hits += 1
+                close_frame(saved)
+                continue
         made := open_proc(inst.name, f, i, inst.export)
         if f == 0 and inst.ret == VOID:
             shape := comp.types[comp.binds[-1].type]
@@ -631,7 +652,10 @@ func gen_from(from: i64) -> i64|Fail:
                 return fail("lane-wise 'operator " + name + "' for " + comp.types[target].name + " and " + comp.types[right].name + " is built into the language and cannot be redeclared", comp.at)
         if name == "not" and (target == BOOL or integer(target) or comp.types[target].kind == Simd):
             return fail("'operator not' on " + comp.types[target].name + " is built into the language and cannot be redeclared", comp.at)
+        if cache.bodies.len > 0 and inst.count == 0:
+            cache.recording = cache.bodies[f] ifnull 0
         try statements(body(f))
+        cache.recording = 0
         if comp.live:
             comp.at = comp.tokens[comp.nodes[f].tok].at
             if comp.ret == NEVER:
@@ -2715,6 +2739,9 @@ func operation(n: i64, want: i64) -> Value|Fail:
                     while unclosed(sign + 1, last) > 0 or unclosed(last + 1, last + 1) > 0: # f() has no node for its brackets
                         last += 1
                     return fail("'" + o + "' has lower precedence than '" + text(right) + "', mixing " + comp.types[l.type].name + " with a bool; parenthesize it: (" + excerpt(first, sign - 1) + ") " + excerpt(sign, last), comp.tokens[word].at)
+            if cache.recording != 0 and contains(ptr(["-", "*", "and", "or", "xor", "==", "!=", "<", "<=", ">", ">="]), o):
+                cache_operand(k + 1, r)
+                cache_operand(right, l)
             l = try binary(o, l, r, comp.tokens[word].at)
     return l
 
@@ -3640,6 +3667,10 @@ func concat(n: i64, into: Value, first: i64) -> Value|Fail:
         inner := comp.body.len
         calling := comp.calls
         w := try value(parts[k], try awaited(parts[k], "+", "", ptr([v]), ptr(["", ""])))
+        if cache.recording != 0:
+            cache_operand(parts[k], v)
+            if k == 1:
+                cache_operand(parts[0], w)
         if comp.calls != calling:
             v = ahead(v, inner, comp.body.len)
         k += 1
@@ -4310,7 +4341,10 @@ func run_defers(from: i64) -> Fail?:
             if fails(closed.type):
                 return fail("'operator with' on " + comp.types[d.subject.type].name + " can return an error, which 'with' would discard; close it manually and handle the error", at)
         else:
+            recording := cache.recording
+            cache.recording = 0
             try statement(d.node, "deferred statement discards an error that 'defer' cannot propagate; explicitly ignore it with 'defer _ = ...' or run it without 'defer' and handle the error")
+            cache.recording = recording
         given := local_of(d.node + 1) if comp.nodes[d.node].kind == Assign else 0
         if given != 0:
             comp.vars[declaration(text(d.node + 1))].unread = comp.nodes[d.node + 1].tok if must_read(comp.vars[given - 1].type) else 0
@@ -4606,8 +4640,11 @@ func blit(from: Arg, to: Arg, t: i64):
     if from.kind == to.kind and from.n == to.n:
         return
     if comp.types[t].kind == Simd and vectors():
-        for half in 0..comp.types[t].size / 16:
-            add(Ins{op = Ostorevector, a = op1(Vector, Oload, offset(from, 16 * half)), b = offset(to, 16 * half)}) # a slot only loaded and stored whole becomes a register
+        lo := op1(Vector, Oload, from)
+        if comp.types[t].size == 32:
+            hi := op1(Vector, Oload, offset(from, 16))
+            add(Ins{op = Ostorevector, a = hi, b = offset(to, 16)})
+        add(Ins{op = Ostorevector, a = lo, b = to})
         return
     size := i64(comp.types[t].size)
     if size < 1 << 28: # what an Oblit counts
@@ -4617,7 +4654,7 @@ func blit(from: Arg, to: Arg, t: i64):
     append(comp.passes, Pass{Int64, to, false, VOID})
     append(comp.passes, Pass{Int64, from, false, VOID})
     append(comp.passes, Pass{Int64, int_arg(size), true, VOID})
-    add(Ins{op = Ocall, cls = Int64, to = u32(temp().n), a = global("$memcpy"), first = u32(first), count = 3, shape = t, copy = true})
+    add(Ins{op = Ocall, cls = Int64, to = u32(temp().n), a = global("$memmove"), first = u32(first), count = 3, shape = t, copy = true})
 
 func holds_pointer(t: i64) -> bool:
     ty := comp.types[t]

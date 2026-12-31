@@ -1,0 +1,96 @@
+packed type Unaligned:
+    pad: u8
+    h: u16
+    w: u32
+    l: u64
+    gap: array[u8, 250]
+    far_w: u32
+    far_l: u64
+
+type BigFrame:
+    head: array[u8, 4120]
+    a: i32
+    b: i64
+    tail: array[u8, 33000]
+    c: i32
+    d: i64
+
+func read_neg(p: *byte, p4: *byte, p1: *byte, pv: *byte) -> i64:
+    s := ((p - 8) as *i64).* + ((p - 256) as *i64).* + ((p - 264) as *i64).*
+    s += i64(((p4 - 4) as *i32).* + ((p4 - 256) as *i32).* + ((p4 - 260) as *i32).*)
+    s += i64((p1 - 1).* + (p1 - 256).* + (p1 - 257).*)
+    v := ((pv - 16) as *simd[i32, 4]).* + ((pv - 256) as *simd[i32, 4]).* + ((pv - 272) as *simd[i32, 4]).*
+    return s + i64(v[0] + v[1] + v[2] + v[3])
+
+func write_neg(p: *byte, p4: *byte, pv: *byte):
+    ((p - 8) as *i64).* = 11
+    ((p - 256) as *i64).* = 22
+    ((p - 264) as *i64).* = 33
+    ((p4 - 4) as *i32).* = 4
+    ((p4 - 256) as *i32).* = 5
+    ((p4 - 260) as *i32).* = 6
+    ((pv - 16) as *simd[i32, 4]).* = [1, 2, 3, 4]
+    ((pv - 256) as *simd[i32, 4]).* = [5, 6, 7, 8]
+    ((pv - 272) as *simd[i32, 4]).* = [9, 10, 11, 12]
+
+func sum_indexed(b: &listview[u8], h: &listview[u16], w: &listview[u32], l: &listview[i64], v: &listview[simd[i32, 4]]) -> i64:
+    s := 0
+    acc: simd[i32, 4] = [0, 0, 0, 0]
+    for i in 0..8:
+        s += i64(b[i]) + i64(h[i]) + i64(w[i]) + l[i]
+        acc += v[i]
+    return s + i64(acc[0] + acc[3])
+
+func touch_unaligned(u: *Unaligned) -> u64:
+    u.pad = 1
+    u.h = 0x1234
+    u.w = 0x56789abc
+    u.l = 0x1122_3344_5566_7788
+    u.far_w = 0xdeadbeef
+    u.far_l = 0x0102_0304_0506_0708
+    return u64(u.pad) + u64(u.h) + u64(u.w) + u.l + u64(u.far_w) + u.far_l
+
+func bump_field(x: *i64):
+    x.* += 7
+
+func big_frame_test(v: i64) -> i64:
+    f: BigFrame
+    f.a = i32(v)
+    f.b = v * 2
+    f.c = i32(v * 3)
+    f.d = v * 4
+    bump_field(ptr(f.b))
+    bump_field(ptr(f.d))
+    return i64(f.a) + f.b + i64(f.c) + f.d
+
+func many_args(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i32, a10: u16, a11: u8, f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64, f6: f64, f7: f64, f8: f64, f9: f32) -> i64:
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + i64(a9) + i64(a10) + i64(a11) + i64(f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f64(f9))
+
+func main():
+    arr8: array[i64, 40]
+    arr4: array[i32, 70]
+    arr1: array[u8, 260]
+    arrv: array[simd[i32, 4], 20]
+    arr1[259 - 1] = 1
+    arr1[259 - 256] = 2
+    arr1[259 - 257] = 3
+    write_neg(ptr(arr8[39]) as *byte, ptr(arr4[69]) as *byte, ptr(arrv[19]) as *byte)
+    print(read_neg(ptr(arr8[39]) as *byte, ptr(arr4[69]) as *byte, ptr(arr1[259]) as *byte, ptr(arrv[19]) as *byte))
+
+    b: array[u8, 8]
+    h: array[u16, 8]
+    w: array[u32, 8]
+    l: array[i64, 8]
+    v: array[simd[i32, 4], 8]
+    for i in 0..8:
+        b[i] = u8(i + 1)
+        h[i] = u16((i + 1) * 10)
+        w[i] = u32((i + 1) * 100)
+        l[i] = (i + 1) * 1000
+        v[i] = [i32(i), 0, 0, i32(i * 2)]
+    print(sum_indexed(b[:], h[:], w[:], l[:], v[:]))
+
+    u: Unaligned
+    print(hex(touch_unaligned(ptr(u))))
+    print(big_frame_test(10))
+    print(many_args(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0))
