@@ -1,24 +1,21 @@
-const page = document.body.dataset.page
 const main = document.querySelector('main')
 const sidebar = document.querySelector('#sidebar')
 const menu = document.querySelector('#menu')
 const outline = document.querySelector('#outline')
-const all = document.querySelector('#all')
-const pager = document.querySelector('.pager')
-const guide = page === 'Guide'
-const markdown = sidebar.querySelector('.resources a')
-const book = main.querySelector('.level1')
-const chapters = page === 'Installation' ? [] :
-    [...main.querySelectorAll(guide ? ':scope > .level1' : ':scope > .level1 > .level2:not(#contents)')]
-const label = section => section.firstElementChild.textContent
-const home = sidebar.querySelector(`a[href="${page}.html"]`)
-const title = document.title
+const page = document.body.dataset.page
 
-function link(href, text) {
-    const a = document.createElement('a')
-    a.href = href
-    a.textContent = text
-    return a
+function followBookmark() {
+    const hash = location.hash
+    if (!hash) return
+    const full = page + '-all.html'
+    if (hash === '#all') location.replace(full)
+    else if (hash.startsWith('#all/')) location.replace(full + '#' + hash.slice(5))
+    else if (!document.getElementById(hash.slice(1))) location.replace(full + hash)
+}
+
+if (page) {
+    followBookmark()
+    window.addEventListener('hashchange', followBookmark)
 }
 
 function toggleMenu(open) {
@@ -32,154 +29,21 @@ sidebar.onclick = event => {
     if (event.target.closest('a')) toggleMenu(false)
 }
 
-if (!guide && chapters.length) {
-    const list = document.createElement('div')
-    list.className = 'chapters'
-    for (const part of chapters) {
-        list.append(link('#' + part.id, label(part)))
-    }
-    home.after(list)
-}
-
-const groups = {
-    Overview: {
-        'First steps': 'hello-world comments variables-and-assignments literals constants operators',
-        'Working with data': 'types strings arrays lists maps simd',
-        'Writing programs': 'control-flow functions error-handling modules contexts threads',
-        'Memory': 'pointers fat-pointers arenas memory-safety',
-        'Building and linking': 'the-standard-library calling-c compiling'
-    },
-    Library: {
-        'Core': 'how-to-read-this core text lists-listslices-and-listviews maps memory threads',
-        'Files and systems': 'fs os net apk system-and-gpu-bindings',
-        'Data and math': 'json math utf8 bitset ring',
-        'Graphics and input': 'image font gpudraw window gamepad',
-        'Sound and video': 'audio sound video'
-    },
-    Reference: {
-        'Language rules': 'syntax numbers conversions operators control-flow iteration',
-        'Types and functions': 'types-in-memory unions-and-narrowing functions-and-calls generics-and-where errors simd',
-        'Program structure': 'modules constants-and-contexts memory threads calling-c libraries',
-        'Using the compiler': 'the-command-line files-folders-and-the-library platforms the-memory-checker debugging tests editor-support diagnostics',
-        'Implementation': 'how-the-compiler-works building-the-compiler rough-edges'
-    },
-    Backend: {
-        'Code generation': 'counted-loops arithmetic-copies-and-registers',
-        'Faster rebuilds': 'incremental-compilation incremental-tests'
-    }
-}[page]
-const directory = document.createElement('div')
-if (groups) {
-    directory.className = 'directory'
-    const remaining = new Set(chapters.filter(c => c.id !== 'contents'))
-    for (const [name, ids] of Object.entries(groups)) {
-        const group = document.createElement('div')
-        const heading = document.createElement('h2')
-        heading.textContent = name
-        group.append(heading)
-        for (const id of ids.split(' ')) {
-            const section = document.getElementById(id)
-            if (!section) continue
-            group.append(link('#' + id, label(section)))
-            remaining.delete(section)
-        }
-        if (group.childElementCount > 1) directory.append(group)
-    }
-    for (const section of remaining) directory.append(link('#' + section.id, label(section)))
-    book.after(directory)
-    if (page === 'Library') {
-        const imports = book.querySelector(':scope > p + p')
-        if (imports) {
-            const details = document.createElement('details')
-            const summary = document.createElement('summary')
-            summary.textContent = 'How to import a module'
-            imports.replaceWith(details)
-            details.append(summary, imports)
-        }
-    }
-}
+const active = sidebar.querySelector('[aria-current]')
+if (active) sidebar.scrollTop = Math.max(0, active.offsetTop - sidebar.clientHeight / 2)
 
 const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
         if (!entry.isIntersecting) continue
         for (const a of outline.querySelectorAll('a')) {
-            a.classList.toggle('here', a.hash.replace(/^#all\//, '#') === '#' + entry.target.parentElement.id)
+            a.classList.toggle('here', a.hash === '#' + entry.target.parentElement.id)
         }
     }
 }, {rootMargin: '-80px 0px -60% 0px'})
 
-function navigate() {
-    const full = location.hash === '#all' || location.hash.startsWith('#all/')
-    const target = document.getElementById(location.hash.slice(full ? 5 : 1))
-    const prefix = full ? '#all/' : '#'
-    if (main.dataset.full !== String(full)) {
-        for (const a of main.querySelectorAll('a[href^="#"]:not(.top)')) {
-            a.href = prefix + a.hash.replace(/^#(all\/)?/, '')
-        }
-        main.dataset.full = full
-    }
-    let part = chapters.find(chapter => chapter.contains(target))
-    if (!part && (guide || page === 'Changelog')) part = chapters[0]
-    directory.hidden = full || !!part
-    for (const chapter of chapters) {
-        chapter.hidden = !full && chapter !== part
-        chapter.classList.toggle('reading', !full && chapter === part && !guide)
-    }
-    if (!guide && chapters.length) {
-        for (const node of book.children) {
-            if (node.matches('section:not(#contents)')) continue
-            node.hidden = !full && (!!part || node.matches('ul, #contents, hr'))
-        }
-    }
-    const active = full || !part || part.id === 'quickstart' ? home :
-        [...sidebar.querySelectorAll('a')].find(a => a.hash === '#' + part.id)
-    sidebar.querySelector('[aria-current]')?.removeAttribute('aria-current')
-    active.setAttribute('aria-current', 'page')
-    if (active.offsetTop < sidebar.scrollTop || active.offsetTop + 45 > sidebar.scrollTop + sidebar.clientHeight) {
-        sidebar.scrollTop = active.offsetTop - sidebar.clientHeight / 3
-    }
-
-    const current = full ? main : part || book
-    markdown.href = part && !full && !guide && page !== 'Changelog' ? page + '-' + part.id + '.md' : page + '.md'
-    document.title = part && !full ? label(part) + ' · ' + title : title
-    observer.disconnect()
-    outline.replaceChildren()
-    const headings = full ? chapters : [...current.querySelectorAll(':scope > section:not([hidden])')]
-    if (headings.length) {
-        const caption = document.createElement('h2')
-        caption.textContent = 'On this page'
-        outline.append(caption)
-        for (const section of headings) {
-            outline.append(link(prefix + section.id, label(section)))
-            observer.observe(section.firstElementChild)
-        }
-    }
-    all.hidden = !chapters.length
-    const unit = page === 'Changelog' ? 'version' : guide ? 'guide' : 'chapter'
-    all.textContent = full ? 'Read by ' + unit : 'Show all ' + unit + 's'
-    all.onclick = () => { location.hash = full ? part?.id || '' : 'all' }
-
-    pager.replaceChildren()
-    if (!full && chapters.length) {
-        const at = chapters.indexOf(part)
-        if (at > 0) pager.append(link('#' + chapters[at - 1].id, '← ' + label(chapters[at - 1])))
-        if (at + 1 < chapters.length) {
-            const next = chapters[at + 1]
-            const a = link('#' + next.id, label(next) + ' →')
-            a.className = 'next'
-            pager.append(a)
-        }
-    }
-    if (target && main.contains(target) && (full || target !== part) && !target.hidden) target.scrollIntoView()
-    else window.scrollTo(0, 0)
+for (const a of outline.querySelectorAll('a')) {
+    observer.observe(document.getElementById(a.hash.slice(1)).firstElementChild)
 }
-
-main.querySelector('.top').onclick = event => {
-    event.preventDefault()
-    window.scrollTo(0, 0)
-}
-window.addEventListener('hashchange', navigate)
-navigate()
 
 for (const pre of main.querySelectorAll('pre.flag, pre.sh')) {
     const copy = document.createElement('button')
@@ -227,7 +91,7 @@ function find() {
         .replace(/^v(?=\d+\.)/, '').replace(/^([a-z_]\w*)\.(\w+)/, '$1 $2')
     const terms = query.split(/\s+/)
     const matches = []
-    for (const [file, id, heading, group, text] of window.flagIndex) {
+    for (const [file, id, heading, group, text, path = file] of window.flagIndex) {
         const name = heading.toLowerCase()
         const title = (file + ' ' + group + ' ' + heading).toLowerCase()
         const body = text.toLowerCase()
@@ -242,15 +106,17 @@ function find() {
         if (query === ':=' && id === 'variables-and-assignments') score += 150
         if (file === 'Guide') score += 3
         if (id.startsWith('fn-') && name === query) score += body.startsWith(query) ? 10 : 8
-        matches.push({file, id, heading, group, text, score})
+        matches.push({file, id, heading, group, text, path, score})
     }
     matches.sort((a, b) => b.score - a.score)
     results.replaceChildren()
     input.removeAttribute('aria-activedescendant')
     statusLine.textContent = !query ? 'Suggested topics' : !matches.length ? 'No results. Try a function name or a keyword.' :
         matches.length > 30 ? 'Top 30 of ' + matches.length + ' results' : matches.length + (matches.length === 1 ? ' result' : ' results')
-    for (const {file, id, heading, group, text} of matches.slice(0, 30)) {
-        const a = link(file + '.html#' + id, heading)
+    for (const {file, id, heading, group, text, path} of matches.slice(0, 30)) {
+        const a = document.createElement('a')
+        a.href = path + '.html#' + id
+        a.textContent = heading
         a.id = 'result-' + results.childElementCount
         a.setAttribute('role', 'option')
         a.tabIndex = -1
@@ -293,7 +159,6 @@ document.querySelector('#close').onclick = () => dialog.close()
 dialog.onclick = event => {
     const result = event.target.closest('a')
     if (event.target === dialog || result) dialog.close()
-    if (result?.href === location.href) navigate()
 }
 input.oninput = find
 input.onkeydown = event => {

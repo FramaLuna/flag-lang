@@ -88,6 +88,31 @@ func highlight(code: &strview) -> &strview:
             html += "<span class=\"" + kind + "\">" + token + "</span>"
     return tmp(html)
 
+type Chapter:
+    id: &strview
+    title: &strview
+    file: &strview
+    start: i64
+
+type Book:
+    html: &strview
+    chapters: &listview[Chapter]
+    titles: &map[&strview, &strview]
+    manual: bool
+
+func template(file: &strview, style: &strview, script: &strview, assets: &strview) -> &strview:
+    svg := contents("website/assets/logo.svg")
+    svg = replace(trim(svg[trust find(svg, "<svg"):]), "\n", "")
+    svg = replace(replace(replace(svg, "<", "%3C"), ">", "%3E"), "#", "%23")
+    logo := "data:image/svg+xml," + replace(replace(svg, "\"", "%22"), " ", "%20")
+    page := replace(contents("website/" + file), "@logo@", logo)
+    page = replace(page, "@style@", contents("website/assets/common.css") + contents("website/assets/" + style))
+    page = replace(page, "@script@", contents("website/assets/" + script) + contents("website/assets/prefetch.js"))
+    return replace(page, "@assets@", assets)
+
+func link(href: &strview, title: &strview) -> &strview:
+    return "<a href=\"" + href + "\">" + escape(title) + "</a>"
+
 func main():
     source := args()[1] if args().len > 1 else "."
     compiler := source + "/build/flagc"
@@ -102,7 +127,12 @@ func main():
 
     trust make_dir(SITE + "assets")
     trust make_dir(SITE + "docs")
+    for file in trust list_dir(SITE + "assets"):
+        if ends_with(file, ".css") or ends_with(file, ".js") or not path_exists("website/assets/" + file):
+            trust remove_file(SITE + "assets/" + file)
     for file in trust list_dir("website/assets"):
+        if ends_with(file, ".css") or ends_with(file, ".js"):
+            continue
         data := trust read_file("website/assets/" + file)
         defer free(data)
         trust write_file(SITE + "assets/" + file, data)
@@ -159,7 +189,7 @@ func main():
                 append(pages, file[:-3])
                 title := "Backend optimizations and `-cache`" if file == "Backend.md" else file[:-3]
                 extra += "- [" + title + "](docs/" + file + ")\n"
-    home := replace(contents("website/index.html"), "@repo@", REPO)
+    home := replace(template("index.html", "style.css", "home.js", "assets/"), "@repo@", REPO)
     home = replace(home, "@version@", version)
     home = replace(home, "@cache@", " with <code>-cache dir</code> to reuse eligible results" if contains(pages, "Backend") else "")
     trust write_file(SITE + "index.html", replace(home, "@samples@", samples))
@@ -174,12 +204,11 @@ func main():
             if not contains(pages, file[:trust find_last(file, ".")]):
                 trust remove_file(SITE + "docs/" + file)
 
-    template := replace(contents("website/document.html"), "@version@", version)
-    nav: &str = heap("")
-    defer free(nav)
-    for name in pages[2:]:
-        nav += "<a href=\"" + name + ".html\">" + name + "</a>\n"
-    template = replace(template, "@nav@", nav)
+    document := replace(template("document.html", "docs.css", "docs.js", "../assets/"), "@version@", version)
+    library: Arena
+    defer free(library)
+    books: &list[Book] = arena(library, [])
+    targets: &map[&strview, &strview] = arena(library, {})
     examples: &str = heap("")
     defer free(examples)
     index: &str = heap("window.flagIndex = [\n")
@@ -206,23 +235,35 @@ func main():
             defer free(html)
             counts: &map[&strview, i64] = heap({})
             defer free(counts)
+            chapters: &list[Chapter] = arena(library, [])
+            titles: &map[&strview, &strview] = arena(library, {})
             chapter := ""
+            file := name
+            if manual or name == "Installation":
+                append(chapters, Chapter{"", name, name, 0})
+            level := "level1" if name == "Guide" else "level2"
             for section in split(marked, "<section id=\"")[1:]:
                 id := section[:trust find(section, "\"")]
                 lines := split(section, "\n")
                 title := plain(lines[1])
-                if contains(lines[0], "level1"):
-                    chapter = "" if name != "Guide" else title
-                    if name == "Guide" and id != "quickstart":
-                        examples += "<a href=\"Guide.html#" + id + "\">" + escape(title) + "</a>\n"
-                elif name != "Guide" and contains(lines[0], "level2"):
-                    chapter = title
+                anchor := view(arena(library, id))
+                heading := view(arena(library, title))
+                titles[anchor] = heading
+                if contains(lines[0], level) and name != "Installation":
                     if manual:
                         part += 1
-                        if id != "contents":
-                            file := "docs/" + name + "-" + id + ".md"
-                            agents += "- [" + title + "](" + file + ")\n"
-                            trust write_file(SITE + file, "## " + replace(parts[part], "](#", "](" + name + ".md#"))
+                    if id != "contents":
+                        chapter = title
+                        if chapters.len > 0:
+                            file = view(arena(library, name + "-" + id))
+                        append(chapters, Chapter{anchor, heading, file, html.len})
+                        if name == "Guide" and file != name:
+                            examples += link(file + ".html", title) + "\n"
+                        if manual:
+                            md := "docs/" + file + ".md"
+                            agents += "- [" + title + "](" + md + ")\n"
+                            trust write_file(SITE + md, "## " + replace(parts[part], "](#", "](" + name + ".md#"))
+                targets[view(arena(library, name + ".html#" + id))] = file
                 html += "<section id=\"" + lines[0] + "\n" + lines[1] + "\n"
                 text: &str = heap("")
                 defer free(text)
@@ -245,7 +286,7 @@ func main():
                             link := "fn-" + symbol
                             if count > 1:
                                 link += "-" + count
-                            index += entry(name, link, symbol, chapter, plain(line))
+                            index += entry(name, link, symbol, chapter, plain(line), file)
                             if first:
                                 html += "<td>" if cell else "<li class=\"api\">"
                             html += "<code id=\"" + link + "\""
@@ -266,16 +307,141 @@ func main():
                     html += line + "\n"
                     text += line + " "
                 if id != "contents":
-                    index += entry(name, id, title, chapter, plain(text))
+                    index += entry(name, id, title, chapter, plain(text), file)
             if manual and part + 1 != parts.len:
                 panic("chapter count differs in " + path + "; use level two headings for chapters")
-            page := replace(template, "@title@", name)
-            page = replace(page, "@examples@", examples)
-            trust write_file(SITE + "docs/" + name + ".html", replace(page, "@body@", html))
+            append(books, Book{view(arena(library, html)), chapters, titles, manual})
+
+    document = replace(document, "@examples@", examples)
+    groups := split(trim(contents("website/sections.txt")), "\n\n")
+    for i, name in pages:
+        book := books[i]
+        chapters := book.chapters
+        all := name + "-all"
+        unit := "chapter"
+        if name == "Guide":
+            unit = "guide"
+        elif name == "Changelog":
+            unit = "version"
+        nav: &str = heap("")
+        defer free(nav)
+        for other in pages[2:]:
+            nav += link(other + ".html", other) + "\n"
+            if other == name:
+                nav += "<div class=\"chapters\">"
+                for chapter in chapters:
+                    suffix := "#" + chapter.id if chapter.file == name else ""
+                    if chapter.id != "":
+                        nav += link(chapter.file + ".html" + suffix, chapter.title)
+                nav += "</div>\n"
+        base := replace(document, "@nav@", nav)
+        sidebar := trust find(base, "<nav id=")
+        for at in 0..=chapters.len:
+            with scratch():
+                full := at == chapters.len
+                if full and name == "Installation":
+                    continue
+                file := all
+                heading := name
+                markdown := name
+                body := book.html
+                pager := ""
+                toggle := ""
+                level := "level1" if name == "Guide" else "level2"
+                if full:
+                    toggle = "<a id=\"all\" href=\"" + name + ".html\">Read by " + unit + "</a>"
+                else:
+                    part := chapters[at]
+                    file = part.file
+                    if name != "Installation":
+                        toggle = "<a id=\"all\" href=\"" + all + ".html\">Show all " + unit + "s</a>"
+                    if at > 0:
+                        prev := chapters[at - 1]
+                        pager = link(prev.file + ".html", "← " + prev.title)
+                    if at + 1 < chapters.len:
+                        next := chapters[at + 1]
+                        pager += "<a class=\"next\" href=\"" + next.file + ".html\">" + escape(next.title) + " →</a>"
+                    if book.manual and at == 0 and chapters.len > 1:
+                        intro := split(split(body[:chapters[1].start], "<ul>")[0], "<section id=\"contents\"")[0]
+                        if name == "Library":
+                            summary := (trust find(intro, "</p>")) + 4
+                            intro = intro[:summary] + "<details><summary>How to import a module</summary>" + intro[summary:] + "</details>"
+                        directory: &str = heap(intro + "</section>\n<div class=\"directory\" id=\"contents\">")
+                        defer free(directory)
+                        listed: &map[&strview, bool] = heap({})
+                        defer free(listed)
+                        for group in groups:
+                            lines := split(group, "\n")
+                            if lines[0] != name:
+                                continue
+                            for line in lines[1:]:
+                                fields := split(line, " | ")
+                                links: &str = heap("")
+                                defer free(links)
+                                for id in words(fields[1]):
+                                    title := book.titles[id] ifnull continue
+                                    links += link("#" + id, title)
+                                    listed[id] = true
+                                if links.len > 0:
+                                    directory += "<div><h2>" + escape(fields[0]) + "</h2>" + links + "</div>"
+                        for item in chapters[1:]:
+                            if not (listed[item.id] ifnull false):
+                                directory += link("#" + item.id, item.title)
+                        body = directory + "</div>"
+                    elif part.id != "":
+                        heading = escape(part.title) + " · " + name
+                        if book.manual:
+                            markdown = file
+                        stop := body.len
+                        if at + 1 < chapters.len:
+                            stop = chapters[at + 1].start
+                        elif name != "Guide":
+                            stop = trust find_last(body, "</section>")
+                        body = body[part.start:stop]
+                        if name == "Guide":
+                            level = "level2"
+                        else:
+                            level = "level3"
+                            if name == "Changelog" and at == 0:
+                                body = book.html[:stop] + "</section>"
+                            else:
+                                body = replace(body, "class=\"level2\"", "class=\"level2 reading\"")
+                outline: &str = heap("")
+                defer free(outline)
+                for section in split(body, "<section id=\"")[1:]:
+                    id := section[:trust find(section, "\"")]
+                    if id != "contents" and contains(section[:trust find(section, ">")], level):
+                        if outline.len == 0:
+                            outline += "<h2>On this page</h2>"
+                        outline += link("#" + id, trust book.titles[id])
+                fragments := split(body, "href=\"")
+                linked: &str = heap(fragments[0])
+                defer free(linked)
+                for fragment in fragments[1:]:
+                    quote := trust find(fragment, "\"")
+                    href := fragment[:quote]
+                    key := name + ".html" + href if starts_with(href, "#") else href
+                    target := targets[key]
+                    if target is &strview:
+                        hash := key[trust find(key, "#"):]
+                        if full and starts_with(key, name + ".html#") or target == file:
+                            href = hash
+                        else:
+                            href = target + ".html" + hash
+                    linked += "href=\"" + href + fragment[quote:]
+                active := "href=\"" + (name if full else file) + ".html\""
+                page := base[:sidebar] + replace(base[sidebar:], active, active + " aria-current=\"page\"")
+                page = replace(page, "@book@", name if file == name and name != "Installation" else "")
+                page = replace(page, "@heading@", heading)
+                page = replace(page, "@markdown@", markdown)
+                page = replace(page, "@outline@", outline)
+                page = replace(page, "@pager@", pager)
+                page = replace(page, "@all@", toggle)
+                trust write_file(SITE + "docs/" + file + ".html", replace(page, "@body@", linked))
     index += "]\n"
     trust write_file(SITE + "llms.txt", agents)
     trust write_file(SITE + "assets/search-index.js", index)
     print("Flag ", version, " website in ", SITE, "index.html")
 
-func entry(name: &strview, id: &strview, title: &strview, chapter: &strview, text: &strview) -> &strview:
-    return "[" + quoted(name) + "," + quoted(id) + "," + quoted(title) + "," + quoted(chapter) + "," + quoted(trim(text)) + "],\n"
+func entry(name: &strview, id: &strview, title: &strview, chapter: &strview, text: &strview, file: &strview) -> &strview:
+    return "[" + quoted(name) + "," + quoted(id) + "," + quoted(title) + "," + quoted(chapter) + "," + quoted(trim(text)) + "," + quoted(file) + "],\n"
