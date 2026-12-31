@@ -133,6 +133,28 @@ compile time and compare generated code with C.
 
 On Windows, run it from the MSYS2 UCRT64 shell with `CC=gcc`. `build.sh` uses `cmp` to check that the compiler built by itself emits the same code twice.
 
+## Website
+
+After `./build.sh`, install [Pandoc](https://pandoc.org/) and run these commands
+from the repository root.
+
+```sh
+build/flagc run website/main.flg
+python3 tests/website.py
+```
+
+Open `build/site/index.html` in a browser. The generator runs the four examples
+in [website/examples](website/examples), checks their output, and builds the
+documentation from `flagc -docs`. The download links in a local preview point
+to the matching release and work once its archives are public.
+
+The [website workflow](.github/workflows/website.yml) publishes to GitHub Pages
+when you publish a stable release. A tag, a draft or a pre-release leaves the
+site alone. To publish a design change, run **website** from **main** in GitHub
+Actions. Both paths use the latest published stable tag for the compiler,
+documentation, installation instructions and changelog. The build checks
+every download against the assets of that release.
+
 ## Status
 
 Flag is **not** a production-ready programming language, so it can have big breaking changes.

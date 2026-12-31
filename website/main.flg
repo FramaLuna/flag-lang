@@ -1,0 +1,131 @@
+use fs
+use os
+
+REPO = "https://github.com/FramaLuna/flag-lang"
+SITE = "build/site/"
+KEYWORDS = ["func", "for", "in", "if", "return", "parallel", "defer", "wait", "heap", "free", "simd"]
+
+func contents(path: &strview) -> &strview:
+    data := trust read_file(path)
+    defer free(data)
+    return tmp(view(data))
+
+func output(command: &listview[&strview]) -> &strview:
+    status, text := trust run_with_output(command)
+    defer free(text)
+    if status != 0:
+        eprint(join(command, " "), " failed\n", text)
+        exit(1)
+    return tmp(trim(text))
+
+func escape(text: &strview) -> &strview:
+    return replace(replace(replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+
+func word(c: byte) -> bool:
+    return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_'
+
+func main():
+    source := args()[1] if args().len > 1 else "."
+    compiler := source + "/build/flagc"
+    version := words(output(ptr([compiler, "-version"])))[1]
+    tag := "v" + version
+    docs := output(ptr([compiler, "-docs"]))
+    release := words(contents(args()[2])) if args().len > 2 else words("")
+    if args().len > 2 and (release.len == 0 or release[0] != tag):
+        panic("release does not match " + tag + "; use the compiler from the published tag")
+
+    trust make_dir(SITE + "assets")
+    trust make_dir(SITE + "docs")
+    for file in trust list_dir("website/assets"):
+        data := trust read_file("website/assets/" + file)
+        defer free(data)
+        trust write_file(SITE + "assets/" + file, data)
+
+    samples: &str = heap("")
+    defer free(samples)
+    sample := contents("website/sample.html")
+    for i, name in ["memory", "simd", "filter", "threads"]:
+        path := "website/examples/" + name
+        result := output(ptr([compiler, "run", path + ".flg"]))
+        if result != trim(contents(path + ".out")):
+            panic(path + ".flg printed unexpected output; check the example and " + path + ".out")
+        code := trim(contents(path + ".flg"))
+        html: &str = heap("")
+        defer free(html)
+        at := 0
+        while at < code.len:
+            start := at
+            c := code[at]
+            at += 1
+            if c == '"':
+                while at < code.len and code[at] != '"':
+                    if code[at] == '\\':
+                        at += 1
+                    at += 1
+                at += 1
+            elif word(c):
+                while at < code.len and word(code[at]):
+                    at += 1
+            token := escape(code[start:at])
+            if contains(ptr(KEYWORDS), token):
+                html += "<b>" + token + "</b>"
+            elif c == '"' or c >= '0' and c <= '9':
+                html += "<i>" + token + "</i>"
+            else:
+                html += token
+        block := replace(sample, "@name@", name)
+        block = replace(block, "@checked@", " checked" if i == 0 else "")
+        block = replace(block, "@output@", escape(result))
+        samples += replace(block, "@code@", html)
+    home := replace(contents("website/index.html"), "@repo@", REPO)
+    home = replace(home, "@version@", version)
+    trust write_file(SITE + "index.html", replace(home, "@samples@", samples))
+
+    readme := contents(source + "/README.md")
+    start := trust find(readme, "## Installation\n")
+    end := trust find(readme, "## Build from source\n")
+    install := readme[start:end]
+    table := split(install[trust find(install, "| Platform"):], "\n\n")
+    downloads := table[0]
+    archives := 0
+    for item in split(downloads, "`"):
+        if ends_with(item, ".tar.gz"):
+            if not starts_with(item, "flag-" + version + "-") or release.len > 0 and not contains(release, item):
+                panic("missing archive " + item + "; check the release and README.md")
+            url := REPO + "/releases/download/" + tag + "/" + item
+            downloads = replace(downloads, "`" + item + "`", "[`" + item + "`](" + url + ")")
+            archives += 1
+    if archives == 0:
+        panic("no downloads found; check the installation table in README.md")
+    install = "# Download Flag " + version + "\n\n" + downloads + "\n\n## Setup\n\n" + join(table[1:], "\n\n")
+    trust write_file("build/Installation.md", install)
+
+    pages: &list[&strview] = heap(["Installation", "Overview", "Reference", "Library"])
+    defer free(pages)
+    for file in trust list_dir(docs):
+        if ends_with(file, ".md") and not contains(pages, file[:-3]):
+            append(pages, file[:-3])
+    append(pages, "Changelog")
+    for file in trust list_dir(SITE + "docs"):
+        if ends_with(file, ".html") and not contains(pages, file[:-5]):
+            trust remove_file(SITE + "docs/" + file)
+    template := replace(contents("website/document.html"), "@version@", version)
+    nav: &str = heap("")
+    defer free(nav)
+    for name in pages:
+        nav += "<a href=\"" + name + ".html\">" + name + "</a>\n"
+    template = replace(template, "@nav@", nav)
+    for name in pages:
+        path := docs + "/" + name + ".md"
+        if name == "Installation":
+            path = "build/Installation.md"
+        elif name == "Changelog":
+            path = source + "/CHANGELOG.md"
+        body := output(ptr(["pandoc", "-f", "gfm", "-t", "html5", "--wrap=none", path]))
+        body = replace(body, "href=\"docs/", "href=\"")
+        for target in pages:
+            body = replace(body, "href=\"" + target + ".md", "href=\"" + target + ".html")
+        page := replace(template, "@title@", name)
+        page = replace(page, "href=\"" + name + ".html\"", "aria-current=\"page\" href=\"" + name + ".html\"")
+        trust write_file(SITE + "docs/" + name + ".html", replace(page, "@body@", body))
+    print("Flag ", version, " website in ", SITE, "index.html")
