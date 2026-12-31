@@ -2,6 +2,8 @@
 
 This is the compiler for the Flag programming language, my own language, a mix of ideas from lots of programming languages.
 
+[Website](https://framaluna.github.io/flag-lang/) · [Documentation](https://framaluna.github.io/flag-lang/docs/Guide.html) · [Downloads](https://framaluna.github.io/flag-lang/docs/Installation.html)
+
 ## Quick example
 
 ```flag
@@ -58,8 +60,6 @@ there is no ada
 - And more
 
 ## Documentation
-
-[Read the searchable manuals and run the examples](https://framaluna.github.io/flag-lang/docs/Guide.html) for the latest stable release.
 
 - [Overview](docs/Overview.md): a tour of the language
 - [Library](docs/Library.md): every function of the standard library
@@ -149,16 +149,19 @@ Open `build/site/index.html` in a browser. The generator runs the programs in
 [website/examples](website/examples) and checks their output before inserting
 them into the home page and the [quickstart template](website/Guide.md). The download
 links in a local preview work once the matching archives are public.
-Select a feature on the home page to expand it and copy its URL to share it.
+All feature descriptions are visible. Copy a heading’s link to share it.
 Run `python3 tests/website.py . google-chrome` to include the browser checks
 that run on pull requests and before deployment.
 
 In the docs, press **/** or **Ctrl K** (**Cmd K** on macOS) to search by topic,
 function name or code. Use the arrow keys and Enter to open a result. The
 index loads on the first search and works offline. Search for a version such
-as `0.10` to open its release notes. **Show all chapters** keeps the whole
-manual visible as you follow links in **On this page**. Without JavaScript
-each manual opens in full with syntax highlighting.
+as `0.10` to open its release notes. **Show all chapters** opens the full manual.
+
+The generator writes one HTML file for the home page and one per chapter.
+Each file includes the styles, logo, syntax highlighting and controls.
+The browser can display the text while the three shared fonts load.
+Chapters and full manuals work without JavaScript.
 
 The site publishes the Markdown from `flagc -docs` alongside the HTML.
 The **View Markdown** link opens the current chapter or the whole manual.

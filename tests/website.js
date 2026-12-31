@@ -2,19 +2,21 @@ window.addEventListener('load', async () => {
     try {
         if (document.querySelector('.topics')) {
             const links = document.querySelectorAll('.topics a')
-            if (!links.length) throw Error('No feature links')
+            const descriptions = [...document.querySelectorAll('.topics p')]
+            if (links.length !== 12 || descriptions.length !== links.length) throw Error('Missing features')
             for (const a of links) {
                 if (!a.getAttribute('href').startsWith('#')) throw Error('External feature link')
+                if (a.hasAttribute('aria-expanded') || getComputedStyle(a, '::after').content !== 'none') {
+                    throw Error('Feature has a toggle')
+                }
                 a.click()
-                const open = document.querySelectorAll('.topics p:not([hidden])')
-                if (location.hash !== a.hash || open.length !== 1 || !open[0].closest(a.hash)) throw Error(a.href)
+                if (location.hash !== a.hash || descriptions.some(p => !p.offsetHeight)) throw Error(a.href)
                 if (document.documentElement.scrollWidth > innerWidth) throw Error('Page overflow at ' + a.hash)
-                a.click()
-                if (!open[0].hidden) throw Error('Could not collapse ' + a.hash)
             }
             document.body.dataset.test = 'passed'
             return
         }
+        if (window.flagIndex || document.querySelector('script[src]')) throw Error('Search loaded before use')
         search.click()
         if (!window.flagIndex) {
             await new Promise((resolve, reject) => {
@@ -30,23 +32,19 @@ window.addEventListener('load', async () => {
             const name = term === 'fs.read_file()' ? 'read_file' : term
             const first = results.firstElementChild
             if (!first.hash.startsWith('#fn-' + name)) throw Error(term + ' found ' + first.hash)
-            if (term === 'sqrt' && !first.querySelector('small').textContent.includes('math')) throw Error('sqrt outside math')
+            if (term === 'sqrt' && !first.getAttribute('href').startsWith('Library-math.html#')) throw Error('sqrt outside math')
         }
         const current = document.querySelector('.release').textContent.match(/\d+\.\d+/)[0]
         for (const version of ['0.1.0', current, 'v0.9.0']) {
             input.value = version
             input.dispatchEvent(new Event('input'))
             const first = results.firstElementChild
-            if (!first.getAttribute('href').startsWith('Changelog.html#')) throw Error(version + ' found ' + first.href)
+            if (!/^Changelog(-\d+)?\.html#/.test(first.getAttribute('href'))) throw Error(version + ' found ' + first.href)
         }
         dialog.close()
-        for (const selector of ['#all', '#outline a[href$="functions"]']) {
-            const moved = new Promise(resolve => window.addEventListener('hashchange', resolve, {once: true}))
-            document.querySelector(selector).click()
-            await moved
-            if (chapters.some(section => section.hidden)) throw Error('Left full manual at ' + location.hash)
-        }
-        if (!location.hash.endsWith('functions')) throw Error('Did not reach Functions')
+        if (document.getElementById('functions')) throw Error('Fetched the entire manual')
+        if (!document.querySelector('#all[href="Overview-all.html"]')) throw Error('No full manual link')
+        if (!document.querySelector('.directory a[href="Overview-functions.html#functions"]')) throw Error('No chapter link')
         document.body.dataset.test = 'passed'
     } catch (error) {
         document.body.textContent = String(error)

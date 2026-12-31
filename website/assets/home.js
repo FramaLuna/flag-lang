@@ -28,22 +28,3 @@ copy.onclick = async () => {
     clearTimeout(timer)
     timer = setTimeout(reset, 1500)
 }
-
-const features = document.querySelectorAll('.topics a')
-function showFeature() {
-    for (const a of features) {
-        const open = a.hash === location.hash
-        a.setAttribute('aria-expanded', open)
-        a.closest('article').querySelector('p').hidden = !open
-    }
-}
-for (const a of features) {
-    a.onclick = event => {
-        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
-        event.preventDefault()
-        history.pushState(null, '', a.hash === location.hash ? '#features' : a.hash)
-        showFeature()
-    }
-}
-window.addEventListener('hashchange', showFeature)
-showFeature()
