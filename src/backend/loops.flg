@@ -1,0 +1,214 @@
+func definition(r: Ref) -> Instr:
+    if ref_kind(r) == RefTemp and fn.temps[r].def != 0:
+        return instr_at(fn.temps[r].def).*
+    return Instr{}
+
+# the comparison on the edge from b to next, written as < or !=
+func edge_test(b: i64, next: i64) -> Instr:
+    block := ptr(fn.blocks[b])
+    if block.exit.type != Jbranch or block.yes == block.no:
+        return Instr{}
+    i := definition(block.exit.arg)
+    yes := block.yes == next
+    if yes and i.op == Olti64 or not yes and i.op == Ogei64:
+        return Instr{op = Olti64, arg = i.arg}
+    if yes and i.op == Ogti64 or not yes and i.op == Olei64:
+        return Instr{op = Olti64, arg = [i.arg[1], i.arg[0]]}
+    if yes and i.op == Onei64 or not yes and i.op == Oeqi64:
+        return Instr{op = Onei64, arg = i.arg}
+    return Instr{}
+
+func invariant(b: i64, r: Ref) -> bool:
+    return ref_kind(r) == RefConstant or ref_kind(r) == RefTemp and strictly_dominates(fn.order[fn.temps[r].block], b)
+
+func step_by_one(r: Ref, index: Ref) -> bool:
+    i := definition(r)
+    step := 0
+    return i.op == Oadd and i.cls == Int64 and i.arg[0] == index and bits_of(i.arg[1], ptr(step)) and step == 1
+
+# Every way into the loop proves 0 <= index < length. Adding one can reach length but cannot pass it.
+func in_bounds(b: i64, index: Ref, length: Ref) -> bool:
+    p := fn.blocks[b].phi
+    while p != 0:
+        ph := fn.phis[p]
+        if ph.to == length and ph.cls == Int64 and ph.arg.len == 2:
+            if ph.arg[0] == length:
+                length = ph.arg[1]
+            elif ph.arg[1] == length:
+                length = ph.arg[0]
+            break
+        p = ph.next
+    p = fn.blocks[b].phi
+    while p != 0 and fn.phis[p].to != index:
+        p = fn.phis[p].next
+    if p == 0 or fn.phis[p].cls != Int64 or not invariant(b, length):
+        return false
+    size := 0
+    for n, r in fn.phis[p].arg:
+        from := fn.phis[p].blocks[n]
+        test := edge_test(from, b)
+        if r == ZERO:
+            if bits_of(length, ptr(size)) and size > 0:
+                continue
+        elif not step_by_one(r, index):
+            return false
+        elif test.op == Onei64 and (test.arg == [r, length] or test.arg == [length, r]):
+            continue
+        if test.op != Olti64 or test.arg != [r, length]:
+            return false
+    return true
+
+func loop_value(b: i64, op: i64, cls: i64, a: Ref, c: Ref = EMPTY) -> Ref:
+    r := new_temp(cls)
+    append(fn.blocks[b].ins, Instr{i32(op), i32(cls), r, [a, c]})
+    return r
+
+func incoming(p: i64, b: i64, r: Ref):
+    append(fn.phis[p].blocks, b)
+    append(fn.phis[p].arg, r)
+
+func carried(b: i64, cls: i64, entry: i64, initial: Ref, next: Ref) -> Ref:
+    r := new_temp(cls)
+    p := new_phi(r, cls)
+    incoming(p, entry, initial)
+    incoming(p, b, next)
+    fn.phis[p].next = fn.blocks[b].phi
+    fn.blocks[b].phi = p
+    return r
+
+func lane_op(op: i64, cls: i64) -> i64:
+    switch op:
+    case Oadd:
+        return Ovaddi32 if cls == Int32 else Ovaddi64
+    case Oand:
+        return Ovand
+    case Oor:
+        return Ovor
+    case Oxor:
+        return Ovxor
+    return Onone
+
+# Four independent vectors at a time. The original loop takes the last 1..width elements.
+func reduce_loop(b: i64, index: i64, sum: i64) -> bool:
+    step := phi_arg(index, b)
+    test := edge_test(b, b)
+    length := test.arg[1]
+    if test.op == Onei64 and length == step:
+        length = test.arg[0]
+    elif test.op == Onone or test.arg[0] != step:
+        return false
+    if not step_by_one(step, fn.phis[index].to) or not invariant(b, length) or not in_bounds(b, fn.phis[index].to, length):
+        return false
+    cls := fn.phis[sum].cls
+    if cls != Int32 and cls != Int64:
+        return false
+    bytes := 4 if cls == Int32 else 8
+    width := 64 / bytes
+    size := 0
+    fixed := bits_of(length, ptr(size))
+    if fixed and size < 4 * width:
+        return false
+    initial: Ref = EMPTY
+    for from in fn.blocks[b].preds:
+        if from == b:
+            continue
+        if fn.blocks[from].exit.type == Jtable or phi_arg(index, from) != ZERO:
+            return false
+        r := phi_arg(sum, from)
+        if initial != EMPTY and r != initial:
+            return false
+        initial = r
+    op := definition(phi_arg(sum, b))
+    vector := lane_op(op.op, cls)
+    acc := fn.phis[sum].to
+    if vector == Onone or op.cls != cls or op.arg[0] != acc and op.arg[1] != acc:
+        return false
+    term := definition(op.arg[1] if op.arg[0] == acc else op.arg[0])
+    load := term
+    transform := lane_op(term.op, cls)
+    scalar: Ref = EMPTY
+    if transform != Onone:
+        side := 0 if invariant(b, term.arg[0]) else 1
+        scalar = term.arg[side]
+        if term.cls != cls or not invariant(b, scalar):
+            return false
+        load = definition(term.arg[1 - side])
+    if load.cls != cls or load.op != Oload and not (cls == Int32 and (load.op == Oloadi32 or load.op == Oloadu32)):
+        return false
+    address := definition(load.arg[0])
+    if address.op != Oadd or address.cls != Int64:
+        return false
+    side := 0 if invariant(b, address.arg[0]) else 1
+    base := address.arg[side]
+    scale := definition(address.arg[1 - side])
+    stride := 0
+    if not invariant(b, base) or scale.op != Omul or scale.cls != Int64 or scale.arg[0] != fn.phis[index].to or not bits_of(scale.arg[1], ptr(stride)) or stride != bytes:
+        return false
+    values := [step, fn.blocks[b].exit.arg, op.to, term.to, load.to, address.to, scale.to]
+    for i in fn.blocks[b].ins:
+        if i.op != Odebugline and i.op != Onop and not contains(ptr(values), i.to):
+            return false
+
+    entry := new_block()
+    body := new_block()
+    finish := new_block()
+    fn.blocks[finish].next = fn.blocks[b].next
+    fn.blocks[b].next = entry
+    fn.blocks[entry].next = body
+    fn.blocks[body].next = finish
+    for from in fn.blocks[b].preds:
+        if from != b:
+            if fn.blocks[from].yes == b:
+                fn.blocks[from].yes = entry
+            if fn.blocks[from].no == b:
+                fn.blocks[from].no = entry
+    fn.blocks[entry].yes = body
+    stop: Ref = EMPTY
+    if fixed:
+        stop = intern((size - 1) and -width)
+        fn.blocks[entry].exit = Exit{Jjump, EMPTY}
+    else:
+        last := loop_value(entry, Osub, Int64, length, intern(1))
+        stop = loop_value(entry, Oand, Int64, last, intern(-width))
+        enough := loop_value(entry, Ogei64, Int32, length, intern(4 * width))
+        fn.blocks[entry].exit = Exit{Jbranch, enough}
+        fn.blocks[entry].no = b
+        incoming(index, entry, ZERO)
+        incoming(sum, entry, initial)
+    identity := loop_value(entry, Ovsplati32, Vector, intern(-1) if op.op == Oand else ZERO)
+    if transform != Onone:
+        scalar = loop_value(entry, Ovsplati32 if cls == Int32 else Ovsplati64, Vector, scalar)
+    next := new_temp(Int64)
+    at := carried(body, Int64, entry, ZERO, next)
+    offset := loop_value(body, Omul, Int64, at, intern(bytes))
+    start := loop_value(body, Oadd, Int64, base, offset)
+    sums: array[Ref, 4]
+    for n in 0..4:
+        sums[n] = new_temp(Vector)
+        prev := carried(body, Vector, entry, identity, sums[n])
+        addr := loop_value(body, Oadd, Int64, start, intern(n * 16)) if n != 0 else start
+        v := loop_value(body, Oload, Vector, addr)
+        if transform != Onone:
+            v = loop_value(body, transform, Vector, v, scalar)
+        append(fn.blocks[body].ins, Instr{i32(vector), Vector, sums[n], [prev, v]})
+    append(fn.blocks[body].ins, Instr{Oadd, Int64, next, [at, intern(width)]})
+    more := loop_value(body, Onei64, Int32, next, stop)
+    fn.blocks[body].exit = Exit{Jbranch, more}
+    fn.blocks[body].yes = body
+    fn.blocks[body].no = finish
+
+    lo := loop_value(finish, vector, Vector, sums[0], sums[2])
+    hi := loop_value(finish, vector, Vector, sums[1], sums[3])
+    lanes := loop_value(finish, vector, Vector, lo, hi)
+    slot := loop_value(fn.start, Oalloc16, Int64, intern(16))
+    append(fn.blocks[finish].ins, Instr{Ostorevector, Int32, EMPTY, [lanes, slot]})
+    total := initial
+    for n in 0..16 / bytes:
+        addr := loop_value(finish, Oadd, Int64, slot, intern(n * bytes)) if n != 0 else slot
+        lane := loop_value(finish, Oload, cls, addr)
+        total = lane if total == ZERO and op.op != Oand else loop_value(finish, op.op, cls, total, lane)
+    fn.blocks[finish].exit = Exit{Jjump, EMPTY}
+    fn.blocks[finish].yes = b
+    incoming(index, finish, stop)
+    incoming(sum, finish, total)
+    return true

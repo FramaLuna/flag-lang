@@ -1,0 +1,25 @@
+use fs
+use os
+
+func check(dir: &strview, reused: i64, counts: &strview):
+    command := "echo err_module_cores | python3 tools/test-cache.py build/flagc cache 1"
+    code, log := trust run_with_output(command, dir)
+    assert code == 0 and contains(log, "" + reused + " compiler diagnostics reused")
+    assert view(trust read_file(dir + "build/tests/err_module_cores.counts")) == counts
+
+func main():
+    where @linux():
+        if not (run_with_output("python3 -V") is FsError):
+            dir := file_dir(args()[0]) + "diagnostics/"
+            for sub in ["lib", "tools", "build/tests", "tests"]:
+                trust make_dir(dir + sub)
+            for path in ["tools/test-cache.py", "test.sh", "lib/core.flg", "lib/os.flg", "tests/err_module_cores.flg", "tests/err_module_cores.err"]:
+                trust write_file(dir + path, trust read_file(path))
+            compiler := env("FLAGC") ifnull "build/flagc"
+            assert (trust run(ptr(["cp", compiler, dir + "build/flagc"]))) == 0
+            _ = remove_file(dir + "cache/diagnostics.zip")
+            check(dir, 0, "1 0 0\n")
+            check(dir, 1, "1 0 0\n")
+            trust remove_file(dir + "lib/os.flg")
+            check(dir, 0, "0 1 0\n")
+    print("ok")

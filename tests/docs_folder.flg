@@ -1,6 +1,8 @@
 use fs
 use os
 
+DOCUMENTS = ["Overview.md", "Reference.md", "Library.md", "Backend.md"]
+
 func docs(program: &listview[&strview]) -> &strview:
     code, said := trust run_with_output(program)
     if code != 0:
@@ -8,7 +10,7 @@ func docs(program: &listview[&strview]) -> &strview:
     return trim(said)
 
 func same(folder: &strview) -> bool:
-    for name in ["Overview.md", "Reference.md", "Library.md"]:
+    for name in DOCUMENTS:
         given := read_file(join_path(folder, name))
         written := read_file("docs/" + name)
         if given is FsError or written is FsError or given != written:
@@ -23,10 +25,16 @@ func main():
     setting := "XDG_CACHE_HOME=" + file_dir(args()[0]) + "docs_cache"
     command := ["env", setting, installed, "-docs"]
     cached := docs(ptr(command))
-    print("in the cache: ", contains(cached, "docs_cache"), " ", same(cached), " ", path_exists(join_path(file_dir(cached), "core.flg")))
+    core := join_path(file_dir(cached), "core.flg")
+    print("in the cache: ", contains(cached, "docs_cache"), " ", same(cached), " ", path_exists(core))
+    assert contains(cached, "docs_cache")
+    trust write_file(core, "")
+    trust write_file(join_path(cached, "Backend.md"), "")
+    assert docs(ptr(command)) == cached and same(cached)
+    assert trust read_file(core) == trust read_file("lib/core.flg")
     _ = remove_file(join_path(cached, "Library.md"))
     print("one file deleted: ", docs(ptr(command)) == cached, " ", same(cached))
-    for name in ["Overview.md", "Reference.md", "Library.md"]:
+    for name in DOCUMENTS:
         _ = remove_file(join_path(cached, name))
     _ = remove_file(cached)
     print("folder deleted: ", is_dir(cached), " ", docs(ptr(command)) == cached, " ", same(cached))

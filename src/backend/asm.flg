@@ -189,7 +189,13 @@ func assembly() -> &str:
     compile()
     special("flag_functions", false, "flag.functions")
     compile()
-    for f in comp.procs:
+    if cache.path.len > 0:
+        for layout in asm.layouts:
+            cache_words(cache.stamp, ptr([i64(layout.opaque), i64(layout.is_union), layout.align, layout.size, layout.members, layout.fields.len]))
+            for field in layout.fields:
+                cache_words(cache.stamp, ptr([i64(field.type), field.size]))
+        read_cache()
+    for index, f in comp.procs:
         path := in_quotes(view(comp.files[f.file].path))
         asm.file = 1 # gas numbers the files from 1
         while asm.file <= asm.files.len and asm.files[asm.file - 1] != path:
@@ -201,7 +207,40 @@ func assembly() -> &str:
             out(" " + path + "\n")
         with scratch():
             lower(f)
+            if cache.path.len == 0:
+                compile()
+                continue
+            asm.blocks = (index + 1) << 32 # disjoint labels even if an earlier function grew
+            key: &str = heap("")
+            defer free(key)
+            cache_field(key, fn.name)
+            cache_words(key, ptr([asm.blocks, asm.file, i64(fn.export), fn.ret_layout, fn.constants.len]))
+            for c in fn.constants:
+                cache_words(key, ptr([i64(c.type), i64(c.access), c.bits]))
+                if c.type == Addressed:
+                    sym := asm.symbols[c.symbol]
+                    cache_field(key, sym)
+                    id := literal_id(sym)
+                    cache_words(key, ptr([comp.texts[id] if id >= 0 else -1]))
+            b := fn.start
+            while b != 0:
+                block := ptr(fn.blocks[b])
+                cache_words(key, ptr([b, i64(block.exit.type), i64(block.exit.arg), block.yes, block.no]))
+                cache_words(key, block.ins[:])
+                cache_words(key, block.targets[:])
+                cache_words(key, block.table[:])
+                b = block.next
+            saved := cache.previous[view(key)]
+            if cache.valid and saved is &strview:
+                out(saved)
+                cache.hits += 1
+                cache_record(view(key), saved)
+                continue
+            start := asm.text.len
+            cache.pooled = false
             compile()
+            if not cache.pooled:
+                cache_record(view(key), asm.text[start:])
     asm.machine.emit_end()
     if comp.debug and comp.procs.len > 0: # with no function of its own there is no line to describe
         info := dwarf()
@@ -321,6 +360,23 @@ func compile():
     m := ptr(asm.machine)
     m.lower_narrow()
     optimize(m.selects)
+    if not comp.debug and vectors():
+        changed := false
+        for b in fn.order:
+            block := ptr(fn.blocks[b])
+            if block.exit.type != Jbranch or block.yes != b and block.no != b:
+                continue
+            p := block.phi
+            if p == 0:
+                continue
+            q := fn.phis[p].next
+            if q != 0 and fn.phis[q].next == 0 and (reduce_loop(b, p, q) or reduce_loop(b, q, p)):
+                changed = true
+        if changed:
+            order_blocks()
+            fill_uses()
+            fill_dominators()
+            check_ssa()
     call_copies()
     hoist_thread_data()
     m.lower_calls()
@@ -375,15 +431,33 @@ func optimize(selects: bool):
     fill_dominators()
     check_ssa()
     number_values()
-    order_blocks()
     simplify_flow()
     fill_uses()
     fill_dominators()
     move_code()
     fill_uses()
+    if not comp.debug:
+        changed := false
+        for b in fn.order:
+            block := ptr(fn.blocks[b])
+            if block.phi == 0 or block.exit.type != Jbranch:
+                continue
+            test := definition(block.exit.arg)
+            if (test.op == Ogeu64 or test.op == Oltu64) and in_bounds(b, test.arg[0], test.arg[1]):
+                if fn.temps[test.to].used == 1:
+                    instr_at(fn.temps[test.to].def).* = Instr{op = Onop}
+                block.exit = Exit{Jjump, EMPTY}
+                if test.op == Ogeu64:
+                    block.yes = block.no
+                block.no = 0
+                changed = true
+        if changed:
+            order_blocks()
+            simplify_flow()
+            fill_uses()
+            fill_dominators()
     check_ssa()
-    if selects:
-        convert_ifs()
+    if selects and convert_ifs():
         order_blocks()
         fill_uses()
         fill_dominators()
@@ -612,6 +686,7 @@ func probing(frame: i64) -> bool:
 
 # the place of bits of size bytes among the floats that the code reads from memory
 func float_constant(n: u64, size: i64) -> i64:
+    cache.pooled = true
     for k in 0..asm.float_bits.len:
         if size <= asm.float_sizes[k] and asm.float_bits[k] == n:
             return k

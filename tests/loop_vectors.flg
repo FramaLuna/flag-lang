@@ -1,0 +1,93 @@
+noinline func total(a: &listview[$T], seed: $T) -> $T:
+    s := seed
+    for x in a:
+        s += x
+    return s
+
+noinline func parity(a: &listview[$T], seed: $T) -> $T:
+    s := seed
+    for x in a:
+        s = s xor x
+    return s
+
+noinline func common(a: &listview[$T], seed: $T) -> $T:
+    s := seed
+    for x in a:
+        s = s and x
+    return s
+
+noinline func any_bits(a: &listview[$T], seed: $T) -> $T:
+    s := seed
+    for x in a:
+        s = s or x
+    return s
+
+noinline func masked(a: &listview[$T], mask: $T) -> $T:
+    s := mask
+    for x in a:
+        s += x and mask
+    return s
+
+noinline func biased(a: &listview[$T], bias: $T) -> $T:
+    s := bias
+    for x in a:
+        s = s xor (x + bias)
+    return s
+
+noinline func running(a: &listview[$T], seed: $T) -> $T:
+    s := seed
+    for x in a:
+        s += x xor s
+    return s
+
+noinline func fixed_sum(a: *array[u32, 257]) -> u32:
+    s: u32 = 0
+    for x in a:
+        s += x
+    return s
+
+noinline func prefix(a: &listslice[u32]) -> u32:
+    s: u32 = 0
+    for i in 0..a.len:
+        s += a[i]
+        a[i] = s
+    return s
+
+func check(a: &listview[$T], seed: $T):
+    s := seed
+    x := seed
+    c := seed
+    u := seed
+    m := seed
+    b := seed
+    r := seed
+    for i in 0..a.len + 1:
+        v := a[:i]
+        if total(v, seed) != s or parity(v, seed) != x or common(v, seed) != c or any_bits(v, seed) != u:
+            panic("loop reduction result does not match scalar reference at length " + i)
+        if masked(v, seed) != m or biased(v, seed) != b or running(v, seed) != r:
+            panic("transformed loop reduction result does not match scalar reference at length " + i)
+        if i < a.len:
+            s += a[i]
+            x = x xor a[i]
+            c = c and a[i]
+            u = u or a[i]
+            m += a[i] and seed
+            b = b xor (a[i] + seed)
+            r += a[i] xor r
+
+func main():
+    a: array[u32, 257]
+    b: array[i64, 257]
+    for i in 0..257:
+        a[i] = u32(0xf000_0001 + i * 7919)
+        b[i] = 0x7000_0000_0000_0001 + i * 7919
+    check(a[1:], u32(0xfa00_0003))
+    check(b[1:], 0x7111_0000_0000_0003)
+    print(fixed_sum(ptr(a)), " ", prefix(a[:]), " ", a[63], " ", a[-1])
+    f: array[f64, 128]
+    f[0] = 1e20
+    f[1] = 1.0
+    f[2] = -1e20
+    f[3] = 3.0
+    print(total(f[:], 0.0))

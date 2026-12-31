@@ -512,19 +512,15 @@ func coalesce():
                 fn.temps[t].result_slot = EMPTY
             elif m >= 0:
                 fn.temps[t].result_slot = u32(sl[sl[m].into].temp)
-    # fix newly overlapping blits
+    # a copy may now have the same source and destination
     for x in bl:
         i := instr_at(x)
         if i.op == Oblit:
             s, off0 := spot(i.arg[0], sl)
             s0, off1 := spot(i.arg[1], sl)
-            if s >= 0 and s0 >= 0 and sl[s].into == sl[s0].into:
-                if off0 < off1:
-                    j := instr_at(x + 1)
-                    j.arg[0] = ref(RefInt, 0 - ref_signed(j.arg[0]))
-                elif off0 == off1:
-                    i.* = Instr{op = Onop}
-                    instr_at(x + 1).* = Instr{op = Onop}
+            if s >= 0 and s0 >= 0 and sl[s].into == sl[s0].into and off0 == off1:
+                i.* = Instr{op = Onop}
+                instr_at(x + 1).* = Instr{op = Onop}
     free(bl)
     for s in sl:
         free(s.stores)
@@ -1395,6 +1391,12 @@ func before_insert(a: Insert, b: Insert) -> bool:
         return a.at < b.at
     return a.number < b.number
 
+func literal_id(symbol: &strview) -> i64:
+    if not starts_with(symbol, "flag.sv."):
+        return -1
+    id := parse_int(symbol[8:]) ifnull return -1
+    return id if id >= 0 and id < comp.texts.len and symbol[8:] == "" + id else -1
+
 # a load of what a store or a load before it gave becomes a copy
 func forward_loads():
     fn.inserts.len = 0
@@ -1408,10 +1410,10 @@ func forward_loads():
             # the pointer and the length of the text of a literal, which nothing writes, are known
             place: Region
             alias_of(ptr(place), i.arg[0])
-            if place.type == AtSymbol and place.offset % 8 == 0 and i.op == Oload and i.cls == Int64 and starts_with(asm.symbols[place.symbol], "flag.sv."):
-                id := asm.symbols[place.symbol][8:]
+            id := literal_id(asm.symbols[place.symbol]) if place.type == AtSymbol and (place.offset == 0 or place.offset == 8) and i.op == Oload and i.cls == Int64 else -1
+            if id >= 0:
                 if place.offset == 8:
-                    fn.blocks[b].ins[k].arg[1] = intern(comp.texts[i64(trust parse_int(id))])
+                    fn.blocks[b].ins[k].arg[1] = intern(comp.texts[id])
                 else:
                     fn.blocks[b].ins[k].arg[1] = intern(Immediate{type = Addressed, access = place.access, symbol = i32(intern("flag.str." + id))})
                 continue
@@ -2690,7 +2692,8 @@ func selectable(b: i64) -> bool:
     return n <= IF_INSTRS
 
 # an if-then[-else] that only computes values becomes select instructions
-func convert_ifs():
+func convert_ifs() -> bool:
+    changed := false
     ins: &list[Instr] = heap([])
     defer free(ins)
     next := fn.start
@@ -2748,6 +2751,8 @@ func convert_ifs():
         fn.blocks[joinb].preds.len = 1
         fn.blocks[joinb].preds[0] = ifb
         fn.blocks[joinb].phi = 0
+        changed = true
+    return changed
 
 func log2(pow2: u64) -> i64:
     tab := [63, 0, 1, 41, 37, 2, 16, 42, 38, 29, 32, 3, 12, 17, 43, 55, 39, 35, 30, 53, 33, 21, 4, 23, 13, 9, 18, 6, 25, 44, 48, 56, 62, 40, 36, 15, 28, 31, 11, 54, 34, 52, 20, 22, 8, 5, 24, 47, 61, 14, 27, 10, 51, 19, 7, 46, 60, 26, 50, 45, 59, 49, 58, 57]
@@ -2756,9 +2761,7 @@ func log2(pow2: u64) -> i64:
 func is_power_of_2(v: u64) -> bool:
     return v != 0 and (v and v - 1) == 0
 
-# a division by a power of 2 becomes shifts; with flatten a blit becomes loads and stores, and a jump table loads the
-# address that its entry gives, which wasm leaves to memory.copy and br_table
-# a copy of many bytes is a call of memcpy, or of memmove when its two sides overlap
+# a copy of many bytes is a call of memmove
 func call_copies():
     b := fn.start
     while b != 0:
@@ -2767,18 +2770,21 @@ func call_copies():
             k -= 1
             i := fn.blocks[b].ins[k]
             size := ref_signed(i.arg[0]) if i.op == Oblitsize else 0
-            if abs(size) <= INLINED:
+            if size <= INLINED:
                 continue
             fn.leaf = false
             sides := fn.blocks[b].ins[k - 1].arg
-            copier := intern(Immediate{type = Addressed, symbol = i32(intern("memcpy" if size > 0 else "memmove"))})
+            copier := intern(Immediate{type = Addressed, symbol = i32(intern("memmove"))})
             fn.blocks[b].ins[k - 1] = Instr{op = Oarg, cls = Int64, arg = [sides[1], EMPTY]}
             fn.blocks[b].ins[k] = Instr{op = Oarg, cls = Int64, arg = [sides[0], EMPTY]}
-            insert(fn.blocks[b].ins, k + 1, Instr{op = Oarg, cls = Int64, arg = [intern(abs(size)), EMPTY]})
+            insert(fn.blocks[b].ins, k + 1, Instr{op = Oarg, cls = Int64, arg = [intern(size), EMPTY]})
             insert(fn.blocks[b].ins, k + 2, Instr{op = Ocall, cls = Int64, to = new_temp(Int64), arg = [copier, EMPTY]})
         b = fn.blocks[b].next
 
+# wasm leaves copies and tables to memory.copy and br_table
 func simplify(flatten: bool):
+    loads: &list[Instr] = heap([])
+    defer free(loads)
     b := fn.start
     while b != 0:
         if flatten and fn.blocks[b].exit.type == Jtable: # the address of the table plus the distance from it that the entry at the index holds
@@ -2802,81 +2808,118 @@ func simplify(flatten: bool):
                         emit_after(b, k)
                         renewed = true
                     sd := fn.blocks[b].ins[k - 1].arg
-                    sz := ref_signed(i.arg[0])
-                    fwd := sz >= 0
-                    sz = abs(sz)
-                    off := sz if fwd else 0
-                    p := 0
-                    # a slot with no field of 8 bytes was written by 4 at most, a load of 8 would wait for two stores
-                    if sz % 8 != 0 and ref_kind(sd[0]) == RefTemp and (fn.temps[sd[0]].alias.type and 1) != 0:
-                        p = 1
-                    sts := [Ostorei64, Ostorei32, Ostorei16, Ostorei8]
-                    lds := [Oload, Oload, Oloadu16, Oloadu8]
-                    clss := [Int64, Int32, Int32, Int32]
-                    sizes := [8, 4, 2, 1]
-                    while sz != 0:
-                        n := sizes[p]
-                        while sz >= n:
-                            if fwd:
-                                off -= n
-                            r := new_temp(Int64)
-                            r1 := new_temp(Int64)
-                            ro := intern(off)
-                            emit(sts[p], 0, EMPTY, r, r1)
-                            emit(Oadd, Int64, r1, sd[1], ro)
-                            r1 = new_temp(Int64)
-                            emit(lds[p], clss[p], r, r1, EMPTY)
-                            emit(Oadd, Int64, r1, sd[0], ro)
-                            if not fwd:
-                                off += n
-                            sz -= n
-                        p += 1
+                    off := ref_signed(i.arg[0])
+                    width := 16 if vectors() and not comp.debug else 8
+                    if ref_kind(sd[0]) == RefTemp and (fn.temps[sd[0]].alias.type and 1) != 0:
+                        width = 8 if off % 8 == 0 else 4 # a wider load would wait for several stores
+                    separate := off > INLINED # fresh argument and result slots
+                    while off > 0:
+                        n := min(width, off and -off)
+                        off -= n
+                        cls := class_for(Unknown, n)
+                        r := new_temp(cls)
+                        src := blit_ref(-1, 0, sd[0], off)
+                        dst := blit_ref(-1, 0, sd[1], off)
+                        emit(store_for(cls, n), 0, EMPTY, r, dst)
+                        if off != 0:
+                            emit(Oadd, Int64, dst, sd[1], intern(off))
+                        append(loads, Instr{Oloadu8 if n == 1 else Oloadu16 if n == 2 else Oload, i32(cls), r, [src, EMPTY]})
+                        if off != 0:
+                            append(loads, Instr{Oadd, Int64, src, [sd[0], intern(off)]})
+                        if off == 0 or separate: # read all bytes before writing when the two sides may overlap
+                            append(fn.out, loads[:])
+                            loads.len = 0
                     k -= 1
                     continue
-            case Odiv, Orem:
-                r := i.arg[1]
-                if bank(i.cls) == 0 and ref_kind(r) == RefConstant:
-                    c := fn.constants[ref_value(r)]
-                    v := c.bits if wide(i.cls) != 0 else c.bits << 32 >> 32
-                    if c.type == Numeric and v > 0 and is_power_of_2(u64(v)):
-                        if not renewed:
-                            emit_after(b, k)
-                            renewed = true
-                        # x/2^n and x%2^n round toward zero: a negative x is moved up by 2^n-1 before the shift
-                        n := log2(u64(v))
-                        cls := i64(i.cls)
-                        if n == 0:
-                            emit(Ocopy, cls, i.to, i.arg[0] if i.op == Odiv else ZERO, EMPTY)
-                            continue
-                        sign := i.arg[0]
-                        if n > 1:
-                            sign = new_temp(cls)
-                        bias := new_temp(cls)
-                        sum := new_temp(cls)
-                        if i.op == Odiv:
-                            emit(Osar, cls, i.to, sum, intern(n))
-                        else:
-                            low := new_temp(cls)
-                            emit(Osub, cls, i.to, low, bias)
-                            emit(Oand, cls, low, sum, intern(i64((u64(1) << n) - 1)))
-                        emit(Oadd, cls, sum, i.arg[0], bias)
-                        emit(Oshr, cls, bias, sign, intern((64 if wide(cls) != 0 else 32) - n))
-                        if n > 1:
-                            emit(Osar, cls, sign, i.arg[0], intern(63 if wide(cls) != 0 else 31))
-                        continue
-            case Oudiv, Ourem:
-                r := i.arg[1]
-                if bank(i.cls) == 0 and ref_kind(r) == RefConstant:
-                    c := fn.constants[ref_value(r)]
-                    if c.type == Numeric and is_power_of_2(u64(c.bits)):
-                        n := log2(u64(c.bits))
-                        if i.op == Ourem:
-                            i.op = Oand
-                            i.arg[1] = intern(i64((u64(1) << n) - 1))
-                        else:
-                            i.op = Oshr
-                            i.arg[1] = intern(n)
+            case Omul:
+                v := 0
+                if bank(i.cls) == 0 and bits_of(i.arg[1], ptr(v)) and is_power_of_2(u64(v)) and (i.cls == Int64 or u64(v) <= 0xffff_ffff):
+                    i.op = Oshl
+                    i.arg[1] = intern(log2(u64(v)))
+                    fn.blocks[b].ins[k] = i
+            case Odiv, Orem, Oudiv, Ourem:
+                value := 0
+                if not is_int_division(i) or not bits_of(i.arg[1], ptr(value)):
+                    if renewed:
+                        emit(i)
+                    continue
+                signed := i.op == Odiv or i.op == Orem
+                if i.cls == Int32:
+                    value = i64(i32(value)) if signed else i64(u32(value))
+                power := is_power_of_2(u64(value))
+                if ref_kind(i.arg[0]) == RefConstant:
+                    c: Immediate
+                    if fold_int(ptr(c), i.op, i.cls == Int64, fn.constants[ref_value(i.arg[0])], fn.constants[ref_value(i.arg[1])]):
+                        i = Instr{Ocopy, i.cls, i.to, [intern(c), EMPTY]}
                         fn.blocks[b].ins[k] = i
+                elif power and not signed:
+                    i.op = Oand if i.op == Ourem else Oshr
+                    i.arg[1] = intern(i64(u64(value) - 1) if i.op == Oand else log2(u64(value)))
+                    fn.blocks[b].ins[k] = i
+                elif power and value > 0:
+                    if not renewed:
+                        emit_after(b, k)
+                        renewed = true
+                    # x/2^n and x%2^n round toward zero: a negative x is moved up by 2^n-1 before the shift
+                    n := log2(u64(value))
+                    cls := i64(i.cls)
+                    if n == 0:
+                        emit(Ocopy, cls, i.to, i.arg[0] if i.op == Odiv else ZERO, EMPTY)
+                        continue
+                    sign := i.arg[0]
+                    if n > 1:
+                        sign = new_temp(cls)
+                    bias := new_temp(cls)
+                    sum := new_temp(cls)
+                    if i.op == Odiv:
+                        emit(Osar, cls, i.to, sum, intern(n))
+                    else:
+                        low := new_temp(cls)
+                        emit(Osub, cls, i.to, low, bias)
+                        emit(Oand, cls, low, sum, intern(i64((u64(1) << n) - 1)))
+                    emit(Oadd, cls, sum, i.arg[0], bias)
+                    emit(Oshr, cls, bias, sign, intern((64 if wide(cls) != 0 else 32) - n))
+                    if n > 1:
+                        emit(Osar, cls, sign, i.arg[0], intern(63 if wide(cls) != 0 else 31))
+                    continue
+                elif flatten and not comp.debug and i.cls == Int32 and value != 0 and not is_power_of_2(u64(abs(value))):
+                    if not renewed:
+                        emit_after(b, k)
+                        renewed = true
+                    d := u64(abs(value))
+                    shift := 31 + bit_width(d)
+                    scale := u64(1) << shift
+                    # round down and multiply x + 1 when rounding up could change the quotient
+                    down := not signed and d - scale % d > scale >> 32
+                    factor := scale / d + u64(not down)
+                    x := i.arg[0]
+                    q := i.to
+                    if i.op == Orem or i.op == Ourem:
+                        q = new_temp(Int32)
+                        multiple := new_temp(Int32)
+                        emit(Osub, Int32, i.to, x, multiple)
+                        emit(Omul, Int32, multiple, q, intern(i64(d)))
+                    elif value < 0:
+                        q = new_temp(Int32)
+                        emit(Oneg, Int32, i.to, q, EMPTY)
+                    wide := new_temp(Int64)
+                    product := new_temp(Int64)
+                    high := new_temp(Int64)
+                    if signed:
+                        sign := new_temp(Int32)
+                        emit(Oadd, Int32, q, high, sign)
+                        emit(Oshr, Int32, sign, x, intern(31))
+                    else:
+                        emit(Ocopy, Int32, q, high, EMPTY)
+                    emit(Osar if signed else Oshr, Int64, high, product, intern(shift))
+                    if down:
+                        plus := new_temp(Int64)
+                        emit(Omul, Int64, product, plus, intern(i64(factor)))
+                        emit(Oadd, Int64, plus, wide, intern(1))
+                    else:
+                        emit(Omul, Int64, product, wide, intern(i64(factor)))
+                    emit(Oexti32 if signed else Oextu32, Int64, wide, x, EMPTY)
+                    continue
             if renewed:
                 emit(i)
         if renewed:

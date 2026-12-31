@@ -47,7 +47,7 @@ there is no ada
 - Errors as values that can carry data, handled with `is`, `try`, `trust`, `iferror` or a `switch`, and a dropped error doesn't compile
 - Tagged unions, narrowed by `is` and by the cases of a `switch`, and fat pointers built into the syntax
 - Structs compare and hash themselves, so they work as map keys
-- Automatic context management across functions with the `context` keyword: a context for each thread, `inherited` by the threads it starts, or `shared` by all of them, and nothing runs before `main`
+- Per-thread state with `context`, initialized on the main thread before `main`. Use `inherited` to give child threads a copy or `shared` for one instance across all threads.
 - Threads with `parallel f(x)` and `wait(t)`, a `Lock[T]` that wraps what it guards and works at zero, and bounded `Channel`s
 - Generics support
 - Function and operator overloading, with `where` to choose an overload at compile time
@@ -59,9 +59,12 @@ there is no ada
 
 ## Documentation
 
+[Read the searchable manuals and run the examples](https://framaluna.github.io/flag-lang/docs/Guide.html) for the latest stable release.
+
 - [Overview](docs/Overview.md): a tour of the language
-- [Reference](docs/Reference.md): the exact rules, the limits, and how the compiler works
 - [Library](docs/Library.md): every function of the standard library
+- [Reference](docs/Reference.md): the exact rules, the limits, and how the compiler works
+- [Backend optimizations](docs/Backend.md) covers SIMD, bounds checks and the optional build cache.
 - [Examples](examples): small programs showing language features
 
 The compiler carries the documentation of its version. `flagc -docs` prints the folder that holds it, so it works offline and always matches what you installed:
@@ -76,17 +79,17 @@ Download the archive for your system from [releases](https://github.com/FramaLun
 
 | Platform | Archive |
 | --- | --- |
-| Linux (`x86_64`) | `flag-0.9.0-linux-x86_64.tar.gz` |
-| Linux (`arm64`) | `flag-0.9.0-linux-arm64.tar.gz` |
-| macOS (`arm64`) | `flag-0.9.0-macos-arm64.tar.gz` |
-| macOS (`x86_64`) | `flag-0.9.0-macos-x86_64.tar.gz` |
-| Windows (`x86_64`) | `flag-0.9.0-windows-x86_64.tar.gz` |
+| Linux (`x86_64`) | `flag-0.10.0-linux-x86_64.tar.gz` |
+| Linux (`arm64`) | `flag-0.10.0-linux-arm64.tar.gz` |
+| macOS (`arm64`) | `flag-0.10.0-macos-arm64.tar.gz` |
+| macOS (`x86_64`) | `flag-0.10.0-macos-x86_64.tar.gz` |
+| Windows (`x86_64`) | `flag-0.10.0-windows-x86_64.tar.gz` |
 
 Unpack it and add its `bin` folder to your `PATH`:
 
 ```sh
-tar -xzf flag-0.9.0-linux-x86_64.tar.gz
-export PATH="$PWD/flag-0.9.0-linux-x86_64/bin:$PATH"
+tar -xzf flag-0.10.0-linux-x86_64.tar.gz
+export PATH="$PWD/flag-0.10.0-linux-x86_64/bin:$PATH"
 flagc -version
 ```
 
@@ -94,7 +97,7 @@ flagc -version
 
 - **macOS:** if the system says it cannot check the developer, run:
   ```sh
-  xattr -d com.apple.quarantine flag-0.9.0-macos-arm64/bin/flagc
+  xattr -d com.apple.quarantine flag-0.10.0-macos-arm64/bin/flagc
   ```
 - **Windows:** unpack the archive the same way from the MSYS2 shell, or with `tar -xzf` in PowerShell.
 
@@ -122,7 +125,51 @@ cd flag-lang
 
 The compiler ends up in `build/flagc` (`build/flagc.exe` on Windows).
 
+For repeated checks, run `build/flagc src -check -cache build/flag-cache`.
+For a project with tests, `flagc test src -cache .flag-cache` can reuse
+[deterministic passes](docs/Backend.md#incremental-tests). For the compiler's
+own suite, `./test.sh build/flagc -cache build/test-cache` can reuse diagnostics.
+The [cache guide](docs/Backend.md#incremental-compilation) explains which
+edits can reuse work. The [benchmarks](tools/bench/README.md) measure
+compile time and compare generated code with C.
+
 On Windows, run it from the MSYS2 UCRT64 shell with `CC=gcc`. `build.sh` uses `cmp` to check that the compiler built by itself emits the same code twice.
+
+## Website
+
+After `./build.sh`, install [Pandoc](https://pandoc.org/) and run these commands
+from the repository root.
+
+```sh
+build/flagc run website/main.flg
+python3 tests/website.py
+```
+
+Open `build/site/index.html` in a browser. The generator runs the programs in
+[website/examples](website/examples) and checks their output before inserting
+them into the home page and the [quickstart template](website/Guide.md). The download
+links in a local preview work once the matching archives are public.
+Select a feature on the home page to expand it and copy its URL to share it.
+Run `python3 tests/website.py . google-chrome` to include the browser checks
+that run on pull requests and before deployment.
+
+In the docs, press **/** or **Ctrl K** (**Cmd K** on macOS) to search by topic,
+function name or code. Use the arrow keys and Enter to open a result. The
+index loads on the first search and works offline. Search for a version such
+as `0.10` to open its release notes. **Show all chapters** keeps the whole
+manual visible as you follow links in **On this page**. Without JavaScript
+each manual opens in full with syntax highlighting.
+
+The site publishes the Markdown from `flagc -docs` alongside the HTML.
+The **View Markdown** link opens the current chapter or the whole manual.
+Agents can use `build/site/llms.txt` to read a single chapter for that version.
+
+The [website workflow](.github/workflows/website.yml) publishes to GitHub Pages
+when you publish a stable release. A tag, a draft or a pre-release leaves the
+site alone. To publish a design change, run **website** from **main** in GitHub
+Actions. Both paths use the latest published stable tag for the compiler,
+documentation, installation instructions and changelog. The build checks
+every download against the assets of that release.
 
 ## Status
 

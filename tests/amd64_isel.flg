@@ -1,0 +1,171 @@
+noinline func lea_ops64(a: i64, b: i64) -> i64:
+    # 3-address adds, subs, shifts, muls with original operands kept live
+    c1 := a + b
+    c2 := a + 17
+    c3 := a - 23
+    c4 := a - (-2147483648)
+    c5 := a + 2147483647
+    c6 := a << 1
+    c7 := a << 2
+    c8 := a << 3
+    c9 := b * 3
+    c10 := b * 5
+    c11 := b * 9
+    c12 := a + b * 8 + 31
+    c13 := 0 - b
+    return a xor b xor c1 xor c2 xor c3 xor c4 xor c5 xor c6 xor c7 xor c8 xor c9 xor c10 xor c11 xor c12 xor c13
+
+noinline func lea_ops32(a: i32, b: i32) -> i32:
+    c1 := a + b
+    c2 := a + 17
+    c3 := a - 23
+    c4 := a - (-2147483648)
+    c5 := a + 2147483647
+    c6 := a << 1
+    c7 := a << 2
+    c8 := a << 3
+    c9 := b * 3
+    c10 := b * 5
+    c11 := b * 9
+    c12 := 0 - b
+    return a xor b xor c1 xor c2 xor c3 xor c4 xor c5 xor c6 xor c7 xor c8 xor c9 xor c10 xor c11 xor c12
+
+noinline func flags_and_zero(a: i64, b: i64, x: i64, y: i64) -> i64:
+    # flags from add/sub/shl driving branch and select while zero constants are nearby
+    s := a + b
+    r1: i64 = 0
+    if s != 0:
+        r1 = x
+    else:
+        r1 = y
+    d := a - 5
+    r2 := x if d != 0 else 0
+    sh := a << 2
+    r3 := y if sh != 0 else 0
+    # test reg, reg for all signed/unsigned comparisons against 0
+    k := 0
+    if a == 0:
+        k += 1
+    if a != 0:
+        k += 2
+    if a < 0:
+        k += 4
+    if a <= 0:
+        k += 8
+    if a > 0:
+        k += 16
+    if a >= 0:
+        k += 32
+    ua := u64(a)
+    if ua == 0:
+        k += 64
+    if ua != 0:
+        k += 128
+    if ua > 0:
+        k += 256
+    if ua <= 0:
+        k += 512
+    return r1 + r2 + r3 + s + d + sh + k
+
+noinline func flags32(a: i32) -> i32:
+    k: i32 = 0
+    if a == 0:
+        k += 1
+    if a != 0:
+        k += 2
+    if a < 0:
+        k += 4
+    if a <= 0:
+        k += 8
+    if a > 0:
+        k += 16
+    if a >= 0:
+        k += 32
+    ua := u32(a)
+    if ua == 0:
+        k += 64
+    if ua > 0:
+        k += 128
+    return k
+
+noinline func extu32_checks(x: u64, f: f32, cond: bool) -> u64:
+    # upper 32 bits must be cleared when truncating from u64 or casting from f32
+    a := u64(u32(x))
+    b := u64(f as u32)
+    t: u32 = u32(x)
+    if cond:
+        t = t + 1
+    c := u64(t)
+    # 32-bit ops that already zero-extend
+    d := u64((u32(x) >> 3) and 0x1fff)
+    return a + b + c + d
+
+noinline func float_neg_zero(x: f64, y: f32) -> u64:
+    a := 0.0 - x
+    b := f32(0.0) - y
+    return (a as u64) xor u64(b as u32)
+
+shared context data:
+    buf: array[byte, 8]
+
+noinline func scaled(i: i64, seed: i64) -> i64:
+    return (ptr(data.buf[i]) as i64) * 8 + seed
+
+noinline func touch(p: *i64) -> i64:
+    return p.*
+
+noinline func stack_addr_fold(i: i64) -> i64:
+    buf: array[i64, 8] = [10, 20, 30, 40, 50, 60, 70, 80]
+    p0 := touch(ptr(buf[0]))
+    p3 := touch(ptr(buf[3]))
+    pi := touch(ptr(buf[i]))
+    return p0 + p3 + pi
+
+noinline func spilled_ops(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64:
+    # force register pressure so spilled slots exercise memory-operand paths
+    v1 := a + b
+    v2 := c + d
+    v3 := e + f
+    v4 := g + h
+    v5 := a + 11
+    v6 := b - 13
+    v7 := c << 1
+    v8 := d << 2
+    v9 := e << 3
+    v10 := f * 3
+    v11 := g * 5
+    v12 := h * 9
+    v13 := v1 + v2
+    v14 := v3 + v4
+    v15 := v5 + v6
+    v16 := v7 + v8
+    v17 := v9 + v10
+    v18 := v11 + v12
+    z: i64 = 0
+    if v1 != 0:
+        z += v13
+    if v2 == 0:
+        z += 1
+    return v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + z
+
+func main():
+    assert scaled(4, 3) == (ptr(data.buf[4]) as i64) * 8 + 3
+    assert scaled(0, -1) == (ptr(data.buf[0]) as i64) * 8 - 1
+    vals64: array[i64, 7] = [0, 1, -1, 5, -5, 2147483647, -2147483648]
+    acc64: i64 = 0
+    for a in vals64:
+        for b in vals64:
+            acc64 = acc64 xor lea_ops64(a, b)
+            acc64 += flags_and_zero(a, b, 100, -50)
+    vals32: array[i32, 7] = [0, 1, -1, 5, -5, 2147483647, -2147483648]
+    acc32: i32 = 0
+    for a in vals32:
+        acc32 += flags32(a)
+        for b in vals32:
+            acc32 = acc32 xor lea_ops32(a, b)
+    e1 := extu32_checks(0xdead_beef_1234_5678, 1.5, false)
+    e2 := extu32_checks(0xffff_ffff_ffff_ffff, -0.0, true)
+    fz := float_neg_zero(0.0, 0.0) xor float_neg_zero(-0.0, -0.0)
+    sa := stack_addr_fold(5)
+    sp := spilled_ops(1, 2, 3, 4, 5, 6, 7, 8) + spilled_ops(0, 0, -1, 1, 2, -2, 3, -3)
+    print(acc64, " ", acc32, " ", e1, " ", e2, " ", fz, " ", sa, " ", sp, "\n")

@@ -1,5 +1,10 @@
 #!/bin/sh
-compiler=${1:-build/flagc0}
+compiler=${1:-build/flagc}
+cache=
+if [ "${2:-}" = -cache ]; then
+    cache="${3:?missing cache directory; pass a directory after -cache}"
+    set -- "$compiler"
+fi
 target=${2:+-target $2}
 case ${2:-} in windows-*) exe=.exe ;; *) exe= ;; esac
 out=build/tests
@@ -152,7 +157,12 @@ mkdir -p "$out/bin"
 cp "$compiler" "$out/bin/"
 $device
 tests=$(for expected in tests/*.out tests/*.err tests/*.warn; do name=${expected#tests/}; echo "${name%.*}"; done)
-echo "$tests" | xargs -n 1 -P "${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}" sh "$0" "$compiler" "${2:-}"
+jobs=${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}
+if [ -n "$cache" ] && command -v python3 > /dev/null; then
+    echo "$tests" | python3 tools/test-cache.py "$compiler" "$cache" "$jobs" || exit 1
+else
+    echo "$tests" | xargs -n 1 -P "$jobs" sh "$0" "$compiler" "${2:-}"
+fi
 for name in $tests; do
     [ -s "$out/$name.report" ] && cat "$out/$name.report"
     read passes fails skips < "$out/$name.counts"

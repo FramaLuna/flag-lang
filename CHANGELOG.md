@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.0
+
+Faster integer loops and native code, plus an optional `-cache` for checks, native builds, and tests.
+
+### New Features
+
+- **Incremental checks.** Run `flagc src -check -cache .flag-cache` after edits. Flag still parses all sources, can check an edited integer function alone when its calls stay the same, and rechecks direct callers after a signature change. Some literal edits in larger functions, like changing `4` to `5` in `size < 4 * width`, need only a range check.
+- **Native build cache.** With `-cache dir`, native builds can reuse per-function assembly after inlining and lowering, while still emitting global data and linking. Use a private directory and `FLAG_CACHE_STATS=1` for reuse counts.
+- **Incremental tests.** `flagc test src -cache .flag-cache` reuses a previous pass only when the test and all helpers it calls, directly or indirectly, are unchanged and Flag can establish that the result depends only on those inputs. Failing tests and tests with external effects run fresh, and omitting `-cache` runs everything fresh. `./test.sh build/flagc -cache build/test-cache` can reuse matching error diagnostics.
+- **Offline docs.** `flagc -docs` includes [Backend optimizations](docs/Backend.md), covering these optimizations and the limits of `-cache` (`-debug`, `-memory`, `-at`, `@embed`, and WebAssembly).
+- **Documentation site.** [Flag](https://framaluna.github.io/flag-lang/) publishes searchable manuals, direct chapter links, per-chapter Markdown, and runnable examples checked with the release compiler.
+
+### Performance
+
+- **Loops.** On x86-64 and ARM64, eligible integer reductions like `s += x and mask` can use SIMD, while float sums keep their order. Eligible counted loops can also drop proven bounds checks.
+- **Native code.** Eligible 32-bit constant divisions and remainders can lower to multiplication and shifts. The backend also improves short copies, register preferences, x86-64 addressing, and ARM64 immediates and addressing.
+
+### Fixes
+
+- **Overlapping copies.** Overlapping assignments preserve the source, including large native copies using `memmove`.
+- **Scaled global addresses.** On x86-64, folding a scaled address preserves a global's address when its symbol cannot fit in the displacement.
+- **Cached library and docs.** A standalone `flagc` restores missing or empty cached `core.flg` and doc files.
+- **Duplicate active tests.** `flagc test` rejects two active tests with the same qualified name instead of running the first twice.
+
 ## 0.9.0
 
 Apps for Android, video, and drawing on Linux that asks for less of the GPU.
