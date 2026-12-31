@@ -1,17 +1,19 @@
 use fs
 use os
+use json
 
 REPO = "https://github.com/FramaLuna/flag-lang"
 SITE = "build/site/"
-KEYWORDS = ["func", "for", "in", "if", "return", "parallel", "defer", "wait", "heap", "free", "simd"]
+KEYWORDS = ["func", "type", "enum", "union", "error", "operator", "where", "extern", "export", "module", "use", "priv", "inline", "context", "shared", "inherited", "if", "elif", "else", "while", "for", "in", "reverse", "switch", "case", "break", "continue", "return", "assert", "defer", "with", "pass", "and", "or", "xor", "not", "is", "as", "try", "trust", "parallel", "iferror", "ifnull"]
+TYPES = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "byte", "bytes", "bytesview", "str", "strview", "cstr", "list", "listview", "listslice", "array", "simd", "map", "never"]
 
 func contents(path: &strview) -> &strview:
     data := trust read_file(path)
     defer free(data)
     return tmp(view(data))
 
-func output(command: &listview[&strview]) -> &strview:
-    status, text := trust run_with_output(command)
+func output(command: &listview[&strview], folder: &strview = "") -> &strview:
+    status, text := trust run_with_output(command, folder)
     defer free(text)
     if status != 0:
         eprint(join(command, " "), " failed\n", text)
@@ -21,12 +23,76 @@ func output(command: &listview[&strview]) -> &strview:
 func escape(text: &strview) -> &strview:
     return replace(replace(replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
 
+func plain(html: &strview) -> &strview:
+    text: &str = heap("")
+    defer free(text)
+    rest := html
+    while true:
+        start := find(rest, "<") ifnull break
+        text += rest[:start]
+        rest = rest[start:]
+        rest = rest[(trust find(rest, ">")) + 1:]
+    text += rest
+    decoded := replace(replace(text, "&quot;", "\""), "&#39;", "'")
+    return replace(replace(replace(decoded, "&gt;", ">"), "&lt;", "<"), "&amp;", "&")
+
 func word(c: byte) -> bool:
     return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_'
+
+func highlight(code: &strview) -> &strview:
+    html: &str = heap("")
+    defer free(html)
+    at := 0
+    while at < code.len:
+        start := at
+        c := code[at]
+        at += 1
+        kind := ""
+        if c == '#':
+            while at < code.len and code[at] != '\n':
+                at += 1
+            kind = "comment"
+        elif c == '"' or c == '\'':
+            while at < code.len:
+                b := code[at]
+                at += 1
+                if b == c:
+                    break
+                if b == '\\' and at < code.len:
+                    at += 1
+            kind = "string"
+        elif word(c) or c == '@' or c == '$':
+            number := c >= '0' and c <= '9'
+            if c == '$' and at < code.len and code[at] == '$':
+                at += 1
+            while at < code.len:
+                if word(code[at]):
+                    at += 1
+                elif number and code[at] == '.' and at + 1 < code.len and code[at + 1] >= '0' and code[at + 1] <= '9':
+                    at += 1
+                else:
+                    break
+            token := code[start:at]
+            if number or token == "true" or token == "false" or token == "null":
+                kind = "value"
+            elif c == '@' or contains(ptr(KEYWORDS), token):
+                kind = "keyword"
+            elif c == '$' or c >= 'A' and c <= 'Z' or contains(ptr(TYPES), token):
+                kind = "type"
+            elif at < code.len and code[at] == '(':
+                kind = "call"
+        token := escape(code[start:at])
+        if kind == "":
+            html += token
+        else:
+            html += "<span class=\"" + kind + "\">" + token + "</span>"
+    return tmp(html)
 
 func main():
     source := args()[1] if args().len > 1 else "."
     compiler := source + "/build/flagc"
+    if not starts_with(compiler, "/"):
+        compiler = join_path(current_dir(), compiler)
     version := words(output(ptr([compiler, "-version"])))[1]
     tag := "v" + version
     docs := output(ptr([compiler, "-docs"]))
@@ -41,45 +107,30 @@ func main():
         defer free(data)
         trust write_file(SITE + "assets/" + file, data)
 
+    folder := "build/website-examples"
+    trust make_dir(folder)
+    trust write_file(folder + "/notes.txt", "Hello from a file")
     samples: &str = heap("")
     defer free(samples)
     sample := contents("website/sample.html")
-    for i, name in ["memory", "simd", "filter", "threads"]:
+    guide := contents("website/Guide.md")
+    for i, name in ["memory", "simd", "filter", "threads", "hello", "names", "files", "errors"]:
         path := "website/examples/" + name
-        result := output(ptr([compiler, "run", path + ".flg"]))
+        code := trim(contents(path + ".flg"))
+        result := output(ptr([compiler, "run", current_dir() + "/" + path + ".flg"]), folder)
         if result != trim(contents(path + ".out")):
             panic(path + ".flg printed unexpected output; check the example and " + path + ".out")
-        code := trim(contents(path + ".flg"))
-        html: &str = heap("")
-        defer free(html)
-        at := 0
-        while at < code.len:
-            start := at
-            c := code[at]
-            at += 1
-            if c == '"':
-                while at < code.len and code[at] != '"':
-                    if code[at] == '\\':
-                        at += 1
-                    at += 1
-                at += 1
-            elif word(c):
-                while at < code.len and word(code[at]):
-                    at += 1
-            token := escape(code[start:at])
-            if contains(ptr(KEYWORDS), token):
-                html += "<b>" + token + "</b>"
-            elif c == '"' or c >= '0' and c <= '9':
-                html += "<i>" + token + "</i>"
-            else:
-                html += token
-        block := replace(sample, "@name@", name)
-        block = replace(block, "@checked@", " checked" if i == 0 else "")
-        block = replace(block, "@output@", escape(result))
-        samples += replace(block, "@code@", html)
+        snippet := "```flag\n" + code + "\n```\n\n```sh\nflagc run " + name + ".flg\n```\n\n```text\n" + result + "\n```"
+        guide = replace(guide, "@" + name + "@", snippet)
+        if i < 4:
+            block := replace(sample, "@name@", name)
+            block = replace(block, "@checked@", " checked" if i == 0 else "")
+            block = replace(block, "@output@", escape(result))
+            samples += replace(block, "@code@", highlight(code))
     home := replace(contents("website/index.html"), "@repo@", REPO)
     home = replace(home, "@version@", version)
     trust write_file(SITE + "index.html", replace(home, "@samples@", samples))
+    trust write_file(SITE + "docs/Guide.md", guide)
 
     readme := contents(source + "/README.md")
     start := trust find(readme, "## Installation\n")
@@ -98,34 +149,116 @@ func main():
     if archives == 0:
         panic("no downloads found; check the installation table in README.md")
     install = "# Download Flag " + version + "\n\n" + downloads + "\n\n## Setup\n\n" + join(table[1:], "\n\n")
-    trust write_file("build/Installation.md", install)
+    trust write_file(SITE + "docs/Installation.md", install)
 
-    pages: &list[&strview] = heap(["Installation", "Overview", "Reference", "Library"])
+    pages: &list[&strview] = heap(["Guide", "Installation", "Overview", "Library", "Reference"])
     defer free(pages)
+    extra: &str = heap("")
+    defer free(extra)
     for file in trust list_dir(docs):
-        if ends_with(file, ".md") and not contains(pages, file[:-3]):
-            append(pages, file[:-3])
+        if ends_with(file, ".md"):
+            trust write_file(SITE + "docs/" + file, contents(docs + "/" + file))
+            if not contains(pages, file[:-3]):
+                append(pages, file[:-3])
+                extra += "- [" + file[:-3] + "](docs/" + file + ")\n"
     append(pages, "Changelog")
+    changes := replace(contents(source + "/CHANGELOG.md"), "](docs/", "](")
+    trust write_file(SITE + "docs/Changelog.md", changes)
+    agents: &str = heap(replace(contents("website/llms.txt"), "@version@", version))
+    defer free(agents)
+    agents = replace(agents, "@extra@\n", extra)
     for file in trust list_dir(SITE + "docs"):
-        if ends_with(file, ".html") and not contains(pages, file[:-5]):
-            trust remove_file(SITE + "docs/" + file)
+        if ends_with(file, ".html") or ends_with(file, ".md"):
+            if not contains(pages, file[:trust find_last(file, ".")]):
+                trust remove_file(SITE + "docs/" + file)
+
     template := replace(contents("website/document.html"), "@version@", version)
     nav: &str = heap("")
     defer free(nav)
-    for name in pages:
-        nav += "<a href=\"" + name + ".html\">" + name + "</a>\n"
+    for name in pages[2:]:
+        label := "Language" if name == "Overview" else name
+        nav += "<a href=\"" + name + ".html\">" + label + "</a>\n"
     template = replace(template, "@nav@", nav)
-    for name in pages:
-        path := docs + "/" + name + ".md"
-        if name == "Installation":
-            path = "build/Installation.md"
-        elif name == "Changelog":
-            path = source + "/CHANGELOG.md"
-        body := output(ptr(["pandoc", "-f", "gfm", "-t", "html5", "--wrap=none", path]))
-        body = replace(body, "href=\"docs/", "href=\"")
-        for target in pages:
-            body = replace(body, "href=\"" + target + ".md", "href=\"" + target + ".html")
-        page := replace(template, "@title@", name)
-        page = replace(page, "href=\"" + name + ".html\"", "aria-current=\"page\" href=\"" + name + ".html\"")
-        trust write_file(SITE + "docs/" + name + ".html", replace(page, "@body@", body))
+    examples: &str = heap("")
+    defer free(examples)
+    index: &str = heap("window.flagIndex = [\n")
+    defer free(index)
+    for i, name in pages:
+        with scratch():
+            path := SITE + "docs/" + name + ".md"
+            manual := i >= 2 and name != "Changelog"
+            parts := split(contents(path), "\n## ")
+            part := 0
+            if manual:
+                agents += "\n### " + name + "\n\n"
+            body := output(ptr(["pandoc", "-f", "gfm", "-t", "html5", "--section-divs", "--wrap=none", path]))
+            for target in pages:
+                body = replace(body, "href=\"" + target + ".md", "href=\"" + target + ".html")
+            blocks := split(body, "<pre class=\"flag\"><code>")
+            marked: &str = heap(blocks[0])
+            defer free(marked)
+            for block in blocks[1:]:
+                stop := trust find(block, "</code></pre>")
+                marked += "<pre class=\"flag\"><code>" + highlight(plain(block[:stop])) + block[stop:]
+
+            html: &str = heap("")
+            defer free(html)
+            counts: &map[&strview, i64] = heap({})
+            defer free(counts)
+            chapter := ""
+            for section in split(marked, "<section id=\"")[1:]:
+                id := section[:trust find(section, "\"")]
+                lines := split(section, "\n")
+                title := plain(lines[1])
+                if contains(lines[0], "level1"):
+                    chapter = "" if name != "Guide" else title
+                    if name == "Guide" and id != "quickstart":
+                        examples += "<a href=\"Guide.html#" + id + "\">" + escape(title) + "</a>\n"
+                elif name != "Guide" and contains(lines[0], "level2"):
+                    chapter = title
+                    if manual:
+                        part += 1
+                        if id != "contents":
+                            file := "docs/" + name + "-" + id + ".md"
+                            agents += "- [" + title + "](" + file + ")\n"
+                            trust write_file(SITE + file, "## " + replace(parts[part], "](#", "](" + name + ".md#"))
+                html += "<section id=\"" + lines[0] + "\n" + lines[1] + "\n"
+                text: &str = heap("")
+                defer free(text)
+                for line in lines[2:]:
+                    if name == "Library" and starts_with(line, "<li><code>") and contains(line, "</code>"):
+                        stop := trust find(line, "</code>")
+                        signature := plain(line[10:stop])
+                        size := 0
+                        while size < signature.len and word(signature[size]):
+                            size += 1
+                        if size > 0 and size < signature.len and signature[size] == '(':
+                            symbol := signature[:size]
+                            count := (counts[symbol] ifnull 0) + 1
+                            counts[symbol] = count
+                            link := "fn-" + symbol
+                            if count > 1:
+                                link += "-" + count
+                            index += entry(name, link, symbol, chapter, plain(line))
+                            html += "<li class=\"api\" id=\"" + link + "\">"
+                            if starts_with(line[stop:], "</code>: "):
+                                html += "<code class=\"signature\">" + highlight(signature) + "</code>" + line[stop + 9:] + "\n"
+                            else:
+                                html += "<code>" + highlight(signature) + line[stop:] + "\n"
+                            continue
+                    html += line + "\n"
+                    text += line + " "
+                if id != "contents":
+                    index += entry(name, id, title, chapter, plain(text))
+            if manual and part + 1 != parts.len:
+                panic("chapter count differs in " + path + "; use level two headings for chapters")
+            page := replace(template, "@title@", name)
+            page = replace(page, "@examples@", examples)
+            trust write_file(SITE + "docs/" + name + ".html", replace(page, "@body@", html))
+    index += "]\n"
+    trust write_file(SITE + "llms.txt", agents)
+    trust write_file(SITE + "assets/search-index.js", index)
     print("Flag ", version, " website in ", SITE, "index.html")
+
+func entry(name: &strview, id: &strview, title: &strview, chapter: &strview, text: &strview) -> &strview:
+    return "[" + quoted(name) + "," + quoted(id) + "," + quoted(title) + "," + quoted(chapter) + "," + quoted(trim(text)) + "],\n"

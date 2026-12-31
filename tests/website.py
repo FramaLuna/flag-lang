@@ -1,6 +1,9 @@
 """Check the generated site against the tree the compiler came from."""
 
+import json
+import re
 import sys
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -24,10 +27,46 @@ class Page(HTMLParser):
 
 source = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 site = Path("build/site").resolve()
-docs = {file.stem for file in (source / "docs").glob("*.md")}
-expected = {site / "index.html"} | {site / "docs" / f"{name}.html" for name in docs | {"Installation", "Changelog"}}
+docs = {site / "docs" / name for name in ["Guide.md", "Installation.md", "Changelog.md"]}
+chapters = set()
+for file in (source / "docs").glob("*.md"):
+    published = site / "docs" / file.name
+    assert published.read_bytes() == file.read_bytes(), f"Markdown differs from {file}"
+    docs.add(published)
+    html = published.with_suffix(".html").read_text(encoding="utf-8")
+    ids = re.findall(r'<section id="([^"]+)" class="level2">', html)
+    parts = file.read_text(encoding="utf-8").split("\n## ")[1:]
+    assert len(ids) == len(parts), file
+    for anchor, part in zip(ids, parts):
+        if anchor == "contents":
+            continue
+        chapter = published.with_name(f"{file.stem}-{anchor}.md")
+        expected = "## " + part.replace("](#", f"]({file.name}#")
+        assert chapter.read_text(encoding="utf-8") == expected, chapter
+        chapters.add(chapter)
+agents = (site / "llms.txt").read_text(encoding="utf-8")
+assert {site / link for link in re.findall(r"\]\(([^)]+)\)", agents)} == docs | chapters
+assert set((site / "docs").glob("*.md")) == docs | chapters
+expected = {site / "index.html"} | {path.with_suffix(".html") for path in docs}
 pages = {path: Page(path) for path in site.rglob("*.html")}
 assert expected == pages.keys(), f"missing or stale pages: {expected ^ pages.keys()}"
+
+for doc in docs:
+    html = doc.with_suffix(".html").read_text(encoding="utf-8")
+    code = re.findall(r"^```flag\n(.*?)\n```", doc.read_text(encoding="utf-8"), re.M | re.S)
+    blocks = re.findall(r'<pre class="flag"><code>(.*?)</code></pre>', html, re.S)
+    assert [unescape(re.sub(r"<[^>]*>", "", block)) for block in blocks] == code, doc
+    if code:
+        assert any('<span class="keyword">' in block for block in blocks), doc
+    assert html.index('href="Library.html"') < html.index('href="Reference.html"'), doc
+
+index = (site / "assets/search-index.js").read_text(encoding="utf-8")
+entries = [json.loads(line.removesuffix(",")) for line in index.splitlines()[1:-1]]
+for name, anchor, title, group, text in entries:
+    assert anchor in pages[site / "docs" / f"{name}.html"].ids, (name, anchor)
+    assert anchor != "contents", f"{name} indexes its hidden contents list"
+assert any(row[:3] == ["Library", "fn-read_file", "read_file"] for row in entries)
+assert any(row[:2] == ["Reference", "defer"] for row in entries)
 
 for path, page in pages.items():
     for href in page.links:
@@ -39,4 +78,4 @@ for path, page in pages.items():
         if link.fragment:
             assert unquote(link.fragment) in pages[target].ids, f"{path.name} links to {href}"
 
-print(f"{len(pages)} pages, all local links and anchors resolve")
+print(f"{len(pages)} pages, {len(chapters)} chapters, {len(entries)} search results, all local links and anchors resolve")

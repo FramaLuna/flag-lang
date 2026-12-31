@@ -60,8 +60,8 @@ there is no ada
 ## Documentation
 
 - [Overview](docs/Overview.md): a tour of the language
-- [Reference](docs/Reference.md): the exact rules, the limits, and how the compiler works
 - [Library](docs/Library.md): every function of the standard library
+- [Reference](docs/Reference.md): the exact rules, the limits, and how the compiler works
 - [Backend optimizations](docs/Backend.md) covers SIMD, bounds checks and the optional build cache.
 - [Examples](examples): small programs showing language features
 
@@ -143,10 +143,19 @@ build/flagc run website/main.flg
 python3 tests/website.py
 ```
 
-Open `build/site/index.html` in a browser. The generator runs the four examples
-in [website/examples](website/examples), checks their output, and builds the
-documentation from `flagc -docs`. The download links in a local preview point
-to the matching release and work once its archives are public.
+Open `build/site/index.html` in a browser. The generator runs the programs in
+[website/examples](website/examples) and checks their output before inserting
+them into the home page and the [quickstart template](website/Guide.md). The download
+links in a local preview work once the matching archives are public.
+
+In the docs, press **/** or **Ctrl K** (**Cmd K** on macOS) to search by topic,
+function name or code. Use the arrow keys and Enter to open a result. The
+index loads on the first search and works offline. Without JavaScript each
+manual opens in full with syntax highlighting.
+
+The site publishes the Markdown from `flagc -docs` alongside the HTML.
+The **View Markdown** link opens the current chapter or the whole manual.
+Agents can use `build/site/llms.txt` to read a single chapter for that version.
 
 The [website workflow](.github/workflows/website.yml) publishes to GitHub Pages
 when you publish a stable release. A tag, a draft or a pre-release leaves the
