@@ -107,8 +107,10 @@ func template(file: &strview, style: &strview, script: &strview) -> &strview:
     svg = replace(replace(replace(svg, "<", "%3C"), ">", "%3E"), "#", "%23")
     logo := "data:image/svg+xml," + replace(replace(svg, "\"", "%22"), " ", "%20")
     page := replace(contents("website/" + file), "@logo@", logo)
+    page = replace(page, "@fonts@", contents("website/assets/fonts.css"))
+    page = replace(page, "@navigate@", contents("website/assets/navigate.js"))
     page = replace(page, "@style@", contents("website/assets/common.css") + contents("website/assets/" + style))
-    return replace(page, "@script@", contents("website/assets/" + script) + contents("website/assets/prefetch.js"))
+    return replace(page, "@script@", contents("website/assets/" + script))
 
 func address(page: &strview) -> &strview:
     return "/docs/" + ("" if page == "Guide" else page)
@@ -201,7 +203,10 @@ func main():
                 extra += "- [" + title + "](docs/" + file + ")\n"
     home := replace(template("index.html", "style.css", "home.js"), "@repo@", REPO)
     home = replace(home, "@version@", version)
-    home = replace(home, "@cache@", " with <code>-cache dir</code> to reuse eligible results" if contains(pages, "Backend") else "")
+    for file in trust list_dir("website/features"):
+        path := "website/features/" + file
+        output(ptr([compiler, path, "-check"]))
+        home = replace(home, "@" + file[:-4] + "@", highlight(trim(contents(path))))
     trust write_file(SITE + "/index.html", replace(home, "@samples@", samples))
     append(pages, "Changelog")
     changes := replace(contents(source + "/CHANGELOG.md"), "](docs/", "](")

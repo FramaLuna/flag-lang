@@ -13,10 +13,8 @@ function followBookmark() {
     else if (!document.getElementById(hash.slice(1))) location.replace(full + hash)
 }
 
-if (page) {
-    followBookmark()
-    window.addEventListener('hashchange', followBookmark)
-}
+if (page) followBookmark()
+window.onhashchange = page ? followBookmark : null
 
 function toggleMenu(open) {
     menu.setAttribute('aria-expanded', open)
@@ -30,7 +28,9 @@ sidebar.onclick = event => {
 }
 
 const active = sidebar.querySelector('[aria-current]')
-if (active) sidebar.scrollTop = Math.max(0, active.offsetTop - sidebar.clientHeight / 2)
+if (active && Math.abs(active.offsetTop - sidebar.scrollTop - sidebar.clientHeight / 2) > sidebar.clientHeight / 2 - 20) {
+    sidebar.scrollTop = active.offsetTop - sidebar.clientHeight / 2
+}
 
 const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
@@ -172,7 +172,7 @@ input.onkeydown = event => {
         dialog.close()
     }
 }
-document.addEventListener('keydown', event => {
+document.body.addEventListener('keydown', event => {
     if (event.key === 'Escape') toggleMenu(false)
     if (dialog.open || event.altKey || event.target.matches('input, textarea, [contenteditable]')) return
     if ((event.key === '/' && !event.ctrlKey && !event.metaKey) ||

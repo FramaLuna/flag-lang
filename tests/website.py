@@ -36,8 +36,9 @@ class Page(HTMLParser):
         assert '<style>' in self.html and '<script src=' not in self.html, path
         assert 'rel="stylesheet"' not in self.html and 'src="data:image/svg+xml,' in self.html, path
         assert 'rel="preload"' not in self.html, path
-        for font in re.findall(r'url\(([^)]+\.woff2)\)', self.html):
-            assert published(font).is_file(), font
+        assert '<link rel="icon" href="/assets/icon.png">' in self.html, path
+        assert self.html.count("url(data:font/woff2;base64,") == 3, path
+        assert self.html.index('<link rel="expect" href="#end"') < self.html.index('<div id="end">'), path
 
     def handle_starttag(self, tag, attrs):
         for name, value in attrs:
@@ -174,7 +175,7 @@ if len(sys.argv) > 2:
                                     capture_output=True, text=True, timeout=60, check=True)
             return result.stdout
 
-        for page, width in [("index.html", 390), ("index.html", 1280), ("docs/Overview.html", 1280)]:
+        for page, width in [("index.html", 390), ("index.html", 1280), ("docs/Overview.html", 390), ("docs/Overview.html", 1280)]:
             test = Path(folder) / Path(page).name
             html = pages[site / page].html
             test.write_text(html.replace("</body>", f"<script>{script}</script></body>"), encoding="utf-8")
@@ -183,4 +184,4 @@ if len(sys.argv) > 2:
         for url in ("docs/Overview#functions", "docs/Overview.html#functions", "docs/Overview#all/functions", "docs/Overview#all"):
             assert '<section id="functions"' in render(url, 1280), url
         assert '<section id="manage-memory"' in render("docs/Guide.html#manage-memory", 1280)
-        print("Feature links, search, chapter navigation and bookmarks passed")
+        print("Feature cards, search, chapter navigation and bookmarks passed")

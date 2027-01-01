@@ -5,17 +5,24 @@ window.addEventListener('load', async () => {
             if (leaves !== (getComputedStyle(a, '::after').content !== 'none')) throw Error('Wrong icon on ' + a.href)
         }
         if (document.querySelector('.topics')) {
-            const links = document.querySelectorAll('.topics a')
-            const descriptions = [...document.querySelectorAll('.topics p')]
-            if (links.length !== 12 || descriptions.length !== links.length) throw Error('Missing features')
-            for (const a of links) {
-                if (!a.getAttribute('href').startsWith('#')) throw Error('External feature link')
-                if (a.hasAttribute('aria-expanded') || getComputedStyle(a, '::after').content !== 'none') {
-                    throw Error('Feature has a toggle')
+            const features = document.querySelectorAll('.topics li')
+            if (features.length !== 12) throw Error('Missing features')
+            for (const feature of features) {
+                const title = feature.querySelector('h3')
+                if (title.offsetWidth >= feature.offsetWidth) throw Error('The whole row opens ' + title.textContent)
+                title.focus()
+                const open = [...document.querySelectorAll('.card')].filter(card => card.offsetHeight)
+                if (open.length !== 1 || open[0].parentElement !== feature) throw Error('Wrong card for ' + title.textContent + ', page focused: ' + document.hasFocus())
+                const {left, right} = open[0].getBoundingClientRect()
+                const code = open[0].querySelector('pre')
+                if (left < 0 || right > innerWidth || code.scrollWidth > code.clientWidth) throw Error('Cut off ' + feature.textContent)
+                open[0].scrollIntoView({block: 'center'})
+                open[0].style.pointerEvents = 'auto'
+                const {top, bottom} = open[0].getBoundingClientRect()
+                for (let y = top + 9; y < bottom - 9; y += 9) {
+                    if (!feature.contains(document.elementFromPoint(left + 40, y))) throw Error('Covered ' + feature.textContent)
                 }
-                a.click()
-                if (location.hash !== a.hash || descriptions.some(p => !p.offsetHeight)) throw Error(a.href)
-                if (document.documentElement.scrollWidth > innerWidth) throw Error('Page overflow at ' + a.hash)
+                open[0].style.pointerEvents = ''
             }
             document.body.dataset.test = 'passed'
             return
@@ -49,6 +56,28 @@ window.addEventListener('load', async () => {
         if (document.getElementById('functions')) throw Error('Fetched the entire manual')
         if (!document.querySelector('#all[href="/docs/Overview-all"]')) throw Error('No full manual link')
         if (!document.querySelector('.directory a[href="/docs/Overview-functions#functions"]')) throw Error('No chapter link')
+        scrollTo(0, 9999)
+        for (const [name, title] of [['Installation', 'Download'], ['Library', 'Standard Library']]) {
+            document.querySelector('#sidebar a[href="/docs/' + name + '"]').click()
+            await navigation.transition.finished
+            if (location.pathname !== '/docs/' + name || !document.querySelector('h1').textContent.startsWith(title)) throw Error('Did not open ' + name)
+            if (scrollY || document.querySelector('#search').hidden) throw Error('Did not start ' + name)
+        }
+        const logo = () => {
+            const {x, y, width} = document.querySelector('.brand img').getBoundingClientRect()
+            return [x, y, width, document.querySelector('header').offsetHeight].join()
+        }
+        const place = logo()
+        scrollTo(0, 200)
+        await new Promise(resolve => setTimeout(resolve, 300))
+        document.querySelector('.brand').click()
+        await navigation.transition.finished
+        if (!document.querySelector('.topics') || document.querySelector('.copy').hidden) throw Error('Did not open the home page')
+        if (logo() !== place) throw Error('The logo moved from ' + place + ' to ' + logo())
+        document.querySelector('main').remove()
+        if (logo() !== place) throw Error('The scrollbar moved the logo from ' + place + ' to ' + logo())
+        await navigation.back().finished
+        if (location.pathname !== '/docs/Library' || scrollY !== 200) throw Error('Did not go back')
         document.body.dataset.test = 'passed'
     } catch (error) {
         document.body.textContent = String(error)
