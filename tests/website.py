@@ -4,11 +4,26 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from html import unescape
 from html.parser import HTMLParser
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
+
+
+HOST = "https://flag-lang.org"
+source = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+site = Path("build/site").resolve()
+
+
+def published(url):
+    """The file GitHub Pages serves for a path of the site."""
+    path = site / unquote(url).lstrip("/")
+    if url.endswith("/"):
+        return path / "index.html"
+    return path if path.suffix else path.with_name(path.name + ".html")
 
 
 class Page(HTMLParser):
@@ -22,7 +37,7 @@ class Page(HTMLParser):
         assert 'rel="stylesheet"' not in self.html and 'src="data:image/svg+xml,' in self.html, path
         assert 'rel="preload"' not in self.html, path
         for font in re.findall(r'url\(([^)]+\.woff2)\)', self.html):
-            assert (path.parent / font).is_file(), font
+            assert published(font).is_file(), font
 
     def handle_starttag(self, tag, attrs):
         for name, value in attrs:
@@ -33,22 +48,20 @@ class Page(HTMLParser):
                 self.links.append(value)
 
 
-source = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
-site = Path("build/site").resolve()
 docs = {site / "docs" / name for name in ["Guide.md", "Installation.md", "Changelog.md"]}
 chapters = set()
-for file in (source / "docs").glob("*.md"):
-    published = site / "docs" / file.name
-    assert published.read_bytes() == file.read_bytes(), f"Markdown differs from {file}"
-    docs.add(published)
-    html = published.with_name(f"{file.stem}-all.html").read_text(encoding="utf-8")
+for file in [*(source / "docs").glob("*.md"), site / "docs/Examples.md"]:
+    manual = site / "docs" / file.name
+    assert manual.read_bytes() == file.read_bytes(), f"Markdown differs from {file}"
+    docs.add(manual)
+    html = manual.with_name(f"{file.stem}-all.html").read_text(encoding="utf-8")
     ids = re.findall(r'<section id="([^"]+)" class="level2">', html)
     parts = file.read_text(encoding="utf-8").split("\n## ")[1:]
     assert len(ids) == len(parts), file
     for anchor, part in zip(ids, parts):
         if anchor == "contents":
             continue
-        chapter = published.with_name(f"{file.stem}-{anchor}.md")
+        chapter = manual.with_name(f"{file.stem}-{anchor}.md")
         expected = "## " + part.replace("](#", f"]({file.name}#")
         assert chapter.read_text(encoding="utf-8") == expected, chapter
         chapters.add(chapter)
@@ -56,8 +69,14 @@ agents = (site / "llms.txt").read_text(encoding="utf-8")
 assert ("Backend optimizations and `-cache`" in agents) == (source / "docs/Backend.md").is_file()
 assert {site / link for link in re.findall(r"\]\(([^)]+)\)", agents)} == docs | chapters
 assert set((site / "docs").glob("*.md")) == docs | chapters
-expected = {site / "index.html"} | {path.with_suffix(".html") for path in docs}
-pages = {path: Page(path) for path in site.rglob("*.html")}
+examples = (site / "docs/Examples.md").read_text(encoding="utf-8")
+for program in (source / "examples").glob("*.flg"):
+    assert program.read_text(encoding="utf-8").strip() in examples, program
+assert not re.search(r"^@\w+@$", examples, re.M), "an example is missing from the release"
+moved = site / "docs/Guide.html"
+home = site / "docs/index.html"
+expected = {site / "index.html"} | {home if path.stem == "Guide" else path.with_suffix(".html") for path in docs}
+pages = {path: Page(path) for path in site.rglob("*.html") if path != moved}
 
 for doc in docs:
     path = doc.with_suffix(".html")
@@ -69,8 +88,9 @@ for doc in docs:
         for i, anchor in enumerate(ids):
             if anchor == "contents":
                 continue
-            stem = doc.stem if i == 0 and doc.stem in ("Guide", "Changelog") else f"{doc.stem}-{anchor}"
-            chapter = doc.with_name(stem + ".html")
+            chapter = doc.with_name(f"{doc.stem}-{anchor}.html")
+            if i == 0 and doc.stem in ("Guide", "Changelog"):
+                chapter = home if doc.stem == "Guide" else doc.with_suffix(".html")
             expected.add(chapter)
             assert set(ids) & pages[chapter].ids == {anchor}, chapter
     html = pages[path].html
@@ -79,58 +99,88 @@ for doc in docs:
     assert [unescape(re.sub(r"<[^>]*>", "", block)) for block in blocks] == code, doc
     if code:
         assert any('<span class="keyword">' in block for block in blocks), doc
-    assert html.index('href="Library.html"') < html.index('href="Reference.html"'), doc
+    assert html.index('href="/docs/Library"') < html.index('href="/docs/Reference"'), doc
 
 assert expected == pages.keys(), f"missing or stale pages: {expected ^ pages.keys()}"
-assert '#write-a-program' in pages[site / "docs/Guide.html"].links
-assert 'Overview-functions.html#functions' in pages[site / "docs/Overview.html"].links
-assert 'Library-core.html#threads' in pages[site / "docs/Library.html"].links
+assert '#write-a-program' in pages[home].links
+assert '/docs/Overview-functions#functions' in pages[site / "docs/Overview.html"].links
+assert '/docs/Library-core#threads' in pages[site / "docs/Library.html"].links
 assert '#functions' in pages[site / "docs/Overview-all.html"].links
 
 index = (site / "assets/search-index.js").read_text(encoding="utf-8")
 entries = [json.loads(line.removesuffix(",")) for line in index.splitlines()[1:-1]]
-for name, anchor, title, group, text, path in entries:
-    assert anchor in pages[site / "docs" / f"{path}.html"].ids, (path, anchor)
-    assert path == name or path.startswith(name + "-") and not path.endswith("-all"), path
+for name, anchor, title, group, text, url in entries:
+    assert anchor in pages[published(url)].ids, (url, anchor)
+    assert not url.endswith("-all"), url
     assert anchor != "contents", f"{name} indexes its hidden contents list"
 assert any(row[:3] == ["Library", "fn-read_file", "read_file"] for row in entries)
 assert any(row[:2] == ["Reference", "defer"] for row in entries)
-symbols = {(group, title) for name, anchor, title, group, text, path in entries if anchor.startswith("fn-")}
+symbols = {(group, title) for name, anchor, title, group, text, url in entries if anchor.startswith("fn-")}
 for symbol in "sqrt sin cos tan asin acos atan exp log log2 log10 floor ceil round trunc atan2 pow hypot fmod".split():
     assert ("math", symbol) in symbols, symbol
 for symbol in "all ends_with upper trim_start trim_end".split():
     assert ("core", symbol) in symbols, symbol
 
+indexed = set()
+descriptions = set()
 for path, page in pages.items():
-    if path.name != "index.html":
+    if path != site / "index.html":
         assert page.html.count('aria-current="page"') == 1, path
+    assert "Flag programming language</title>" in page.html, path
+    if path.stem.endswith("-all"):
+        assert '<meta name="robots" content="noindex">' in page.html, path
+    else:
+        url = re.search(r'<link rel="canonical" href="([^"]+)">', page.html)[1]
+        assert url.startswith(HOST) and published(url.removeprefix(HOST)) == path, url
+        indexed.add(url)
+        description = re.search(r'<meta name="description" content="([^"]+)">', page.html)[1]
+        assert description not in descriptions, f"{path.name} repeats the description {description}"
+        descriptions.add(description)
     for href in page.links:
         link = urlsplit(href)
         if link.scheme in ("https", "data"):
+            assert "flag-lang/tree/" not in href and "framaluna.github.io" not in href, href
+            assert not href.startswith(HOST) or href == url, f"{path.name} leaves the site to reach {href}"
             continue
-        target = (path.parent / unquote(link.path)).resolve() if link.path else path
-        assert target.is_relative_to(site) and target.is_file(), f"{path.name} links to {href}"
+        assert ".html" not in href, f"{path.name} links to {href}"
+        assert not link.path or link.path.startswith("/"), f"{path.name} links to {href}"
+        target = published(link.path) if link.path else path
+        assert target.is_file(), f"{path.name} links to {href}"
         if link.fragment:
             assert unquote(link.fragment) in pages[target].ids, f"{path.name} links to {href}"
+
+sitemap = (site / "sitemap.xml").read_text(encoding="utf-8")
+assert set(re.findall(r"<loc>([^<]+)</loc>", sitemap)) == indexed
+assert f"Sitemap: {HOST}/sitemap.xml" in (site / "robots.txt").read_text(encoding="utf-8")
 
 print(f"{len(pages)} pages, {len(chapters)} chapters, {len(entries)} search results, all local links and anchors resolve")
 
 if len(sys.argv) > 2:
+    class Server(SimpleHTTPRequestHandler):
+        def translate_path(self, path):
+            return str(published(urlsplit(path).path))
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_port}/"
     script = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
     with TemporaryDirectory(dir=site) as folder:
         def render(url, width):
             result = subprocess.run([sys.argv[2], "--headless", "--dump-dom", "--virtual-time-budget=5000",
-                                     f"--window-size={width},900", f"--user-data-dir={folder}/profile", url],
+                                     f"--window-size={width},900", f"--user-data-dir={folder}/profile", address + url],
                                     capture_output=True, text=True, timeout=60, check=True)
             return result.stdout
 
         for page, width in [("index.html", 390), ("index.html", 1280), ("docs/Overview.html", 1280)]:
             test = Path(folder) / Path(page).name
-            html = pages[site / page].html.replace("url(assets/", "url(../assets/")
+            html = pages[site / page].html
             test.write_text(html.replace("</body>", f"<script>{script}</script></body>"), encoding="utf-8")
-            dom = render(test.as_uri(), width)
+            dom = render(str(test.relative_to(site)), width)
             assert 'data-test="passed"' in dom, dom[-600:]
-        for fragment in ("#functions", "#all/functions", "#all"):
-            url = (site / "docs/Overview.html").as_uri() + fragment
-            assert '<section id="functions"' in render(url, 1280), fragment
+        for url in ("docs/Overview#functions", "docs/Overview.html#functions", "docs/Overview#all/functions", "docs/Overview#all"):
+            assert '<section id="functions"' in render(url, 1280), url
+        assert '<section id="manage-memory"' in render("docs/Guide.html#manage-memory", 1280)
         print("Feature links, search, chapter navigation and bookmarks passed")
