@@ -2,7 +2,7 @@
 
 This is the compiler for the Flag programming language, my own language, a mix of ideas from lots of programming languages.
 
-[Website](https://framaluna.github.io/flag-lang/) · [Documentation](https://framaluna.github.io/flag-lang/docs/Guide.html) · [Downloads](https://framaluna.github.io/flag-lang/docs/Installation.html)
+[Website](https://flag-lang.org/) · [Documentation](https://flag-lang.org/docs/Guide.html) · [Downloads](https://flag-lang.org/docs/Installation.html)
 
 ## Quick example
 
