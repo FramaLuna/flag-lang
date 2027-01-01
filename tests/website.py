@@ -9,6 +9,7 @@ from html import unescape
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
@@ -157,9 +158,16 @@ assert f"Sitemap: {HOST}/sitemap.xml" in (site / "robots.txt").read_text(encodin
 print(f"{len(pages)} pages, {len(chapters)} chapters, {len(entries)} search results, all local links and anchors resolve")
 
 if len(sys.argv) > 2:
+    results = Queue()
+
     class Server(SimpleHTTPRequestHandler):
         def translate_path(self, path):
             return str(published(urlsplit(path).path))
+
+        def do_POST(self):
+            results.put(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            self.send_response(204)
+            self.end_headers()
 
         def log_message(self, *args):
             pass
@@ -168,20 +176,26 @@ if len(sys.argv) > 2:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     address = f"http://127.0.0.1:{server.server_port}/"
     script = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
-    with TemporaryDirectory(dir=site) as folder:
-        def render(url, width):
-            result = subprocess.run([sys.argv[2], "--headless", "--dump-dom", "--virtual-time-budget=5000",
-                                     f"--window-size={width},900", f"--user-data-dir={folder}/profile", address + url],
-                                    capture_output=True, text=True, timeout=60, check=True)
-            return result.stdout
+    with TemporaryDirectory(dir=site) as folder, TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        chrome = [sys.argv[2], "--headless", f"--user-data-dir={profile}"]
+
+        def render(url):
+            return subprocess.run([*chrome, "--dump-dom", "--virtual-time-budget=5000", address + url],
+                                  capture_output=True, text=True, timeout=60, check=True).stdout
 
         for page, width in [("index.html", 390), ("index.html", 1280), ("docs/Overview.html", 390), ("docs/Overview.html", 1280)]:
             test = Path(folder) / Path(page).name
             html = pages[site / page].html
             test.write_text(html.replace("</body>", f"<script>{script}</script></body>"), encoding="utf-8")
-            dom = render(str(test.relative_to(site)), width)
-            assert 'data-test="passed"' in dom, dom[-600:]
+            browser = subprocess.Popen([*chrome, f"--window-size={width},900", address + str(test.relative_to(site))],
+                                       stderr=subprocess.DEVNULL)
+            try:
+                result = results.get(timeout=30)
+            finally:
+                browser.terminate()
+                browser.wait()
+            assert result == "passed", f"{page} at {width} pixels: {result}"
         for url in ("docs/Overview#functions", "docs/Overview.html#functions", "docs/Overview#all/functions", "docs/Overview#all"):
-            assert '<section id="functions"' in render(url, 1280), url
-        assert '<section id="manage-memory"' in render("docs/Guide.html#manage-memory", 1280)
+            assert '<section id="functions"' in render(url), url
+        assert '<section id="manage-memory"' in render("docs/Guide.html#manage-memory")
         print("Feature cards, search, chapter navigation and bookmarks passed")

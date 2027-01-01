@@ -16,9 +16,10 @@ async function show(path, event) {
     document.querySelector('#style').replaceWith(next.querySelector('#style'))
     document.body.replaceWith(next.body)
     if (scroll && document.querySelector('#sidebar')) document.querySelector('#sidebar').scrollTop = scroll
+    new Function(document.querySelector('body > script').textContent)()
+    if (event.navigationType === 'traverse') return scrollTo(0, navigation.currentEntry.getState())
     scrollTo(0, 0)
     event.scroll()
-    new Function(document.querySelector('body > script').textContent)()
 }
 
 document.fonts.forEach(font => font.load())
@@ -29,7 +30,8 @@ document.addEventListener('pointerover', event => {
     hover = setTimeout(() => load(a.pathname).catch(() => pages.delete(a.pathname)), 50)
 })
 window.navigation?.addEventListener('navigate', event => {
+    navigation.updateCurrentEntry({state: scrollY})
     const path = new URL(event.destination.url).pathname
     if (!event.canIntercept || event.hashChange || event.navigationType === 'reload' || path.includes('.')) return
-    event.intercept({handler: () => show(path, event).catch(() => location.reload())})
+    event.intercept({scroll: 'manual', handler: () => show(path, event).catch(() => location.reload())})
 })
