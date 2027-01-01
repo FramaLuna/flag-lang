@@ -155,7 +155,8 @@ Every program in [examples](examples) needs a section in
 [website/Examples.md](website/Examples.md), which becomes the **Examples** page.
 Links to other sites get the ↗ icon from a single rule in
 [common.css](website/assets/common.css).
-All feature descriptions are visible. Copy a heading’s link to share it.
+Pointing at a feature, or tapping it, opens a card with an explanation and a
+program from [website/features](website/features), which the compiler checks.
 Run `python3 tests/website.py . google-chrome` to include the browser checks
 that run on pull requests and before deployment.
 
@@ -165,13 +166,16 @@ index loads on the first search. Search for a version such
 as `0.10` to open its release notes. **Show all chapters** opens the full manual.
 
 The generator writes one HTML file for the home page and one per chapter.
-Each file includes the styles, logo, syntax highlighting and controls.
-The browser can display the text while the three shared fonts load.
-Chapters and full manuals work without JavaScript.
+Each file includes the styles, fonts, logo, syntax highlighting and controls, and
+asks the browser to draw it all at once, so the text never changes its font.
+[navigate.js](website/assets/navigate.js) downloads a page when you point at its
+link and swaps the content in place, so the screen never goes blank. Browsers
+without the Navigation API, or with JavaScript off, load each page normally.
 
 For search engines, each page gets a description from its first paragraph and a
 canonical address. `sitemap.xml` lists every page except the full manuals, which
-repeat the chapters and ask not to be indexed.
+repeat the chapters and ask not to be indexed. The icon is a PNG file because
+Google does not show SVG icons or ones embedded in the page.
 
 The site publishes the Markdown from `flagc -docs` alongside the HTML.
 The **View Markdown** link opens the current chapter or the whole manual.
