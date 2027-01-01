@@ -3,7 +3,7 @@ if (location.protocol === 'https:' && !navigator.connection?.saveData) {
     let pending
     function prefetch(event) {
         const a = event.target.closest('a')
-        if (!a || a.origin !== location.origin || !a.pathname.endsWith('.html') || seen.has(a.pathname)) return
+        if (!a || a.origin !== location.origin || a.pathname.includes('.') || seen.has(a.pathname)) return
         clearTimeout(pending)
         pending = setTimeout(() => {
             if (!a.matches(':hover, :focus')) return

@@ -2,7 +2,7 @@
 
 This is the compiler for the Flag programming language, my own language, a mix of ideas from lots of programming languages.
 
-[Website](https://flag-lang.org/) · [Documentation](https://flag-lang.org/docs/Guide.html) · [Downloads](https://flag-lang.org/docs/Installation.html)
+[Website](https://flag-lang.org/) · [Documentation](https://flag-lang.org/docs/) · [Downloads](https://flag-lang.org/docs/Installation)
 
 ## Quick example
 
@@ -145,23 +145,33 @@ build/flagc run website/main.flg
 python3 tests/website.py
 ```
 
-Open `build/site/index.html` in a browser. The generator runs the programs in
+Preview it with `npx serve build/site`. Addresses have no `.html`, so the files
+need a server that adds it, as GitHub Pages does. The generator runs the programs in
 [website/examples](website/examples) and checks their output before inserting
 them into the home page and the [quickstart template](website/Guide.md). The download
 links in a local preview work once the matching archives are public.
+
+Every program in [examples](examples) needs a section in
+[website/Examples.md](website/Examples.md), which becomes the **Examples** page.
+Links to other sites get the ↗ icon from a single rule in
+[common.css](website/assets/common.css).
 All feature descriptions are visible. Copy a heading’s link to share it.
 Run `python3 tests/website.py . google-chrome` to include the browser checks
 that run on pull requests and before deployment.
 
 In the docs, press **/** or **Ctrl K** (**Cmd K** on macOS) to search by topic,
 function name or code. Use the arrow keys and Enter to open a result. The
-index loads on the first search and works offline. Search for a version such
+index loads on the first search. Search for a version such
 as `0.10` to open its release notes. **Show all chapters** opens the full manual.
 
 The generator writes one HTML file for the home page and one per chapter.
 Each file includes the styles, logo, syntax highlighting and controls.
 The browser can display the text while the three shared fonts load.
 Chapters and full manuals work without JavaScript.
+
+For search engines, each page gets a description from its first paragraph and a
+canonical address. `sitemap.xml` lists every page except the full manuals, which
+repeat the chapters and ask not to be indexed.
 
 The site publishes the Markdown from `flagc -docs` alongside the HTML.
 The **View Markdown** link opens the current chapter or the whole manual.

@@ -7,7 +7,7 @@ const page = document.body.dataset.page
 function followBookmark() {
     const hash = location.hash
     if (!hash) return
-    const full = page + '-all.html'
+    const full = '/docs/' + page + '-all'
     if (hash === '#all') location.replace(full)
     else if (hash.startsWith('#all/')) location.replace(full + '#' + hash.slice(5))
     else if (!document.getElementById(hash.slice(1))) location.replace(full + hash)
@@ -91,7 +91,7 @@ function find() {
         .replace(/^v(?=\d+\.)/, '').replace(/^([a-z_]\w*)\.(\w+)/, '$1 $2')
     const terms = query.split(/\s+/)
     const matches = []
-    for (const [file, id, heading, group, text, path = file] of window.flagIndex) {
+    for (const [file, id, heading, group, text, url] of window.flagIndex) {
         const name = heading.toLowerCase()
         const title = (file + ' ' + group + ' ' + heading).toLowerCase()
         const body = text.toLowerCase()
@@ -106,16 +106,16 @@ function find() {
         if (query === ':=' && id === 'variables-and-assignments') score += 150
         if (file === 'Guide') score += 3
         if (id.startsWith('fn-') && name === query) score += body.startsWith(query) ? 10 : 8
-        matches.push({file, id, heading, group, text, path, score})
+        matches.push({file, id, heading, group, text, url, score})
     }
     matches.sort((a, b) => b.score - a.score)
     results.replaceChildren()
     input.removeAttribute('aria-activedescendant')
     statusLine.textContent = !query ? 'Suggested topics' : !matches.length ? 'No results. Try a function name or a keyword.' :
         matches.length > 30 ? 'Top 30 of ' + matches.length + ' results' : matches.length + (matches.length === 1 ? ' result' : ' results')
-    for (const {file, id, heading, group, text, path} of matches.slice(0, 30)) {
+    for (const {file, id, heading, group, text, url} of matches.slice(0, 30)) {
         const a = document.createElement('a')
-        a.href = path + '.html#' + id
+        a.href = url + '#' + id
         a.textContent = heading
         a.id = 'result-' + results.childElementCount
         a.setAttribute('role', 'option')
@@ -150,7 +150,7 @@ search.onclick = () => {
     if (window.flagIndex) return find()
     statusLine.textContent = 'Loading topics…'
     const script = document.createElement('script')
-    script.src = '../assets/search-index.js'
+    script.src = '/assets/search-index.js'
     script.onload = find
     script.onerror = () => { statusLine.textContent = 'Could not load the search index. Close and reopen to retry.' }
     document.head.append(script)
